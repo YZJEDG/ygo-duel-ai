@@ -4,6 +4,8 @@
 #include "bridge/state_exporter.h"
 #include "decision/external_stdio_agent.h"
 #include "decision/ir_heuristic_agent.h"
+#include "decision/neural_search_agent.h"
+#include "decision/onnx_pv_agent.h"
 #include "decision/rollout_search_agent.h"
 #include "encoder/semantic_encoder.h"
 #include "encoder/tensor_encoder.h"
@@ -29,12 +31,26 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
     uint32_t seed,
     const std::string& name,
     uint32_t rollout_k,
-    bool stdio_tensor) {
+    bool stdio_tensor,
+    const std::shared_ptr<const ygo_ai::OnnxPolicyValueModel>& onnx_model,
+    float nn_temp,
+    uint32_t search_dets) {
     if (kind == "ir_heuristic") {
         return std::make_unique<ygo_ai::IRHeuristicAgent>(ir_db, seed);
     }
     if (kind == "stdio") {
         return std::make_unique<ygo_ai::ExternalStdioAgent>(ir_db, name, stdio_tensor);
+    }
+    if (kind == "onnx_pv") {
+        return std::make_unique<ygo_ai::OnnxPolicyValueAgent>(onnx_model, ir_db, nn_temp, seed, true);
+    }
+    if (kind == "neural_search") {
+        ygo_ai::NeuralSearchConfig ncfg;
+        ncfg.determinizations = search_dets;
+        ncfg.max_candidates = 4;
+        ncfg.lookahead_steps = 2;
+        ncfg.seed = seed;
+        return std::make_unique<ygo_ai::NeuralSearchAgent>(onnx_model, ir_db, ncfg);
     }
     if (kind == "rollout_search") {
         ygo_ai::RolloutSearchConfig scfg;
@@ -68,6 +84,11 @@ int main(int argc, char* argv[]) {
     std::string dump_dataset_path;
     bool append_dataset = false;
     double gamma = 0.995;
+    std::string onnx_model_path;
+    std::string p0_onnx_model_path;
+    std::string p1_onnx_model_path;
+    float nn_temp = 0.0f;
+    uint32_t search_dets = 4;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -103,11 +124,49 @@ int main(int argc, char* argv[]) {
             append_dataset = true;
         } else if (arg == "--gamma" && i + 1 < argc) {
             gamma = std::stod(argv[++i]);
+        } else if (arg == "--onnx-model" && i + 1 < argc) {
+            onnx_model_path = argv[++i];
+        } else if (arg == "--p0-onnx-model" && i + 1 < argc) {
+            p0_onnx_model_path = argv[++i];
+        } else if (arg == "--p1-onnx-model" && i + 1 < argc) {
+            p1_onnx_model_path = argv[++i];
+        } else if (arg == "--nn-temp" && i + 1 < argc) {
+            nn_temp = std::stof(argv[++i]);
+        } else if (arg == "--search-dets" && i + 1 < argc) {
+            search_dets = static_cast<uint32_t>(std::stoul(argv[++i]));
         }
     }
 
     const bool stdio_mode = (p0_kind == "stdio" || p1_kind == "stdio");
-    const bool need_record = (p0_kind == "rollout_search" || p1_kind == "rollout_search");
+    const bool need_record = (p0_kind == "rollout_search" || p1_kind == "rollout_search" ||
+                              p0_kind == "neural_search" || p1_kind == "neural_search");
+    const bool need_p0_onnx = (p0_kind == "onnx_pv" || p0_kind == "neural_search");
+    const bool need_p1_onnx = (p1_kind == "onnx_pv" || p1_kind == "neural_search");
+    if (p0_onnx_model_path.empty()) p0_onnx_model_path = onnx_model_path;
+    if (p1_onnx_model_path.empty()) p1_onnx_model_path = onnx_model_path;
+
+    std::shared_ptr<ygo_ai::OnnxPolicyValueModel> p0_model;
+    std::shared_ptr<ygo_ai::OnnxPolicyValueModel> p1_model;
+    if (need_p0_onnx) {
+        p0_model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+        std::string oerr;
+        if (!p0_model->Load(p0_onnx_model_path, &oerr)) {
+            std::cerr << "[ygo-duel-ai] Failed to load p0 ONNX model: " << oerr << "\n";
+            return 1;
+        }
+    }
+    if (need_p1_onnx) {
+        if (p0_model && p1_onnx_model_path == p0_onnx_model_path) {
+            p1_model = p0_model;
+        } else {
+            p1_model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+            std::string oerr;
+            if (!p1_model->Load(p1_onnx_model_path, &oerr)) {
+                std::cerr << "[ygo-duel-ai] Failed to load p1 ONNX model: " << oerr << "\n";
+                return 1;
+            }
+        }
+    }
 
     ygo_ai::CardIRDatabase ir_db;
     bool ir_loaded = false;
@@ -135,7 +194,11 @@ int main(int argc, char* argv[]) {
     uint64_t total_chain_windows = 0;
     uint64_t total_search_calls = 0;
     uint64_t total_rollouts = 0;
+    uint64_t total_leaf_evals = 0;
     double total_search_ms = 0.0;
+    uint64_t total_inferences = 0;
+    double total_infer_ms = 0.0;
+    uint64_t total_loop_breaks = 0;
     ygo_ai::BeliefEvalStats belief_stats;
     std::string last_retry_msg;
     bool has_sample = false;
@@ -195,12 +258,35 @@ int main(int argc, char* argv[]) {
 
         const std::string& seat0_kind = swapped ? p1_kind : p0_kind;
         const std::string& seat1_kind = swapped ? p0_kind : p1_kind;
+        const auto& seat0_model = swapped ? p1_model : p0_model;
+        const auto& seat1_model = swapped ? p0_model : p1_model;
 
-        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U, "p0", rollout_k, stdio_tensor);
-        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU, "p1", rollout_k, stdio_tensor);
+        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets);
+        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets);
 
         ygo_ai::DuelRunner runner(cfg);
         const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
+
+        auto accumulate_agent_stats = [&](ygo_ai::IDecisionAgent* agent) {
+            if (auto* rs = dynamic_cast<ygo_ai::RolloutSearchAgent*>(agent)) {
+                total_search_calls += rs->SearchCalls();
+                total_rollouts += rs->RolloutsRun();
+                total_search_ms += rs->TotalSearchMs();
+            }
+            if (auto* ns = dynamic_cast<ygo_ai::NeuralSearchAgent*>(agent)) {
+                total_search_calls += ns->SearchCalls();
+                total_leaf_evals += ns->LeafEvals();
+                total_search_ms += ns->TotalSearchMs();
+                total_loop_breaks += ns->LoopBreaks();
+            }
+            if (auto* oa = dynamic_cast<ygo_ai::OnnxPolicyValueAgent*>(agent)) {
+                total_inferences += oa->InferencesRun();
+                total_infer_ms += oa->TotalInferMs();
+                total_loop_breaks += oa->LoopBreaks();
+            }
+        };
+        accumulate_agent_stats(p0.get());
+        accumulate_agent_stats(p1.get());
 
         if (dataset_ofs.is_open() && (r.winner == 0 || r.winner == 1) && !match_samples.empty()) {
             const std::string match_key = std::to_string(seed) + ":" + (swapped ? "1" : "0") + ":" +
@@ -343,9 +429,19 @@ int main(int argc, char* argv[]) {
 
     if (need_record) {
         out["rollout_k"] = rollout_k;
+        out["search_dets"] = search_dets;
         out["search_calls"] = total_search_calls;
         out["rollouts_run"] = total_rollouts;
+        out["leaf_evals"] = total_leaf_evals;
         out["total_search_ms"] = total_search_ms;
+    }
+
+    if (need_p0_onnx || need_p1_onnx) {
+        out["nn_temp"] = nn_temp;
+        out["inferences_run"] = total_inferences;
+        out["total_infer_ms"] = total_infer_ms;
+        out["avg_infer_ms"] = total_inferences > 0 ? total_infer_ms / static_cast<double>(total_inferences) : 0.0;
+        out["loop_breaks"] = total_loop_breaks;
     }
 
     if (eval_belief) {

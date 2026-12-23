@@ -1,0 +1,56 @@
+#pragma once
+
+#include "bridge/decision_agent.h"
+#include "bridge/duel_runner.h"
+#include "decision/onnx_pv_agent.h"
+#include "encoder/tensor_encoder.h"
+#include "ir/card_ir.h"
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace ygo_ai {
+
+struct NeuralSearchConfig {
+    uint32_t determinizations = 4;
+    uint32_t max_candidates = 4;
+    uint32_t lookahead_steps = 2;
+    uint32_t seed = 42;
+};
+
+// Fair-view Policy-guided shallow lookahead search evaluated by Value Network leaves.
+class NeuralSearchAgent : public IDecisionAgent {
+public:
+    NeuralSearchAgent(
+        std::shared_ptr<const OnnxPolicyValueModel> model,
+        const CardIRDatabase* ir_db,
+        NeuralSearchConfig cfg = {});
+
+    void BindReplayContext(const DuelConfig* cfg,
+                           const std::vector<RecordedAction>* prefix) override;
+    uint32_t ChooseActionIndex(const DecisionContext& ctx) override;
+
+    uint64_t SearchCalls() const { return search_calls_; }
+    uint64_t LeafEvals() const { return leaf_evals_; }
+    double TotalSearchMs() const { return total_search_ms_; }
+    uint64_t LoopBreaks() const { return loop_breaks_; }
+
+private:
+    std::shared_ptr<const OnnxPolicyValueModel> model_;
+    const CardIRDatabase* ir_db_ = nullptr;
+    TensorEncoder encoder_;
+    LoopSuppressor loop_;
+    NeuralSearchConfig cfg_;
+    OnnxPolicyValueAgent fallback_;
+
+    const DuelConfig* bound_cfg_ = nullptr;
+    const std::vector<RecordedAction>* bound_prefix_ = nullptr;
+
+    uint64_t search_calls_ = 0;
+    uint64_t leaf_evals_ = 0;
+    double total_search_ms_ = 0.0;
+    uint64_t loop_breaks_ = 0;
+};
+
+} // namespace ygo_ai

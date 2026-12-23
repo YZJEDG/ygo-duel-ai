@@ -26,16 +26,46 @@ ACTION_DIM = 32
 
 
 class YgoDataset(Dataset):
-    """Stores parsed variable-length TensorObservation samples."""
+    """Stores variable-length TensorObservation samples in compact CSR numpy arrays."""
 
-    def __init__(self, samples: List[dict]) -> None:
-        self.samples = samples
+    def __init__(
+        self,
+        globals_arr: np.ndarray,
+        entities_flat: np.ndarray,
+        entity_offsets: np.ndarray,
+        actions_flat: np.ndarray,
+        action_offsets: np.ndarray,
+        action_idx: np.ndarray,
+        z_arr: np.ndarray,
+        match_ids: np.ndarray,
+        indices: np.ndarray,
+    ) -> None:
+        self.globals_arr = globals_arr
+        self.entities_flat = entities_flat
+        self.entity_offsets = entity_offsets
+        self.actions_flat = actions_flat
+        self.action_offsets = action_offsets
+        self.action_idx = action_idx
+        self.z_arr = z_arr
+        self.match_ids = match_ids
+        self.indices = indices
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return int(self.indices.shape[0])
 
-    def __getitem__(self, idx: int) -> dict:
-        return self.samples[idx]
+    def __getitem__(self, pos: int) -> dict:
+        idx = int(self.indices[pos])
+        e0 = int(self.entity_offsets[idx])
+        e1 = int(self.entity_offsets[idx + 1])
+        a0 = int(self.action_offsets[idx])
+        a1 = int(self.action_offsets[idx + 1])
+        return {
+            "global": self.globals_arr[idx],
+            "entities": self.entities_flat[e0:e1],
+            "actions": self.actions_flat[a0:a1],
+            "action_idx": int(self.action_idx[idx]),
+            "z": float(self.z_arr[idx]),
+        }
 
 
 def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
@@ -258,20 +288,134 @@ def load_dataset(path: Path) -> Tuple[List[dict], dict]:
         "z_mean": round(float(z_arr.mean()), 6),
         "z_positive_ratio": round(float((z_arr > 0).mean()), 4),
     }
-    return samples, stats
+def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
+    if cache_path.exists() and cache_path.stat().st_mtime >= path.stat().st_mtime:
+        data = np.load(cache_path, allow_pickle=False)
+        csr = {k: data[k] for k in data.files}
+        z_arr = csr["z"]
+        ent_counts = np.diff(csr["entity_offsets"])
+        act_counts = np.diff(csr["action_offsets"])
+        stats = {
+            "total_samples": int(z_arr.shape[0]),
+            "total_matches": int(np.unique(csr["match_id"]).shape[0]),
+            "skipped_nonfinite": 0,
+            "avg_entities": round(float(ent_counts.mean()), 3),
+            "avg_actions": round(float(act_counts.mean()), 3),
+            "z_min": round(float(z_arr.min()), 6),
+            "z_max": round(float(z_arr.max()), 6),
+            "z_mean": round(float(z_arr.mean()), 6),
+            "z_positive_ratio": round(float((z_arr > 0).mean()), 4),
+            "cache_hit": True,
+        }
+        return csr, stats
+
+    g_list: List[np.ndarray] = []
+    e_list: List[np.ndarray] = []
+    a_list: List[np.ndarray] = []
+    e_offsets: List[int] = [0]
+    a_offsets: List[int] = [0]
+    aidx_list: List[int] = []
+    z_list: List[float] = []
+    mid_list: List[int] = []
+    skipped_nonfinite = 0
+
+    with path.open("r", encoding="utf-8") as f:
+        for line_no, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            g = np.asarray(row["global"], dtype=np.float32)
+            e = np.asarray(row["entities"], dtype=np.float32)
+            if e.ndim == 1 and e.size == 0:
+                e = np.zeros((0, ENTITY_DIM), dtype=np.float32)
+            a = np.asarray(row["actions"], dtype=np.float32)
+            if a.ndim == 1 and a.size == 0:
+                continue
+            z = float(row["z"])
+            aidx = int(row["action_idx"])
+
+            if (
+                g.shape != (GLOBAL_DIM,)
+                or e.ndim != 2
+                or (e.shape[0] > 0 and e.shape[1] != ENTITY_DIM)
+                or a.ndim != 2
+                or a.shape[1] != ACTION_DIM
+                or aidx < 0
+                or aidx >= a.shape[0]
+            ):
+                raise ValueError(f"Invalid tensor shape at line {line_no}")
+
+            if (
+                not np.all(np.isfinite(g))
+                or not np.all(np.isfinite(e))
+                or not np.all(np.isfinite(a))
+                or not math.isfinite(z)
+            ):
+                skipped_nonfinite += 1
+                continue
+
+            g_list.append(g)
+            e_list.append(e)
+            a_list.append(a)
+            e_offsets.append(e_offsets[-1] + int(e.shape[0]))
+            a_offsets.append(a_offsets[-1] + int(a.shape[0]))
+            aidx_list.append(aidx)
+            z_list.append(z)
+            mid_list.append(int(row["match_id"]))
+
+    if not g_list:
+        raise RuntimeError(f"No valid samples loaded from {path}")
+
+    csr = {
+        "globals": np.stack(g_list, axis=0).astype(np.float32),
+        "entities": np.concatenate(e_list, axis=0).astype(np.float32)
+        if e_offsets[-1] > 0
+        else np.zeros((0, ENTITY_DIM), dtype=np.float32),
+        "entity_offsets": np.asarray(e_offsets, dtype=np.int64),
+        "actions": np.concatenate(a_list, axis=0).astype(np.float32),
+        "action_offsets": np.asarray(a_offsets, dtype=np.int64),
+        "action_idx": np.asarray(aidx_list, dtype=np.int64),
+        "z": np.asarray(z_list, dtype=np.float32),
+        "match_id": np.asarray(mid_list, dtype=np.uint64),
+    }
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_cache = cache_path.with_suffix(".tmp.npz")
+    np.savez(tmp_cache, **csr)
+    os.replace(tmp_cache, cache_path)
+
+    z_arr = csr["z"]
+    ent_counts = np.diff(csr["entity_offsets"])
+    act_counts = np.diff(csr["action_offsets"])
+    stats = {
+        "total_samples": int(z_arr.shape[0]),
+        "total_matches": int(np.unique(csr["match_id"]).shape[0]),
+        "skipped_nonfinite": skipped_nonfinite,
+        "avg_entities": round(float(ent_counts.mean()), 3),
+        "avg_actions": round(float(act_counts.mean()), 3),
+        "z_min": round(float(z_arr.min()), 6),
+        "z_max": round(float(z_arr.max()), 6),
+        "z_mean": round(float(z_arr.mean()), 6),
+        "z_positive_ratio": round(float((z_arr > 0).mean()), 4),
+        "cache_hit": False,
+        "cache_size_mb": round(cache_path.stat().st_size / (1024 * 1024), 2),
+    }
+    return csr, stats
 
 
-def split_by_match(samples: List[dict], val_ratio: float, seed: int) -> Tuple[List[dict], List[dict]]:
-    match_ids = sorted({s["match_id"] for s in samples})
+def split_indices_by_match(match_ids: np.ndarray, val_ratio: float, seed: int) -> Tuple[np.ndarray, np.ndarray]:
+    unique_mids = sorted(int(m) for m in np.unique(match_ids))
     rng = random.Random(seed)
-    rng.shuffle(match_ids)
-    n_val = max(1, int(round(len(match_ids) * val_ratio))) if len(match_ids) > 1 else 0
-    val_set = set(match_ids[:n_val])
-    train_samples = [s for s in samples if s["match_id"] not in val_set]
-    val_samples = [s for s in samples if s["match_id"] in val_set]
-    if not val_samples:
-        val_samples = train_samples[: max(1, len(train_samples) // 10)]
-    return train_samples, val_samples
+    rng.shuffle(unique_mids)
+    n_val = max(1, int(round(len(unique_mids) * val_ratio))) if len(unique_mids) > 1 else 0
+    val_set = np.asarray(unique_mids[:n_val], dtype=match_ids.dtype)
+    is_val = np.isin(match_ids, val_set)
+    train_idx = np.nonzero(~is_val)[0]
+    val_idx = np.nonzero(is_val)[0]
+    if val_idx.size == 0:
+        val_idx = train_idx[: max(1, train_idx.size // 10)]
+    return train_idx, val_idx
 
 
 def compute_losses(
@@ -280,10 +424,21 @@ def compute_losses(
     target_action: torch.Tensor,
     target_z: torch.Tensor,
     action_counts: torch.Tensor,
+    weight_mode: str = "uniform",
+    adv_beta: float = 0.8,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     multi_mask = action_counts > 1
     if multi_mask.any():
-        policy_loss = F.cross_entropy(logits[multi_mask], target_action[multi_mask])
+        ce = F.cross_entropy(logits[multi_mask], target_action[multi_mask], reduction="none")
+        if weight_mode == "outcome":
+            w = torch.clamp(1.0 + 0.6 * target_z[multi_mask], 0.2, 1.6)
+            policy_loss = (ce * w).mean()
+        elif weight_mode == "advantage":
+            adv = target_z[multi_mask] - value[multi_mask].detach()
+            w = torch.clamp(torch.exp(adv_beta * adv), 0.25, 3.0)
+            policy_loss = (ce * w).mean()
+        else:
+            policy_loss = ce.mean()
     else:
         policy_loss = logits.new_tensor(0.0)
     value_loss = F.mse_loss(value, target_z)
@@ -553,7 +708,12 @@ def export_and_verify_onnx(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train lightweight YGO Policy-Value smoke model.")
     parser.add_argument("--dataset", type=str, required=True)
+    parser.add_argument("--cache-npz", type=str, default="")
     parser.add_argument("--out-dir", type=str, default="data/checkpoints")
+    parser.add_argument("--onnx-name", type=str, default="ygo_pv_smoke.onnx")
+    parser.add_argument("--policy-weight-mode", type=str, default="advantage", choices=["uniform", "outcome", "advantage"])
+    parser.add_argument("--adv-beta", type=float, default=0.8)
+    parser.add_argument("--init-from", type=str, default="")
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -589,29 +749,42 @@ def main() -> int:
     )
 
     dataset_path = Path(args.dataset)
+    cache_path = Path(args.cache_npz) if args.cache_npz else dataset_path.with_suffix(".csr.npz")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     latest_ckpt = out_dir / "latest.pt"
     best_ckpt = out_dir / "best.pt"
-    onnx_path = out_dir / "ygo_pv_smoke.onnx"
+    onnx_path = out_dir / args.onnx_name
 
-    samples, ds_stats = load_dataset(dataset_path)
-    train_samples, val_samples = split_by_match(samples, args.val_ratio, args.seed)
+    t_load = time.monotonic()
+    csr, ds_stats = _load_or_build_csr_cache(dataset_path, cache_path)
+    train_idx, val_idx = split_indices_by_match(csr["match_id"], args.val_ratio, args.seed)
+    load_s = time.monotonic() - t_load
     print(
         f"[dataset] {json.dumps(ds_stats, ensure_ascii=False)} "
-        f"train={len(train_samples)} val={len(val_samples)}",
+        f"train={train_idx.size} val={val_idx.size} load_s={load_s:.2f}s",
         flush=True,
     )
 
+    train_ds = YgoDataset(
+        csr["globals"], csr["entities"], csr["entity_offsets"],
+        csr["actions"], csr["action_offsets"], csr["action_idx"],
+        csr["z"], csr["match_id"], train_idx,
+    )
+    val_ds = YgoDataset(
+        csr["globals"], csr["entities"], csr["entity_offsets"],
+        csr["actions"], csr["action_offsets"], csr["action_idx"],
+        csr["z"], csr["match_id"], val_idx,
+    )
     train_loader = DataLoader(
-        YgoDataset(train_samples),
+        train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         collate_fn=collate_batch,
         pin_memory=use_cuda,
     )
     val_loader = DataLoader(
-        YgoDataset(val_samples),
+        val_ds,
         batch_size=args.batch_size,
         shuffle=False,
         collate_fn=collate_batch,
@@ -638,6 +811,13 @@ def main() -> int:
     start_epoch = 1
     best_val_loss = float("inf")
     history: List[dict] = []
+
+    if args.init_from and not (args.resume and latest_ckpt.exists()):
+        init_path = Path(args.init_from)
+        if init_path.exists():
+            init_ckpt = torch.load(init_path, map_location=device, weights_only=False)
+            model.load_state_dict(init_ckpt["model_state"])
+            print(f"[init] initialized weights from {init_path}", flush=True)
 
     if args.resume and latest_ckpt.exists():
         ckpt = torch.load(latest_ckpt, map_location=device, weights_only=False)
@@ -681,9 +861,13 @@ def main() -> int:
             ac = batch["action_counts"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
+            eff_mode = "uniform" if (args.policy_weight_mode == "advantage" and epoch == 1 and not args.init_from) else args.policy_weight_mode
             with torch.amp.autocast("cuda", enabled=use_cuda, dtype=amp_dtype):
                 logits, value = model(g, e, em, a, am)
-                total_l, pol_l, val_l = compute_losses(logits.float(), value.float(), ta, tz, ac)
+                total_l, pol_l, val_l = compute_losses(
+                    logits.float(), value.float(), ta, tz, ac,
+                    weight_mode=eff_mode, adv_beta=args.adv_beta,
+                )
 
             if not (torch.isfinite(total_l) and torch.isfinite(pol_l) and torch.isfinite(val_l)):
                 aborted_reason = f"nan_or_inf_loss at epoch={epoch} step={step}"
@@ -773,8 +957,11 @@ def main() -> int:
         "model_config": model_cfg,
         "param_count": param_count,
         "dataset": ds_stats,
-        "train_samples": len(train_samples),
-        "val_samples": len(val_samples),
+        "train_samples": int(train_idx.size),
+        "val_samples": int(val_idx.size),
+        "policy_weight_mode": args.policy_weight_mode,
+        "adv_beta": args.adv_beta,
+        "init_from": args.init_from,
         "epochs_completed": len(history),
         "best_val_loss": round(best_val_loss, 6),
         "total_train_s": round(total_s, 3),

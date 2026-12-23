@@ -2,6 +2,7 @@
 build/
 
 # External dependencies (cloned/downloaded separately)
+external/
 third_party/ygopro-core/
 third_party/ygopro-database/
 third_party/ygopro-scripts/

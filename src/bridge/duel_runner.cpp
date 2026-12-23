@@ -420,7 +420,8 @@ DuelResult DriveDuelLoop(
     uint32_t det_seed,
     uint32_t forced_first_action_index,
     bool has_forced_action,
-    bool stop_after_prefix) {
+    bool stop_after_prefix,
+    uint32_t stop_after_post_prefix_steps = 0) {
     DuelResult result;
     const uint32_t err_before = g_env.script_errors;
 
@@ -443,6 +444,7 @@ DuelResult DriveDuelLoop(
     uint8_t pending_actor = 0;
     uint32_t pending_action_code = 0;
     size_t replay_idx = 0;
+    uint32_t post_prefix_steps = 0;
     bool forced_pending = has_forced_action;
     bool determinized_done = false;
     const size_t prefix_len = replay_prefix ? replay_prefix->size() : 0;
@@ -592,6 +594,23 @@ DuelResult DriveDuelLoop(
                     }
                 }
                 ++result.decisions;
+                if (!in_replay && stop_after_post_prefix_steps > 0) {
+                    ++post_prefix_steps;
+                    if (post_prefix_steps >= stop_after_post_prefix_steps) {
+                        DecisionContext leaf_ctx;
+                        leaf_ctx.type = DecisionType::IdleCmd;
+                        leaf_ctx.player = det_perspective;
+                        leaf_ctx.turn_summon_count = turn_summon_count;
+                        leaf_ctx.state = ExportFullState(pduel, det_perspective);
+                        result.fog_of_war_violations += CheckFogOfWar(leaf_ctx.state);
+                        result.sample_state = leaf_ctx.state;
+                        result.has_sample_state = true;
+                        result.sample_context = std::move(leaf_ctx);
+                        result.sample_context.belief = nullptr;
+                        result.has_sample_context = true;
+                        ended = true;
+                    }
+                }
             };
 
             switch (msg) {
@@ -1320,6 +1339,34 @@ DuelResult DuelRunner::SimulateFromReplay(
         sandbox, sim_cfg, p0_rollout, p1_rollout, ir_db,
         &prefix_actions, true, perspective_player, determinization_seed,
         forced_first_action_index, has_forced_action, false);
+    end_duel(sandbox);
+    return r;
+}
+
+DuelResult DuelRunner::EvaluateAfterReplaySteps(
+    const DuelConfig& cfg,
+    const std::vector<RecordedAction>& prefix_actions,
+    uint8_t perspective_player,
+    uint32_t determinization_seed,
+    uint32_t forced_first_action_index,
+    uint32_t max_post_prefix_steps,
+    IDecisionAgent& p0_rollout,
+    IDecisionAgent& p1_rollout,
+    const CardIRDatabase* ir_db,
+    const BeliefSnapshot* /*belief_hint*/) {
+    intptr_t sandbox = CreateAndStartDuel(cfg);
+    if (sandbox == 0) {
+        DuelResult err;
+        err.script_errors = 1;
+        return err;
+    }
+    DuelConfig sim_cfg = cfg;
+    sim_cfg.record_actions = false;
+    sim_cfg.fast_rollout_mode = true;
+    DuelResult r = DriveDuelLoop(
+        sandbox, sim_cfg, p0_rollout, p1_rollout, ir_db,
+        &prefix_actions, true, perspective_player, determinization_seed,
+        forced_first_action_index, true, false, std::max<uint32_t>(1, max_post_prefix_steps));
     end_duel(sandbox);
     return r;
 }

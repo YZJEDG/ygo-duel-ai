@@ -5,6 +5,25 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(YGO_ENABLE_ONNXRUNTIME "Enable native C++20 ONNX Runtime agent" ON)
+
+set(ORT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/external/onnxruntime")
+set(YGO_HAS_ONNXRUNTIME OFF)
+if (YGO_ENABLE_ONNXRUNTIME AND EXISTS "${ORT_ROOT}/include/onnxruntime_cxx_api.h")
+    if (MSVC AND EXISTS "${ORT_ROOT}/lib/onnxruntime.lib")
+        set(ORT_LINK_TARGET "${ORT_ROOT}/lib/onnxruntime.lib")
+        set(YGO_HAS_ONNXRUNTIME ON)
+    elseif (EXISTS "${ORT_ROOT}/lib/onnxruntime.dll")
+        set(ORT_LINK_TARGET "${ORT_ROOT}/lib/onnxruntime.dll")
+        set(YGO_HAS_ONNXRUNTIME ON)
+    endif()
+endif()
+if (YGO_HAS_ONNXRUNTIME)
+    message(STATUS "ONNX Runtime enabled: ${ORT_ROOT} (link: ${ORT_LINK_TARGET})")
+else()
+    message(STATUS "ONNX Runtime not found at ${ORT_ROOT}; building with graceful fallback")
+endif()
+
 # Third-party: Lua 5.3.6 (static, compiled as C++ to match ygopro-core linkage)
 file(GLOB LUA_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/*.c")
 list(FILTER LUA_SOURCES EXCLUDE REGEX "/(lua|luac)\\.c$")
@@ -50,6 +69,8 @@ add_library(ygo_ai_core STATIC
     src/decision/ir_heuristic_agent.cpp
     src/decision/external_stdio_agent.cpp
     src/decision/rollout_search_agent.cpp
+    src/decision/onnx_pv_agent.cpp
+    src/decision/neural_search_agent.cpp
 )
 
 target_include_directories(ygo_ai_core PUBLIC
@@ -62,6 +83,14 @@ target_link_libraries(ygo_ai_core PUBLIC
     ocgcore
     sqlite3_static
 )
+
+if (YGO_HAS_ONNXRUNTIME)
+    target_compile_definitions(ygo_ai_core PUBLIC YGO_HAS_ONNXRUNTIME=1)
+    target_include_directories(ygo_ai_core PUBLIC "${ORT_ROOT}/include")
+    if (NOT WIN32)
+        target_link_libraries(ygo_ai_core PUBLIC "${ORT_LINK_TARGET}")
+    endif()
+endif()
 
 if (MSVC)
     target_compile_options(ygo_ai_core PRIVATE /utf-8 /W4)
@@ -93,3 +122,21 @@ else()
 endif()
 
 add_test(NAME core_invariants COMMAND test_core_invariants WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+if (YGO_HAS_ONNXRUNTIME AND EXISTS "${ORT_ROOT}/lib/onnxruntime.dll")
+    foreach(tgt headless_harness test_core_invariants)
+        add_custom_command(TARGET ${tgt} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ORT_ROOT}/lib/onnxruntime.dll"
+                "$<TARGET_FILE_DIR:${tgt}>/onnxruntime.dll"
+            COMMENT "Copying onnxruntime.dll for ${tgt}"
+        )
+        if (EXISTS "${ORT_ROOT}/lib/onnxruntime_providers_shared.dll")
+            add_custom_command(TARGET ${tgt} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${ORT_ROOT}/lib/onnxruntime_providers_shared.dll"
+                    "$<TARGET_FILE_DIR:${tgt}>/onnxruntime_providers_shared.dll"
+            )
+        endif()
+    endforeach()
+endif()

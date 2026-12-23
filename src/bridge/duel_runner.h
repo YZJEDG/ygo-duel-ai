@@ -93,6 +93,18 @@ public:
         const CardIRDatabase* ir_db,
         const BeliefSnapshot* belief_hint = nullptr);
 
+    static DuelResult EvaluateAfterReplaySteps(
+        const DuelConfig& cfg,
+        const std::vector<RecordedAction>& prefix_actions,
+        uint8_t perspective_player,
+        uint32_t determinization_seed,
+        uint32_t forced_first_action_index,
+        uint32_t max_post_prefix_steps,
+        IDecisionAgent& p0_rollout,
+        IDecisionAgent& p1_rollout,
+        const CardIRDatabase* ir_db,
+        const BeliefSnapshot* belief_hint = nullptr);
+
 private:
     DuelConfig config_;
     intptr_t pduel_ = 0;

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""End-to-end neural agent runner over ExternalStdioAgent (--stdio-tensor) using ONNX or PyTorch."""
+"""End-to-end neural agent runner over ExternalStdioAgent (--stdio-tensor) with loop suppression."""
 
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
 import json
 import subprocess
-import sys
 import time
 from pathlib import Path
-from typing import Tuple
+from typing import Deque, Dict, List, Tuple
 
 import numpy as np
 
@@ -18,14 +19,73 @@ ENTITY_DIM = 48
 ACTION_DIM = 32
 
 
+class LoopSuppressor:
+    """Reversible-loop suppressor matching C++ OnnxPolicyValueAgent semantics."""
+
+    def __init__(self, window_size: int = 64) -> None:
+        self.window_size = max(4, window_size)
+        self.history: Deque[str] = collections.deque()
+        self.counts: Dict[str, int] = {}
+
+    def _sig(self, tensor_obs: dict, action_vec: List[float], action_id: int) -> str:
+        # Compact state-action signature from normalized global features + action vector + action_id
+        g = tensor_obs["global"]
+        key = (
+            round(float(g[0]), 3),
+            round(float(g[1]), 3),
+            round(float(g[3]), 3),
+            tuple(round(float(v), 2) for v in g[6:14]),
+            round(float(g[17]), 2),
+            tuple(round(float(v), 2) for v in action_vec[:16]),
+            round(float(action_vec[17]), 2) if len(action_vec) > 17 else 0.0,
+            int(action_id),
+        )
+        return hashlib.blake2b(repr(key).encode("utf-8"), digest_size=8).hexdigest()
+
+    def apply(self, tensor_obs: dict, action_ids: List[int], logits: np.ndarray) -> Tuple[np.ndarray, bool]:
+        if len(action_ids) <= 1:
+            return logits, False
+        raw_a = tensor_obs["actions"]
+        out = logits.copy()
+        modified = False
+        for i, aid in enumerate(action_ids):
+            sig = self._sig(tensor_obs, raw_a[i], aid)
+            cnt = self.counts.get(sig, 0)
+            if cnt >= 4:
+                out[i] -= 1e6
+                modified = True
+            elif cnt >= 2:
+                out[i] -= 2.5 * float(cnt - 1)
+                modified = True
+        return out, modified
+
+    def record(self, tensor_obs: dict, action_ids: List[int], chosen_idx: int) -> None:
+        sig = self._sig(tensor_obs, tensor_obs["actions"][chosen_idx], action_ids[chosen_idx])
+        self.history.append(sig)
+        self.counts[sig] = self.counts.get(sig, 0) + 1
+        while len(self.history) > self.window_size:
+            old = self.history.popleft()
+            if self.counts.get(old, 0) <= 1:
+                self.counts.pop(old, None)
+            else:
+                self.counts[old] -= 1
+
+
 class OnnxPolicyClient:
-    def __init__(self, model_path: Path) -> None:
+    def __init__(self, model_path: Path, temperature: float = 0.0, seed: int = 42) -> None:
         import onnxruntime as ort
 
         self.sess = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
         self.backend = "onnxruntime-cpu"
+        self.temperature = max(0.0, float(temperature))
+        self.rng = np.random.default_rng(seed)
+        self.loop = LoopSuppressor(window_size=64)
+        self.loop_breaks = 0
 
-    def choose_action_index(self, tensor_obs: dict) -> Tuple[int, float]:
+    def reset_match(self) -> None:
+        self.loop = LoopSuppressor(window_size=64)
+
+    def choose_action_index(self, tensor_obs: dict, action_ids: List[int]) -> Tuple[int, float]:
         g = np.asarray(tensor_obs["global"], dtype=np.float32).reshape(1, GLOBAL_DIM)
         raw_e = tensor_obs.get("entities", [])
         if len(raw_e) > 0:
@@ -40,7 +100,7 @@ class OnnxPolicyClient:
         a = np.asarray(raw_a, dtype=np.float32).reshape(1, na, ACTION_DIM)
         am = np.ones((1, na), dtype=bool)
 
-        logits, value = self.sess.run(
+        logits_batch, value_batch = self.sess.run(
             None,
             {
                 "global": g,
@@ -50,8 +110,25 @@ class OnnxPolicyClient:
                 "action_mask": am,
             },
         )
-        best_idx = int(np.argmax(logits[0]))
-        return best_idx, float(value[0])
+        raw_logits = logits_batch[0].astype(np.float64)
+        raw_best = int(np.argmax(raw_logits))
+        adj_logits, modified = self.loop.apply(tensor_obs, action_ids, raw_logits)
+
+        if na == 1 or self.temperature <= 1e-5:
+            chosen = int(np.argmax(adj_logits))
+        else:
+            scaled = (adj_logits - np.max(adj_logits)) / self.temperature
+            probs = np.exp(np.clip(scaled, -60.0, 0.0))
+            s = float(probs.sum())
+            if not np.isfinite(s) or s <= 0.0:
+                chosen = int(np.argmax(adj_logits))
+            else:
+                chosen = int(self.rng.choice(na, p=probs / s))
+
+        if modified and chosen != raw_best:
+            self.loop_breaks += 1
+        self.loop.record(tensor_obs, action_ids, chosen)
+        return chosen, float(value_batch[0])
 
 
 def main() -> int:
@@ -63,12 +140,13 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=20261242)
     parser.add_argument("--deck", type=str, default="assets/decks/fire_king_modern_ht.ydk")
     parser.add_argument("--opponent", type=str, default="random")
+    parser.add_argument("--temperature", type=float, default=0.0)
     args = parser.parse_args()
 
     model_path = Path(args.model)
     if not model_path.exists():
         raise FileNotFoundError(f"Model not found: {model_path}")
-    client = OnnxPolicyClient(model_path)
+    client = OnnxPolicyClient(model_path, temperature=args.temperature, seed=args.seed)
 
     cmd = [
         args.harness,
@@ -126,7 +204,7 @@ def main() -> int:
                     resp = {"action_index": 0}
                 else:
                     ti0 = time.perf_counter()
-                    aidx, _val = client.choose_action_index(tensor_obs)
+                    aidx, _val = client.choose_action_index(tensor_obs, action_ids)
                     infer_ms_total += (time.perf_counter() - ti0) * 1000.0
                     if aidx < 0 or aidx >= len(action_ids):
                         protocol_errors += 1
@@ -137,6 +215,7 @@ def main() -> int:
                 proc.stdin.flush()
             elif mtype == "match_end":
                 match_results.append(msg.get("result", {}))
+                client.reset_match()
             else:
                 protocol_errors += 1
     finally:
@@ -178,6 +257,7 @@ def main() -> int:
         "opponent": args.opponent,
         "deck": args.deck,
         "swap_seats": args.swap_seats,
+        "temperature": args.temperature,
         "total_games": total_games,
         "nn_wins": nn_wins,
         "opp_wins": opp_wins,
@@ -185,6 +265,7 @@ def main() -> int:
         "nn_win_rate": round(nn_wins / max(1, total_games), 4),
         "decisions_served": decisions_served,
         "avg_infer_ms": round(infer_ms_total / max(1, decisions_served), 4),
+        "loop_breaks": client.loop_breaks,
         "protocol_errors": protocol_errors,
         "retry_count": harness_summary.get("retry_count", -1),
         "script_errors": harness_summary.get("script_errors", -1),

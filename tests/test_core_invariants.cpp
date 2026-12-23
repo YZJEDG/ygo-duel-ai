@@ -2,12 +2,16 @@
 #include "bridge/duel_runner.h"
 #include "bridge/random_agent.h"
 #include "common.h"
+#include "decision/neural_search_agent.h"
+#include "decision/onnx_pv_agent.h"
 #include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -258,6 +262,106 @@ void TestTensorEncoderInvariants(const ygo_ai::CardIRDatabase& ir_db) {
            "action targeting masked opponent card leaks zero IR features");
 }
 
+void TestOnnxAgentAndLoopBreak(const ygo_ai::CardIRDatabase& ir_db) {
+#ifndef YGO_HAS_ONNXRUNTIME
+    (void)ir_db;
+    std::cout << "[SKIP] test_onnx_agent_inference_and_loop_break (built without ORT)\n";
+#else
+    const std::string model_path = "data/checkpoints/ygo_pv_smoke.onnx";
+    if (!std::filesystem::exists(model_path)) {
+        std::cout << "[SKIP] test_onnx_agent_inference_and_loop_break (missing " << model_path << ")\n";
+        return;
+    }
+    std::cout << "[TEST] test_onnx_agent_inference_and_loop_break\n";
+    auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+    std::string err;
+    Expect(model->Load(model_path, &err), "OnnxPolicyValueModel::Load succeeds");
+
+    ygo_ai::DecisionContext ctx;
+    ctx.type = ygo_ai::DecisionType::IdleCmd;
+    ctx.player = 0;
+    ctx.state.perspective_player = 0;
+    ctx.state.turn_player = 0;
+    ctx.state.turn_count = 1;
+    ctx.state.phase = PHASE_MAIN1;
+    ctx.state.lp[0] = 8000;
+    ctx.state.lp[1] = 8000;
+    ctx.state.opp_deck_count = 35;
+
+    ygo_ai::LegalAction a0;
+    a0.action_id = 0;
+    a0.category = "activate";
+    a0.card_code = 2526224;
+    a0.location = LOCATION_HAND;
+    ctx.legal_actions.push_back(a0);
+
+    ygo_ai::LegalAction a1;
+    a1.action_id = 1;
+    a1.category = "to_ep";
+    ctx.legal_actions.push_back(a1);
+
+    // Verify finite output including empty-entity observation
+    const ygo_ai::TensorObservation obs = ygo_ai::TensorEncoder(&ir_db).Encode(ctx, nullptr);
+    const auto ev = model->Evaluate(obs);
+    Expect(ev.logits.size() == 2, "ONNX logits size == 2");
+    Expect(std::isfinite(ev.logits[0]) && std::isfinite(ev.logits[1]), "ONNX logits finite");
+    Expect(std::isfinite(ev.value) && ev.value >= -1.0f && ev.value <= 1.0f, "ONNX value in [-1,1]");
+
+    // Repeated identical state+action must trigger loop break and switch action
+    ygo_ai::OnnxPolicyValueAgent agent(model, &ir_db, 0.0f, 123, true);
+    const uint32_t first = agent.ChooseActionIndex(ctx);
+    bool switched = false;
+    for (int i = 0; i < 8; ++i) {
+        if (agent.ChooseActionIndex(ctx) != first) {
+            switched = true;
+            break;
+        }
+    }
+    Expect(switched, "loop suppression switches action on repeated identical state");
+    Expect(agent.LoopBreaks() > 0, "loop_breaks > 0 after forced switch");
+#endif
+}
+
+void TestNeuralSearchFairView(const ygo_ai::CardIRDatabase& ir_db) {
+#ifndef YGO_HAS_ONNXRUNTIME
+    (void)ir_db;
+    std::cout << "[SKIP] test_neural_search_fair_view (built without ORT)\n";
+#else
+    const std::string model_path = "data/checkpoints/ygo_pv_smoke.onnx";
+    if (!std::filesystem::exists(model_path)) {
+        std::cout << "[SKIP] test_neural_search_fair_view (missing " << model_path << ")\n";
+        return;
+    }
+    std::cout << "[TEST] test_neural_search_fair_view\n";
+    auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+    std::string err;
+    Expect(model->Load(model_path, &err), "NeuralSearch model load succeeds");
+
+    ygo_ai::DuelConfig cfg;
+    cfg.cdb_path = "assets/cards.cdb";
+    cfg.script_dir = "third_party/ygopro-scripts";
+    cfg.deck0_path = "assets/decks/fire_king_modern_ht.ydk";
+    cfg.deck1_path = "assets/decks/fire_king_modern_ht.ydk";
+    cfg.seed = 20261255;
+    cfg.record_actions = true;
+    cfg.max_decisions = 60;
+    cfg.max_turns = 8;
+
+    ygo_ai::NeuralSearchConfig scfg;
+    scfg.determinizations = 2;
+    scfg.max_candidates = 2;
+    scfg.lookahead_steps = 1;
+    scfg.seed = 77;
+    ygo_ai::NeuralSearchAgent p0(model, &ir_db, scfg);
+    ygo_ai::RandomHeuristicAgent p1(88);
+    const auto r = ygo_ai::DuelRunner(cfg).RunMatch(p0, p1, &ir_db);
+    Expect(r.retry_count == 0, "neural_search retry_count == 0");
+    Expect(r.script_errors == 0, "neural_search script_errors == 0");
+    Expect(r.fog_of_war_violations == 0, "neural_search fog_of_war_violations == 0");
+    Expect(p0.LeafEvals() > 0, "neural_search leaf_evals > 0");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -273,6 +377,8 @@ int main() {
     TestBeliefEngineInvariants(ir_db);
     TestDeterministicReplay(ir_db);
     TestTensorEncoderInvariants(ir_db);
+    TestOnnxAgentAndLoopBreak(ir_db);
+    TestNeuralSearchFairView(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";

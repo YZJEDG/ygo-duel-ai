@@ -1,0 +1,472 @@
+#include "decision/onnx_pv_agent.h"
+
+#include "common.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <string>
+#include <vector>
+
+#ifdef YGO_HAS_ONNXRUNTIME
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#define ORT_API_MANUAL_INIT
+#endif
+#include <onnxruntime_cxx_api.h>
+#endif
+
+namespace ygo_ai {
+
+namespace {
+
+uint64_t Fnv1aMix(uint64_t h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        h ^= (v & 0xFFULL);
+        h *= 1099511628211ULL;
+        v >>= 8;
+    }
+    return h;
+}
+
+uint64_t Fnv1aMixStr(uint64_t h, const std::string& s) {
+    for (unsigned char ch : s) {
+        h ^= static_cast<uint64_t>(ch);
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xFFULL;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+uint32_t Xorshift32(uint32_t& state) {
+    if (state == 0) {
+        state = 0x9E3779B9U;
+    }
+    uint32_t x = state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state = x;
+    return x;
+}
+
+uint32_t SampleFromLogits(const std::vector<float>& logits, float temperature, uint32_t& rng_state) {
+    if (logits.empty()) {
+        return 0;
+    }
+    if (logits.size() == 1 || temperature <= 1e-5f) {
+        uint32_t best = 0;
+        float best_v = logits[0];
+        for (uint32_t i = 1; i < static_cast<uint32_t>(logits.size()); ++i) {
+            if (logits[i] > best_v) {
+                best_v = logits[i];
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    float max_l = logits[0];
+    for (float v : logits) {
+        if (std::isfinite(v) && v > max_l) {
+            max_l = v;
+        }
+    }
+    std::vector<double> probs(logits.size(), 0.0);
+    double sum = 0.0;
+    const double inv_t = 1.0 / static_cast<double>(temperature);
+    for (size_t i = 0; i < logits.size(); ++i) {
+        const double shifted = (static_cast<double>(logits[i]) - static_cast<double>(max_l)) * inv_t;
+        const double p = (std::isfinite(shifted) && shifted > -60.0) ? std::exp(shifted) : 0.0;
+        probs[i] = p;
+        sum += p;
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        return 0;
+    }
+    const double u = (static_cast<double>(Xorshift32(rng_state)) / 4294967296.0) * sum;
+    double acc = 0.0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+        acc += probs[i];
+        if (u <= acc) {
+            return static_cast<uint32_t>(i);
+        }
+    }
+    return static_cast<uint32_t>(probs.size() - 1);
+}
+
+} // namespace
+
+LoopSuppressor::LoopSuppressor(size_t window_size)
+    : window_size_(std::max<size_t>(4, window_size)) {}
+
+void LoopSuppressor::Reset() {
+    history_.clear();
+    counts_.clear();
+}
+
+uint64_t LoopSuppressor::ComputeSignature(const DecisionContext& ctx, const LegalAction& action) const {
+    uint32_t my_hand_count = 0;
+    uint32_t field_count = 0;
+    const uint8_t me = ctx.state.perspective_player;
+    for (const auto& c : ctx.state.field_cards) {
+        if (c.controller == me && c.location == LOCATION_HAND) {
+            ++my_hand_count;
+        }
+        if (c.location == LOCATION_MZONE || c.location == LOCATION_SZONE) {
+            ++field_count;
+        }
+    }
+
+    uint64_t h = 14695981039346656037ULL;
+    h = Fnv1aMix(h, static_cast<uint64_t>(ctx.state.turn_count));
+    h = Fnv1aMix(h, static_cast<uint64_t>(ctx.state.phase));
+    h = Fnv1aMix(h, static_cast<uint64_t>(ctx.state.lp[0]));
+    h = Fnv1aMix(h, static_cast<uint64_t>(ctx.state.lp[1]));
+    h = Fnv1aMix(h, static_cast<uint64_t>(my_hand_count));
+    h = Fnv1aMix(h, static_cast<uint64_t>(field_count));
+    h = Fnv1aMix(h, static_cast<uint64_t>(ctx.type));
+    h = Fnv1aMixStr(h, action.category);
+    h = Fnv1aMix(h, static_cast<uint64_t>(action.card_code));
+    return h;
+}
+
+uint32_t LoopSuppressor::CountRecent(uint64_t sig) const {
+    auto it = counts_.find(sig);
+    return (it == counts_.end()) ? 0U : it->second;
+}
+
+bool LoopSuppressor::ApplyPenalties(const DecisionContext& ctx, std::vector<float>& logits) const {
+    if (ctx.legal_actions.size() <= 1 || logits.size() != ctx.legal_actions.size()) {
+        return false;
+    }
+    bool modified = false;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        const uint64_t sig = ComputeSignature(ctx, ctx.legal_actions[i]);
+        const uint32_t cnt = CountRecent(sig);
+        if (cnt >= 4) {
+            logits[i] -= 1e6f;
+            modified = true;
+        } else if (cnt >= 2) {
+            logits[i] -= 2.5f * static_cast<float>(cnt - 1);
+            modified = true;
+        }
+    }
+    return modified;
+}
+
+void LoopSuppressor::Record(const DecisionContext& ctx, const LegalAction& action) {
+    const uint64_t sig = ComputeSignature(ctx, action);
+    history_.push_back(sig);
+    ++counts_[sig];
+    while (history_.size() > window_size_) {
+        const uint64_t old = history_.front();
+        history_.pop_front();
+        auto it = counts_.find(old);
+        if (it != counts_.end()) {
+            if (it->second <= 1) {
+                counts_.erase(it);
+            } else {
+                --it->second;
+            }
+        }
+    }
+}
+
+struct OnnxPolicyValueModel::Impl {
+#ifdef YGO_HAS_ONNXRUNTIME
+    std::unique_ptr<Ort::Env> env;
+    std::unique_ptr<Ort::MemoryInfo> mem_info;
+    std::unique_ptr<Ort::Session> session;
+    bool loaded = false;
+
+    static bool EnsureApiInit(std::string* err_msg) {
+#ifdef _WIN32
+        static bool initialized = false;
+        static std::string init_err;
+        if (initialized) {
+            return true;
+        }
+        if (!init_err.empty()) {
+            if (err_msg) *err_msg = init_err;
+            return false;
+        }
+        // Locate onnxruntime.dll next to executable first, then repo external/onnxruntime/lib
+        wchar_t exe_buf[MAX_PATH]{};
+        const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+        std::vector<std::wstring> candidates;
+        if (exe_len > 0 && exe_len < MAX_PATH) {
+            const std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+            candidates.push_back((exe_dir / L"onnxruntime.dll").wstring());
+        }
+        candidates.push_back(std::filesystem::path("external/onnxruntime/lib/onnxruntime.dll").wstring());
+        candidates.push_back(L"onnxruntime.dll");
+
+        HMODULE mod = nullptr;
+        for (const auto& cand : candidates) {
+            mod = LoadLibraryW(cand.c_str());
+            if (mod) {
+                break;
+            }
+        }
+        if (!mod) {
+            init_err = "Failed to LoadLibraryW(onnxruntime.dll)";
+            if (err_msg) *err_msg = init_err;
+            return false;
+        }
+        using GetApiBaseFn = const OrtApiBase*(ORT_API_CALL*)();
+        auto get_api_base = reinterpret_cast<GetApiBaseFn>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "OrtGetApiBase")));
+        if (!get_api_base) {
+            init_err = "OrtGetApiBase not found in onnxruntime.dll";
+            if (err_msg) *err_msg = init_err;
+            return false;
+        }
+        const OrtApiBase* base = get_api_base();
+        const OrtApi* api = base ? base->GetApi(ORT_API_VERSION) : nullptr;
+        if (!api) {
+            init_err = "OrtApi version mismatch";
+            if (err_msg) *err_msg = init_err;
+            return false;
+        }
+        Ort::InitApi(api);
+        initialized = true;
+        return true;
+#else
+        (void)err_msg;
+        return true;
+#endif
+    }
+#endif
+};
+
+OnnxPolicyValueModel::OnnxPolicyValueModel()
+    : impl_(std::make_unique<Impl>()) {}
+
+OnnxPolicyValueModel::~OnnxPolicyValueModel() = default;
+
+bool OnnxPolicyValueModel::IsCompiledWithOnnxRuntime() {
+#ifdef YGO_HAS_ONNXRUNTIME
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool OnnxPolicyValueModel::IsLoaded() const {
+#ifdef YGO_HAS_ONNXRUNTIME
+    return impl_ && impl_->loaded && impl_->session != nullptr;
+#else
+    return false;
+#endif
+}
+
+bool OnnxPolicyValueModel::Load(const std::string& model_path, std::string* err_msg) {
+#ifdef YGO_HAS_ONNXRUNTIME
+    try {
+        if (!Impl::EnsureApiInit(err_msg)) {
+            return false;
+        }
+        if (!impl_->env) {
+            impl_->env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_ERROR, "ygo_duel_ai");
+        }
+        if (!impl_->mem_info) {
+            impl_->mem_info = std::make_unique<Ort::MemoryInfo>(
+                Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault));
+        }
+
+        Ort::SessionOptions session_opts;
+        session_opts.SetIntraOpNumThreads(1);
+        session_opts.SetInterOpNumThreads(1);
+        session_opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+
+        const std::filesystem::path p(model_path);
+        if (!std::filesystem::exists(p)) {
+            if (err_msg) {
+                *err_msg = "ONNX model not found: " + model_path;
+            }
+            return false;
+        }
+#ifdef _WIN32
+        const std::wstring wp = p.wstring();
+        impl_->session = std::make_unique<Ort::Session>(*impl_->env, wp.c_str(), session_opts);
+#else
+        const std::string sp = p.string();
+        impl_->session = std::make_unique<Ort::Session>(*impl_->env, sp.c_str(), session_opts);
+#endif
+        impl_->loaded = true;
+        return true;
+    } catch (const std::exception& e) {
+        impl_->loaded = false;
+        impl_->session.reset();
+        if (err_msg) {
+            *err_msg = std::string("ONNX load failed: ") + e.what();
+        }
+        return false;
+    }
+#else
+    (void)model_path;
+    if (err_msg) {
+        *err_msg = "Built without YGO_HAS_ONNXRUNTIME support";
+    }
+    return false;
+#endif
+}
+
+OnnxEvalResult OnnxPolicyValueModel::Evaluate(const TensorObservation& obs) const {
+    OnnxEvalResult res;
+#ifdef YGO_HAS_ONNXRUNTIME
+    if (!IsLoaded()) {
+        res.logits.assign(obs.action_feats.size(), 0.0f);
+        return res;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // global: (1, 32)
+    std::array<float, kGlobalFeatDim> g_buf = obs.global_feats;
+    std::array<int64_t, 2> g_shape = {1, static_cast<int64_t>(kGlobalFeatDim)};
+
+    // entities: (1, max(1, N), 48); entity_mask: (1, max(1, N))
+    const bool has_entities = !obs.entity_feats.empty();
+    const size_t ne = has_entities ? obs.entity_feats.size() : 1;
+    std::vector<float> e_buf(ne * kEntityFeatDim, 0.0f);
+    // Use uint8_t buffer backed as bool for safe non-vector<bool> contiguous memory
+    std::vector<uint8_t> em_buf(ne, 0);
+    if (has_entities) {
+        for (size_t i = 0; i < obs.entity_feats.size(); ++i) {
+            std::copy(obs.entity_feats[i].begin(), obs.entity_feats[i].end(),
+                      e_buf.begin() + static_cast<std::ptrdiff_t>(i * kEntityFeatDim));
+            em_buf[i] = 1;
+        }
+    }
+    std::array<int64_t, 3> e_shape = {1, static_cast<int64_t>(ne), static_cast<int64_t>(kEntityFeatDim)};
+    std::array<int64_t, 2> em_shape = {1, static_cast<int64_t>(ne)};
+
+    // actions: (1, max(1, A), 32); action_mask: (1, max(1, A))
+    const bool has_actions = !obs.action_feats.empty();
+    const size_t na = has_actions ? obs.action_feats.size() : 1;
+    std::vector<float> a_buf(na * kActionFeatDim, 0.0f);
+    std::vector<uint8_t> am_buf(na, 0);
+    if (has_actions) {
+        for (size_t i = 0; i < obs.action_feats.size(); ++i) {
+            std::copy(obs.action_feats[i].begin(), obs.action_feats[i].end(),
+                      a_buf.begin() + static_cast<std::ptrdiff_t>(i * kActionFeatDim));
+            am_buf[i] = 1;
+        }
+    } else {
+        // Value-only leaf evaluation: mark single dummy slot valid so logits stay finite
+        am_buf[0] = 1;
+    }
+    std::array<int64_t, 3> a_shape = {1, static_cast<int64_t>(na), static_cast<int64_t>(kActionFeatDim)};
+    std::array<int64_t, 2> am_shape = {1, static_cast<int64_t>(na)};
+
+    std::array<Ort::Value, 5> inputs = {
+        Ort::Value::CreateTensor<float>(*impl_->mem_info, g_buf.data(), g_buf.size(), g_shape.data(), g_shape.size()),
+        Ort::Value::CreateTensor<float>(*impl_->mem_info, e_buf.data(), e_buf.size(), e_shape.data(), e_shape.size()),
+        Ort::Value::CreateTensor<bool>(*impl_->mem_info, reinterpret_cast<bool*>(em_buf.data()), em_buf.size(), em_shape.data(), em_shape.size()),
+        Ort::Value::CreateTensor<float>(*impl_->mem_info, a_buf.data(), a_buf.size(), a_shape.data(), a_shape.size()),
+        Ort::Value::CreateTensor<bool>(*impl_->mem_info, reinterpret_cast<bool*>(am_buf.data()), am_buf.size(), am_shape.data(), am_shape.size())
+    };
+
+    static constexpr const char* kInputNames[5] = {
+        "global", "entities", "entity_mask", "actions", "action_mask"
+    };
+    static constexpr const char* kOutputNames[2] = {
+        "policy_logits", "value"
+    };
+
+    auto outputs = impl_->session->Run(
+        Ort::RunOptions{nullptr},
+        kInputNames,
+        inputs.data(),
+        inputs.size(),
+        kOutputNames,
+        2);
+
+    const float* logits_ptr = outputs[0].GetTensorData<float>();
+    const float* val_ptr = outputs[1].GetTensorData<float>();
+
+    if (has_actions) {
+        res.logits.assign(logits_ptr, logits_ptr + obs.action_feats.size());
+        for (float& v : res.logits) {
+            if (!std::isfinite(v)) {
+                v = 0.0f;
+            }
+        }
+    }
+    res.value = std::isfinite(val_ptr[0]) ? std::clamp(val_ptr[0], -1.0f, 1.0f) : 0.0f;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    res.infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+#else
+    res.logits.assign(obs.action_feats.size(), 0.0f);
+    res.value = 0.0f;
+#endif
+    return res;
+}
+
+OnnxPolicyValueAgent::OnnxPolicyValueAgent(
+    std::shared_ptr<const OnnxPolicyValueModel> model,
+    const CardIRDatabase* ir_db,
+    float temperature,
+    uint32_t seed,
+    bool enable_loop_suppression)
+    : model_(std::move(model)),
+      encoder_(ir_db),
+      loop_(64),
+      temperature_(std::max(0.0f, temperature)),
+      rng_state_(seed),
+      enable_loop_suppression_(enable_loop_suppression) {}
+
+uint32_t OnnxPolicyValueAgent::ChooseActionIndex(const DecisionContext& ctx) {
+    if (ctx.legal_actions.empty()) {
+        return 0;
+    }
+    if (!model_ || !model_->IsLoaded()) {
+        return 0;
+    }
+
+    const TensorObservation obs = encoder_.Encode(ctx, ctx.belief);
+    OnnxEvalResult eval = model_->Evaluate(obs);
+    ++inferences_run_;
+    total_infer_ms_ += eval.infer_ms;
+
+    if (eval.logits.size() != ctx.legal_actions.size()) {
+        return 0;
+    }
+
+    uint32_t raw_best = 0;
+    for (uint32_t i = 1; i < static_cast<uint32_t>(eval.logits.size()); ++i) {
+        if (eval.logits[i] > eval.logits[raw_best]) {
+            raw_best = i;
+        }
+    }
+
+    bool penalized = false;
+    if (enable_loop_suppression_) {
+        penalized = loop_.ApplyPenalties(ctx, eval.logits);
+    }
+
+    const uint32_t chosen = SampleFromLogits(eval.logits, temperature_, rng_state_);
+    if (penalized && chosen != raw_best) {
+        ++loop_breaks_;
+    }
+    if (enable_loop_suppression_) {
+        loop_.Record(ctx, ctx.legal_actions[chosen]);
+    }
+    return chosen;
+}
+
+} // namespace ygo_ai
