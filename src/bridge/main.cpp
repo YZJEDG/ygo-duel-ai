@@ -1,6 +1,9 @@
 #include "belief/belief_engine.h"
 #include "bridge/duel_runner.h"
+#include "bridge/random_agent.h"
 #include "bridge/state_exporter.h"
+#include "decision/external_stdio_agent.h"
+#include "decision/ir_heuristic_agent.h"
 #include "encoder/semantic_encoder.h"
 #include "ir/card_ir.h"
 
@@ -11,9 +14,28 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
+
+namespace {
+
+std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
+    const std::string& kind,
+    const ygo_ai::CardIRDatabase* ir_db,
+    uint32_t seed,
+    const std::string& name) {
+    if (kind == "ir_heuristic") {
+        return std::make_unique<ygo_ai::IRHeuristicAgent>(ir_db, seed);
+    }
+    if (kind == "stdio") {
+        return std::make_unique<ygo_ai::ExternalStdioAgent>(ir_db, name);
+    }
+    return std::make_unique<ygo_ai::RandomHeuristicAgent>(seed);
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     int matches = 10;
@@ -21,6 +43,8 @@ int main(int argc, char* argv[]) {
     std::string deck0 = "assets/decks/test_vanilla_p0.ydk";
     std::string deck1 = "assets/decks/test_vanilla_p1.ydk";
     std::string ir_path = "data/card_ir/cards_ir.json";
+    std::string p0_kind = "random";
+    std::string p1_kind = "random";
     bool dump_state = false;
     bool dump_encoded_state = false;
 
@@ -36,12 +60,18 @@ int main(int argc, char* argv[]) {
             deck1 = argv[++i];
         } else if (arg == "--ir-path" && i + 1 < argc) {
             ir_path = argv[++i];
+        } else if (arg == "--p0-agent" && i + 1 < argc) {
+            p0_kind = argv[++i];
+        } else if (arg == "--p1-agent" && i + 1 < argc) {
+            p1_kind = argv[++i];
         } else if (arg == "--dump-state") {
             dump_state = true;
         } else if (arg == "--dump-encoded-state") {
             dump_encoded_state = true;
         }
     }
+
+    const bool stdio_mode = (p0_kind == "stdio" || p1_kind == "stdio");
 
     ygo_ai::CardIRDatabase ir_db;
     bool ir_loaded = false;
@@ -57,7 +87,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    int wins[3] = {0, 0, 0}; // p0, p1, draw/unresolved
+    int wins[3] = {0, 0, 0};
     uint64_t total_turns = 0;
     uint64_t total_decisions = 0;
     uint64_t total_retries = 0;
@@ -74,15 +104,19 @@ int main(int argc, char* argv[]) {
 
     const auto t0 = std::chrono::steady_clock::now();
     for (int m = 0; m < matches; ++m) {
+        const uint32_t seed = base_seed + static_cast<uint32_t>(m);
         ygo_ai::DuelConfig cfg;
         cfg.cdb_path = "assets/cards.cdb";
         cfg.script_dir = "third_party/ygopro-scripts";
         cfg.deck0_path = deck0;
         cfg.deck1_path = deck1;
-        cfg.seed = base_seed + static_cast<uint32_t>(m);
+        cfg.seed = seed;
+
+        auto p0 = CreateAgent(p0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U, "p0");
+        auto p1 = CreateAgent(p1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU, "p1");
 
         ygo_ai::DuelRunner runner(cfg);
-        const ygo_ai::DuelResult r = runner.RunRandomMatch();
+        const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
 
         if (r.winner == 0) {
             ++wins[0];
@@ -114,12 +148,29 @@ int main(int argc, char* argv[]) {
                 has_belief_sample = true;
             }
         }
+        if (stdio_mode) {
+            nlohmann::json end_msg = {
+                {"protocol", "ygo_ai_v1"},
+                {"type", "match_end"},
+                {"result", {
+                    {"winner", r.winner},
+                    {"turns", r.turns},
+                    {"decisions", r.decisions},
+                    {"retry_count", r.retry_count},
+                    {"script_errors", r.script_errors},
+                    {"fog_of_war_violations", r.fog_of_war_violations}
+                }}
+            };
+            std::cout << end_msg.dump() << "\n" << std::flush;
+        }
     }
     const auto t1 = std::chrono::steady_clock::now();
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
     nlohmann::json out = {
         {"matches", matches},
+        {"p0_agent", p0_kind},
+        {"p1_agent", p1_kind},
         {"deck0", deck0},
         {"deck1", deck1},
         {"wins_p0", wins[0]},
@@ -137,41 +188,6 @@ int main(int argc, char* argv[]) {
         {"ir_count", ir_db.Size()},
         {"ir_load_ms", ir_load_ms}
     };
-
-    if (ir_loaded) {
-        nlohmann::json ir_samples = nlohmann::json::array();
-        std::ifstream ifs(deck0);
-        std::string line;
-        std::unordered_set<uint32_t> seen;
-        while (std::getline(ifs, line) && ir_samples.size() < 5) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            if (line.empty() || line[0] == '#' || line[0] == '!') {
-                continue;
-            }
-            uint32_t code = 0;
-            try {
-                code = static_cast<uint32_t>(std::stoul(line));
-            } catch (...) {
-                continue;
-            }
-            if (!seen.insert(code).second) {
-                continue;
-            }
-            if (const auto* card = ir_db.Find(code)) {
-                ir_samples.push_back({
-                    {"code", card->code},
-                    {"name", card->name},
-                    {"has_script", card->has_script},
-                    {"has_hopt", card->has_hopt},
-                    {"is_handtrap", card->is_handtrap},
-                    {"bridge_tags", card->bridge_tags}
-                });
-            }
-        }
-        out["ir_samples"] = std::move(ir_samples);
-    }
 
     if (dump_encoded_state && has_belief_sample) {
         ygo_ai::SemanticEncoder encoder(ir_loaded ? &ir_db : nullptr);
@@ -191,6 +207,10 @@ int main(int argc, char* argv[]) {
         };
     }
 
-    std::cout << out.dump(2) << "\n";
+    if (stdio_mode) {
+        std::cerr << out.dump(2) << "\n";
+    } else {
+        std::cout << out.dump(2) << "\n";
+    }
     return (total_fow_violations == 0) ? 0 : 1;
 }

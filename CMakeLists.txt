@@ -47,6 +47,8 @@ add_executable(headless_harness
     src/ir/card_ir.cpp
     src/belief/belief_engine.cpp
     src/encoder/semantic_encoder.cpp
+    src/decision/ir_heuristic_agent.cpp
+    src/decision/external_stdio_agent.cpp
 )
 
 target_include_directories(headless_harness PRIVATE

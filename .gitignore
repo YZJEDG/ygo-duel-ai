@@ -13,6 +13,7 @@ third_party/nlohmann/
 assets/cards.cdb
 assets/script/
 data/card_ir/
+data/traces/
 
 # Python environment
 .venv/

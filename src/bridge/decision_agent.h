@@ -8,6 +8,8 @@
 
 namespace ygo_ai {
 
+struct BeliefSnapshot;
+
 enum class DecisionType {
     IdleCmd,
     BattleCmd,
@@ -50,6 +52,7 @@ struct DecisionContext {
     uint32_t max_select = 0;
     FullDuelState state;
     std::vector<LegalAction> legal_actions;
+    const BeliefSnapshot* belief = nullptr;
 };
 
 struct TimingWindowEvent {

@@ -7,6 +7,8 @@
 
 namespace ygo_ai {
 
+class CardIRDatabase;
+
 struct DuelConfig {
     std::string cdb_path;
     std::string script_dir;
@@ -41,8 +43,8 @@ public:
     DuelRunner(const DuelRunner&) = delete;
     DuelRunner& operator=(const DuelRunner&) = delete;
 
-    DuelResult RunMatch(IDecisionAgent& p0, IDecisionAgent& p1);
-    DuelResult RunRandomMatch();
+    DuelResult RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const CardIRDatabase* ir_db = nullptr);
+    DuelResult RunRandomMatch(const CardIRDatabase* ir_db = nullptr);
 
 private:
     DuelConfig config_;
