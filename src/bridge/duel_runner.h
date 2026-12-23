@@ -1,5 +1,7 @@
 #pragma once
 
+#include "bridge/decision_agent.h"
+
 #include <cstdint>
 #include <string>
 
@@ -11,12 +13,21 @@ struct DuelConfig {
     std::string deck0_path;
     std::string deck1_path;
     uint32_t seed = 42;
+    uint32_t max_turns = 200;
+    uint32_t max_decisions = 5000;
 };
 
 struct DuelResult {
     int winner = -1; // 0 或 1，-1 表示平局/未决
     uint32_t turns = 0;
     uint32_t decisions = 0;
+    uint32_t retry_count = 0;
+    uint32_t script_errors = 0;
+    uint32_t fog_of_war_violations = 0;
+    uint32_t chain_windows = 0;
+    std::string last_retry_msg;
+    FullDuelState sample_state;
+    bool has_sample_state = false;
 };
 
 class DuelRunner {
@@ -27,6 +38,7 @@ public:
     DuelRunner(const DuelRunner&) = delete;
     DuelRunner& operator=(const DuelRunner&) = delete;
 
+    DuelResult RunMatch(IDecisionAgent& p0, IDecisionAgent& p1);
     DuelResult RunRandomMatch();
 
 private:

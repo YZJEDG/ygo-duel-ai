@@ -1,5 +1,7 @@
 #pragma once
 
+#include <nlohmann/json.hpp>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -23,13 +25,14 @@ struct ChainLinkState {
     uint8_t chain_index = 0;
     uint8_t triggering_player = 0;
     uint32_t code = 0;
-    uint8_t triggering_location = 0;
+    uint16_t triggering_location = 0;
 };
 
 struct FullDuelState {
     uint8_t perspective_player = 0;
+    uint8_t turn_player = 0;
     uint32_t turn_count = 0;
-    uint8_t phase = 0;
+    uint16_t phase = 0;
     int32_t lp[2] = {8000, 8000};
 
     std::vector<CardInstanceState> field_cards;
@@ -41,5 +44,6 @@ struct FullDuelState {
 };
 
 FullDuelState ExportFullState(intptr_t pduel, uint8_t perspective_player);
+nlohmann::json ToJson(const FullDuelState& state);
 
 } // namespace ygo_ai

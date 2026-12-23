@@ -43,6 +43,7 @@ add_executable(headless_harness
     src/bridge/main.cpp
     src/bridge/duel_runner.cpp
     src/bridge/state_exporter.cpp
+    src/bridge/random_agent.cpp
 )
 
 target_include_directories(headless_harness PRIVATE

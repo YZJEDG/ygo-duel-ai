@@ -1,50 +1,114 @@
 #include "bridge/duel_runner.h"
+#include "bridge/state_exporter.h"
 
-#include "ocgapi.h"
 #include <nlohmann/json.hpp>
-#include <sqlite3.h>
 
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <string>
 
-int main() {
-    const std::string cdb_path = "assets/cards.cdb";
+int main(int argc, char* argv[]) {
+    int matches = 10;
+    uint32_t base_seed = 20261223;
+    std::string deck0 = "assets/decks/test_vanilla_p0.ydk";
+    std::string deck1 = "assets/decks/test_vanilla_p1.ydk";
+    bool dump_state = false;
 
-    // 1. SQLite3 smoke check
-    sqlite3* db = nullptr;
-    int card_count = -1;
-    if (sqlite3_open_v2(cdb_path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM datas;", -1, &stmt, nullptr) == SQLITE_OK) {
-            if (sqlite3_step(stmt) == SQLITE_ROW) {
-                card_count = sqlite3_column_int(stmt, 0);
-            }
-            sqlite3_finalize(stmt);
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--matches" && i + 1 < argc) {
+            matches = std::stoi(argv[++i]);
+        } else if (arg == "--seed" && i + 1 < argc) {
+            base_seed = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--deck0" && i + 1 < argc) {
+            deck0 = argv[++i];
+        } else if (arg == "--deck1" && i + 1 < argc) {
+            deck1 = argv[++i];
+        } else if (arg == "--dump-state") {
+            dump_state = true;
         }
-        sqlite3_close(db);
-    } else {
-        std::cerr << "[ygo-duel-ai] Failed to open " << cdb_path << "\n";
-        if (db) sqlite3_close(db);
-        return 1;
     }
 
-    // 2. ocgcore + Lua 5.3 smoke check
-    intptr_t pduel = create_duel(20261223);
-    const bool ocgcore_ok = (pduel != 0);
-    if (ocgcore_ok) {
-        end_duel(pduel);
-    }
+    int wins[3] = {0, 0, 0}; // p0, p1, draw/unresolved
+    uint64_t total_turns = 0;
+    uint64_t total_decisions = 0;
+    uint64_t total_retries = 0;
+    uint64_t total_script_errors = 0;
+    uint64_t total_fow_violations = 0;
+    uint64_t total_chain_windows = 0;
+    std::string last_retry_msg;
+    bool has_sample = false;
+    ygo_ai::FullDuelState sample_state;
 
-    // 3. nlohmann/json smoke check
-    nlohmann::json summary = {
-        {"project", "ygo-duel-ai"},
-        {"cdb_path", cdb_path},
-        {"card_count", card_count},
-        {"ocgcore_create_end_ok", ocgcore_ok},
-        {"seed", 20261223}
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int m = 0; m < matches; ++m) {
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.deck0_path = deck0;
+        cfg.deck1_path = deck1;
+        cfg.seed = base_seed + static_cast<uint32_t>(m);
+
+        ygo_ai::DuelRunner runner(cfg);
+        const ygo_ai::DuelResult r = runner.RunRandomMatch();
+
+        if (r.winner == 0) {
+            ++wins[0];
+        } else if (r.winner == 1) {
+            ++wins[1];
+        } else {
+            ++wins[2];
+        }
+        total_turns += r.turns;
+        total_decisions += r.decisions;
+        total_retries += r.retry_count;
+        total_script_errors += r.script_errors;
+        total_fow_violations += r.fog_of_war_violations;
+        total_chain_windows += r.chain_windows;
+        if (!r.last_retry_msg.empty()) {
+            last_retry_msg = r.last_retry_msg;
+        }
+        if (!has_sample && r.has_sample_state) {
+            sample_state = r.sample_state;
+            has_sample = true;
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+    nlohmann::json out = {
+        {"matches", matches},
+        {"deck0", deck0},
+        {"deck1", deck1},
+        {"wins_p0", wins[0]},
+        {"wins_p1", wins[1]},
+        {"draws_or_unresolved", wins[2]},
+        {"avg_turns", matches > 0 ? static_cast<double>(total_turns) / matches : 0.0},
+        {"avg_decisions", matches > 0 ? static_cast<double>(total_decisions) / matches : 0.0},
+        {"elapsed_ms", elapsed_ms},
+        {"retry_count", total_retries},
+        {"last_retry_msg", last_retry_msg},
+        {"script_errors", total_script_errors},
+        {"fog_of_war_violations", total_fow_violations},
+        {"chain_windows", total_chain_windows}
     };
 
-    std::cout << summary.dump() << "\n";
-    return (card_count > 0 && ocgcore_ok) ? 0 : 1;
+    if (dump_state && has_sample) {
+        out["sample_state"] = ygo_ai::ToJson(sample_state);
+    } else if (has_sample) {
+        const auto sj = ygo_ai::ToJson(sample_state);
+        out["sample_summary"] = {
+            {"turn_count", sj["turn_count"]},
+            {"phase", sj["phase"]},
+            {"lp", sj["lp"]},
+            {"field_cards_count", sj["field_cards"].size()},
+            {"my_deck_size", sj["my_deck_multiset"].size()},
+            {"my_deck_sorted", sj["my_deck_sorted"]},
+            {"opp_deck_count", sj["opp_deck_count"]}
+        };
+    }
+
+    std::cout << out.dump(2) << "\n";
+    return (total_fow_violations == 0) ? 0 : 1;
 }
