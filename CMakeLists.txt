@@ -44,6 +44,7 @@ add_executable(headless_harness
     src/bridge/duel_runner.cpp
     src/bridge/state_exporter.cpp
     src/bridge/random_agent.cpp
+    src/ir/card_ir.cpp
 )
 
 target_include_directories(headless_harness PRIVATE

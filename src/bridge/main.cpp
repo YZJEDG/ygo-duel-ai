@@ -1,18 +1,24 @@
 #include "bridge/duel_runner.h"
 #include "bridge/state_exporter.h"
+#include "ir/card_ir.h"
 
 #include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 int main(int argc, char* argv[]) {
     int matches = 10;
     uint32_t base_seed = 20261223;
     std::string deck0 = "assets/decks/test_vanilla_p0.ydk";
     std::string deck1 = "assets/decks/test_vanilla_p1.ydk";
+    std::string ir_path = "data/card_ir/cards_ir.json";
     bool dump_state = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -25,8 +31,24 @@ int main(int argc, char* argv[]) {
             deck0 = argv[++i];
         } else if (arg == "--deck1" && i + 1 < argc) {
             deck1 = argv[++i];
+        } else if (arg == "--ir-path" && i + 1 < argc) {
+            ir_path = argv[++i];
         } else if (arg == "--dump-state") {
             dump_state = true;
+        }
+    }
+
+    ygo_ai::CardIRDatabase ir_db;
+    bool ir_loaded = false;
+    long long ir_load_ms = 0;
+    if (std::filesystem::exists(ir_path)) {
+        const auto ir_t0 = std::chrono::steady_clock::now();
+        std::string err;
+        ir_loaded = ir_db.LoadFromFile(ir_path, &err);
+        const auto ir_t1 = std::chrono::steady_clock::now();
+        ir_load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(ir_t1 - ir_t0).count();
+        if (!ir_loaded) {
+            std::cerr << "[ygo-duel-ai] IR load warning: " << err << "\n";
         }
     }
 
@@ -91,8 +113,46 @@ int main(int argc, char* argv[]) {
         {"last_retry_msg", last_retry_msg},
         {"script_errors", total_script_errors},
         {"fog_of_war_violations", total_fow_violations},
-        {"chain_windows", total_chain_windows}
+        {"chain_windows", total_chain_windows},
+        {"ir_loaded", ir_loaded},
+        {"ir_count", ir_db.Size()},
+        {"ir_load_ms", ir_load_ms}
     };
+
+    if (ir_loaded) {
+        nlohmann::json ir_samples = nlohmann::json::array();
+        std::ifstream ifs(deck0);
+        std::string line;
+        std::unordered_set<uint32_t> seen;
+        while (std::getline(ifs, line) && ir_samples.size() < 5) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty() || line[0] == '#' || line[0] == '!') {
+                continue;
+            }
+            uint32_t code = 0;
+            try {
+                code = static_cast<uint32_t>(std::stoul(line));
+            } catch (...) {
+                continue;
+            }
+            if (!seen.insert(code).second) {
+                continue;
+            }
+            if (const auto* card = ir_db.Find(code)) {
+                ir_samples.push_back({
+                    {"code", card->code},
+                    {"name", card->name},
+                    {"has_script", card->has_script},
+                    {"has_hopt", card->has_hopt},
+                    {"is_handtrap", card->is_handtrap},
+                    {"bridge_tags", card->bridge_tags}
+                });
+            }
+        }
+        out["ir_samples"] = std::move(ir_samples);
+    }
 
     if (dump_state && has_sample) {
         out["sample_state"] = ygo_ai::ToJson(sample_state);

@@ -351,8 +351,12 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1) {
                     }
                     const LegalAction& act = ctx.legal_actions[idx];
                     if (act.is_bytes_response) {
-                        std::vector<uint8_t> resp = act.raw_responseb;
-                        set_responseb(pduel_, resp.data());
+                        uint8_t resp_buf[512]{};
+                        const size_t n = std::min(act.raw_responseb.size(), sizeof(resp_buf));
+                        if (n > 0) {
+                            std::memcpy(resp_buf, act.raw_responseb.data(), n);
+                        }
+                        set_responseb(pduel_, resp_buf);
                     } else {
                         set_responsei(pduel_, act.raw_responsei);
                     }
@@ -602,12 +606,15 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1) {
                 ctx.player = r.ReadU8();
                 const uint8_t count = r.ReadU8();
                 r.ReadU8(); // specount
-                const uint8_t forced = r.ReadU8();
                 r.Skip(8); // hint0(4) + hint1(4)
-                ctx.cancelable = (forced == 0);
+                bool any_forced = false;
                 uint32_t id = 0;
                 for (uint8_t i = 0; i < count; ++i) {
-                    r.ReadU8(); // flag
+                    r.ReadU8(); // edesc
+                    const uint8_t forced = r.ReadU8();
+                    if (forced != 0) {
+                        any_forced = true;
+                    }
                     const uint32_t code = r.ReadU32();
                     r.ReadU8(); // con
                     const uint8_t loc = r.ReadU8();
@@ -624,7 +631,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1) {
                     a.raw_responsei = static_cast<int32_t>(i);
                     ctx.legal_actions.push_back(std::move(a));
                 }
-                if (forced == 0) {
+                ctx.cancelable = !any_forced;
+                if (!any_forced) {
                     LegalAction cancel;
                     cancel.action_id = id++;
                     cancel.category = "cancel";
@@ -673,27 +681,75 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1) {
                 submit_decision(ctx);
                 break;
             }
-            case MSG_SELECT_CARD:
-            case MSG_SELECT_TRIBUTE: {
-                last_msg_name = (msg == MSG_SELECT_CARD) ? "MSG_SELECT_CARD" : "MSG_SELECT_TRIBUTE";
+            case MSG_SELECT_CARD: {
+                last_msg_name = "MSG_SELECT_CARD";
                 DecisionContext ctx;
-                ctx.type = (msg == MSG_SELECT_CARD) ? DecisionType::SelectCard : DecisionType::SelectTribute;
+                ctx.type = DecisionType::SelectCard;
                 ctx.player = r.ReadU8();
                 ctx.cancelable = (r.ReadU8() != 0);
                 ctx.min_select = r.ReadU8();
                 ctx.max_select = r.ReadU8();
                 const uint8_t count = r.ReadU8();
+                std::vector<uint32_t> codes;
+                codes.reserve(count);
                 for (uint8_t i = 0; i < count; ++i) {
-                    SkipCardLoc(r);
-                    r.ReadU8(); // subseq or release_param
+                    const uint32_t code = r.ReadU32();
+                    r.ReadU32(); // select_info_location
+                    codes.push_back(code);
                 }
-                const uint8_t pick = std::min<uint8_t>(static_cast<uint8_t>(std::max<uint32_t>(1, ctx.min_select)), count);
+                const uint32_t min_sel = std::max<uint32_t>(1, ctx.min_select);
+                if (min_sel == 1) {
+                    for (uint8_t i = 0; i < count; ++i) {
+                        std::vector<uint8_t> resp = {1, i};
+                        ctx.legal_actions.push_back({i, "select_card", codes[i], 0, 0, i, 0, std::move(resp), true});
+                    }
+                } else {
+                    const uint8_t pick = static_cast<uint8_t>(std::min<uint32_t>(min_sel, count));
+                    std::vector<uint8_t> resp;
+                    resp.push_back(pick);
+                    for (uint8_t i = 0; i < pick; ++i) {
+                        resp.push_back(i);
+                    }
+                    ctx.legal_actions.push_back({0, "select_cards", 0, 0, 0, 0, 0, std::move(resp), true});
+                }
+                if (ctx.cancelable) {
+                    ctx.legal_actions.push_back({static_cast<uint32_t>(ctx.legal_actions.size()), "cancel", 0, 0, 0, 0, -1, {}, false});
+                }
+                submit_decision(ctx);
+                break;
+            }
+            case MSG_SELECT_TRIBUTE: {
+                last_msg_name = "MSG_SELECT_TRIBUTE";
+                DecisionContext ctx;
+                ctx.type = DecisionType::SelectTribute;
+                ctx.player = r.ReadU8();
+                ctx.cancelable = (r.ReadU8() != 0);
+                ctx.min_select = r.ReadU8();
+                ctx.max_select = r.ReadU8();
+                const uint8_t count = r.ReadU8();
+                std::vector<uint8_t> weights;
+                weights.reserve(count);
+                for (uint8_t i = 0; i < count; ++i) {
+                    r.ReadU32(); // code
+                    r.Skip(3);   // con, loc, seq
+                    const uint8_t release_param = r.ReadU8();
+                    weights.push_back(static_cast<uint8_t>(std::max<uint8_t>(1, release_param & 0xffU)));
+                }
+                std::vector<uint8_t> picked;
+                uint32_t sum = 0;
+                for (uint8_t i = 0; i < count && sum < ctx.min_select; ++i) {
+                    picked.push_back(i);
+                    sum += weights[i];
+                }
+                if (picked.empty() && count > 0) {
+                    picked.push_back(0);
+                }
                 std::vector<uint8_t> resp;
-                resp.push_back(pick);
-                for (uint8_t i = 0; i < pick; ++i) {
-                    resp.push_back(i);
+                resp.push_back(static_cast<uint8_t>(picked.size()));
+                for (uint8_t idx : picked) {
+                    resp.push_back(idx);
                 }
-                ctx.legal_actions.push_back({0, "select_first", 0, 0, 0, 0, 0, resp, true});
+                ctx.legal_actions.push_back({0, "select_tribute", 0, 0, 0, 0, 0, std::move(resp), true});
                 if (ctx.cancelable) {
                     ctx.legal_actions.push_back({1, "cancel", 0, 0, 0, 0, -1, {}, false});
                 }
