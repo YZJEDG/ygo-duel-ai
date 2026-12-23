@@ -52,6 +52,15 @@ struct DecisionContext {
     std::vector<LegalAction> legal_actions;
 };
 
+struct TimingWindowEvent {
+    uint32_t turn_count = 0;
+    uint16_t phase = 0;
+    uint8_t window_player = 0;
+    bool had_optional_chain = false;
+    bool player_activated = false;
+    uint32_t last_chain_code = 0;
+};
+
 class IDecisionAgent {
 public:
     virtual ~IDecisionAgent() = default;

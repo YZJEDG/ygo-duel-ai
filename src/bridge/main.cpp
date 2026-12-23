@@ -1,5 +1,7 @@
+#include "belief/belief_engine.h"
 #include "bridge/duel_runner.h"
 #include "bridge/state_exporter.h"
+#include "encoder/semantic_encoder.h"
 #include "ir/card_ir.h"
 
 #include <nlohmann/json.hpp>
@@ -20,6 +22,7 @@ int main(int argc, char* argv[]) {
     std::string deck1 = "assets/decks/test_vanilla_p1.ydk";
     std::string ir_path = "data/card_ir/cards_ir.json";
     bool dump_state = false;
+    bool dump_encoded_state = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -35,6 +38,8 @@ int main(int argc, char* argv[]) {
             ir_path = argv[++i];
         } else if (arg == "--dump-state") {
             dump_state = true;
+        } else if (arg == "--dump-encoded-state") {
+            dump_encoded_state = true;
         }
     }
 
@@ -62,6 +67,10 @@ int main(int argc, char* argv[]) {
     std::string last_retry_msg;
     bool has_sample = false;
     ygo_ai::FullDuelState sample_state;
+    ygo_ai::DecisionContext sample_context;
+    ygo_ai::BeliefEngine belief(0, ir_loaded ? &ir_db : nullptr);
+    bool has_belief_sample = false;
+    ygo_ai::BeliefSnapshot sample_belief;
 
     const auto t0 = std::chrono::steady_clock::now();
     for (int m = 0; m < matches; ++m) {
@@ -94,6 +103,16 @@ int main(int argc, char* argv[]) {
         if (!has_sample && r.has_sample_state) {
             sample_state = r.sample_state;
             has_sample = true;
+            if (r.has_sample_context) {
+                sample_context = r.sample_context;
+                belief.Reset(0);
+                belief.ObserveState(r.sample_state);
+                for (const auto& evt : r.timing_events) {
+                    belief.ObserveTimingWindow(evt);
+                }
+                sample_belief = belief.GetSnapshot();
+                has_belief_sample = true;
+            }
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -154,7 +173,10 @@ int main(int argc, char* argv[]) {
         out["ir_samples"] = std::move(ir_samples);
     }
 
-    if (dump_state && has_sample) {
+    if (dump_encoded_state && has_belief_sample) {
+        ygo_ai::SemanticEncoder encoder(ir_loaded ? &ir_db : nullptr);
+        out["encoded_state"] = encoder.EncodeDecisionContext(sample_context, &sample_belief);
+    } else if (dump_state && has_sample) {
         out["sample_state"] = ygo_ai::ToJson(sample_state);
     } else if (has_sample) {
         const auto sj = ygo_ai::ToJson(sample_state);

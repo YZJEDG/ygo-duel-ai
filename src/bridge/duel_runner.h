@@ -28,6 +28,9 @@ struct DuelResult {
     std::string last_retry_msg;
     FullDuelState sample_state;
     bool has_sample_state = false;
+    DecisionContext sample_context;
+    bool has_sample_context = false;
+    std::vector<TimingWindowEvent> timing_events;
 };
 
 class DuelRunner {

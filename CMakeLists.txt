@@ -45,6 +45,8 @@ add_executable(headless_harness
     src/bridge/state_exporter.cpp
     src/bridge/random_agent.cpp
     src/ir/card_ir.cpp
+    src/belief/belief_engine.cpp
+    src/encoder/semantic_encoder.cpp
 )
 
 target_include_directories(headless_harness PRIVATE

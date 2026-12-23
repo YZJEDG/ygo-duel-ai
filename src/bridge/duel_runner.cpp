@@ -341,6 +341,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1) {
                 if (!result.has_sample_state && result.decisions == 2) {
                     result.sample_state = ctx.state;
                     result.has_sample_state = true;
+                    result.sample_context = ctx;
+                    result.has_sample_context = true;
                 }
                 IDecisionAgent& agent = (ctx.player == 0) ? p0 : p1;
                 uint32_t idx = 0;
@@ -350,6 +352,18 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1) {
                         idx = 0;
                     }
                     const LegalAction& act = ctx.legal_actions[idx];
+                    if (ctx.type == DecisionType::SelectChain) {
+                        TimingWindowEvent evt;
+                        evt.turn_count = ctx.state.turn_count;
+                        evt.phase = ctx.state.phase;
+                        evt.window_player = ctx.player;
+                        evt.had_optional_chain = ctx.cancelable;
+                        evt.player_activated = (act.category != "cancel");
+                        evt.last_chain_code = ctx.state.current_chain.empty()
+                                                  ? 0
+                                                  : ctx.state.current_chain.back().code;
+                        result.timing_events.push_back(evt);
+                    }
                     if (act.is_bytes_response) {
                         uint8_t resp_buf[512]{};
                         const size_t n = std::min(act.raw_responseb.size(), sizeof(resp_buf));
@@ -368,6 +382,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1) {
             case MSG_RETRY:
                 ++result.retry_count;
                 result.last_retry_msg = last_msg_name;
+                std::cerr << "[retry] turn=" << result.turns << " dec=" << result.decisions
+                          << " last_msg=" << last_msg_name << "\n";
                 ended = true;
                 break;
             case MSG_WIN: {
