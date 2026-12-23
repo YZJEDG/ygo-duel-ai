@@ -9,6 +9,15 @@
 namespace ygo_ai {
 
 struct BeliefSnapshot;
+struct DuelConfig;
+struct RecordedAction;
+
+struct RecordedAction {
+    uint8_t player = 0;
+    bool is_bytes = false;
+    int32_t responsei = 0;
+    std::vector<uint8_t> responseb;
+};
 
 enum class DecisionType {
     IdleCmd,
@@ -62,12 +71,16 @@ struct TimingWindowEvent {
     bool had_optional_chain = false;
     bool player_activated = false;
     uint32_t last_chain_code = 0;
+    uint32_t turn_summon_count = 0;
+    bool is_summon_window = false;
 };
 
 class IDecisionAgent {
 public:
     virtual ~IDecisionAgent() = default;
     virtual uint32_t ChooseActionIndex(const DecisionContext& ctx) = 0;
+    virtual void BindReplayContext(const DuelConfig* /*cfg*/,
+                                     const std::vector<RecordedAction>* /*prefix*/) {}
 };
 
 } // namespace ygo_ai

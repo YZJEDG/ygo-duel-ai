@@ -41,8 +41,11 @@ public:
     void ObserveState(const FullDuelState& state);
     void ObserveTimingWindow(const TimingWindowEvent& evt);
     void ObserveNoResponseOpportunity(uint32_t my_action_code);
+    void ObserveDraw(uint8_t player, uint32_t count);
 
     BeliefSnapshot GetSnapshot() const;
+
+    static std::string ClassifyHandtrapTag(uint32_t code, const CardIRDatabase* ir_db);
 
 private:
     void InitDefaultPriors();
@@ -55,6 +58,7 @@ private:
     uint32_t opp_deck_count_ = 0;
     std::unordered_map<uint32_t, uint32_t> opp_known_card_counts_;
     std::vector<HandtrapBelief> beliefs_;
+    std::unordered_map<std::string, double> prior_deck_rate_;
 };
 
 } // namespace ygo_ai

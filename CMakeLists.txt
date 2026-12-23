@@ -38,9 +38,8 @@ else()
     target_compile_options(ocgcore PRIVATE -w)
 endif()
 
-# Headless harness executable
-add_executable(headless_harness
-    src/bridge/main.cpp
+# Shared core library (L1-L5)
+add_library(ygo_ai_core STATIC
     src/bridge/duel_runner.cpp
     src/bridge/state_exporter.cpp
     src/bridge/random_agent.cpp
@@ -49,21 +48,47 @@ add_executable(headless_harness
     src/encoder/semantic_encoder.cpp
     src/decision/ir_heuristic_agent.cpp
     src/decision/external_stdio_agent.cpp
+    src/decision/rollout_search_agent.cpp
 )
 
-target_include_directories(headless_harness PRIVATE
+target_include_directories(ygo_ai_core PUBLIC
     src
     third_party/ygopro-core
     third_party
 )
 
-target_link_libraries(headless_harness PRIVATE
+target_link_libraries(ygo_ai_core PUBLIC
     ocgcore
     sqlite3_static
 )
 
 if (MSVC)
+    target_compile_options(ygo_ai_core PRIVATE /utf-8 /W4)
+else()
+    target_compile_options(ygo_ai_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Headless harness executable
+add_executable(headless_harness
+    src/bridge/main.cpp
+)
+target_link_libraries(headless_harness PRIVATE ygo_ai_core)
+if (MSVC)
     target_compile_options(headless_harness PRIVATE /utf-8 /W4)
 else()
     target_compile_options(headless_harness PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# CTest regression suite
+enable_testing()
+add_executable(test_core_invariants
+    tests/test_core_invariants.cpp
+)
+target_link_libraries(test_core_invariants PRIVATE ygo_ai_core)
+if (MSVC)
+    target_compile_options(test_core_invariants PRIVATE /utf-8 /W4)
+else()
+    target_compile_options(test_core_invariants PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_test(NAME core_invariants COMMAND test_core_invariants WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

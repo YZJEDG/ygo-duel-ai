@@ -9,6 +9,18 @@
 
 namespace ygo_ai {
 
+struct EffectIR {
+    std::string effect_id;
+    std::vector<std::string> effect_type;
+    std::vector<std::string> event_codes;
+    std::vector<std::string> range;
+    std::vector<std::string> categories;
+    bool has_hopt = false;
+    std::vector<std::string> cost_actions;
+    std::vector<std::string> op_actions;
+    std::vector<std::string> cost_tags;
+};
+
 struct CardIR {
     uint32_t code = 0;
     std::string name;
@@ -33,9 +45,16 @@ struct CardIR {
     std::vector<std::string> locks;
     std::vector<std::string> bridge_tags;
 
+    // v2 3-layer fields (backward compatible with v1 JSON)
+    std::string parse_confidence = "fallback";
+    std::vector<EffectIR> effects;
+
     bool HasCategory(std::string_view cat) const;
     bool HasLock(std::string_view lock) const;
     bool HasTriggerEvent(std::string_view ev) const;
+    bool HasBeneficialCost() const;
+    bool HasCostAction(std::string_view action) const;
+    bool HasOpAction(std::string_view action) const;
 };
 
 class CardIRDatabase {

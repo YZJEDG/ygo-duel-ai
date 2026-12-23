@@ -4,6 +4,7 @@
 #include "bridge/state_exporter.h"
 #include "decision/external_stdio_agent.h"
 #include "decision/ir_heuristic_agent.h"
+#include "decision/rollout_search_agent.h"
 #include "encoder/semantic_encoder.h"
 #include "ir/card_ir.h"
 
@@ -16,8 +17,6 @@
 #include <iostream>
 #include <memory>
 #include <string>
-#include <unordered_set>
-#include <vector>
 
 namespace {
 
@@ -25,12 +24,23 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
     const std::string& kind,
     const ygo_ai::CardIRDatabase* ir_db,
     uint32_t seed,
-    const std::string& name) {
+    const std::string& name,
+    uint32_t rollout_k) {
     if (kind == "ir_heuristic") {
         return std::make_unique<ygo_ai::IRHeuristicAgent>(ir_db, seed);
     }
     if (kind == "stdio") {
         return std::make_unique<ygo_ai::ExternalStdioAgent>(ir_db, name);
+    }
+    if (kind == "rollout_search") {
+        ygo_ai::RolloutSearchConfig scfg;
+        scfg.determinizations = rollout_k;
+        scfg.max_candidates = 4;
+        scfg.max_rollout_turns = 25;
+        scfg.max_rollout_decisions = 120;
+        scfg.max_rollouts_per_match = 640;
+        scfg.seed = seed;
+        return std::make_unique<ygo_ai::RolloutSearchAgent>(ir_db, scfg);
     }
     return std::make_unique<ygo_ai::RandomHeuristicAgent>(seed);
 }
@@ -45,8 +55,11 @@ int main(int argc, char* argv[]) {
     std::string ir_path = "data/card_ir/cards_ir.json";
     std::string p0_kind = "random";
     std::string p1_kind = "random";
+    uint32_t rollout_k = 4;
     bool dump_state = false;
     bool dump_encoded_state = false;
+    bool swap_seats = false;
+    bool eval_belief = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -64,14 +77,21 @@ int main(int argc, char* argv[]) {
             p0_kind = argv[++i];
         } else if (arg == "--p1-agent" && i + 1 < argc) {
             p1_kind = argv[++i];
+        } else if (arg == "--rollout-k" && i + 1 < argc) {
+            rollout_k = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--dump-state") {
             dump_state = true;
         } else if (arg == "--dump-encoded-state") {
             dump_encoded_state = true;
+        } else if (arg == "--swap-seats") {
+            swap_seats = true;
+        } else if (arg == "--eval-belief") {
+            eval_belief = true;
         }
     }
 
     const bool stdio_mode = (p0_kind == "stdio" || p1_kind == "stdio");
+    const bool need_record = (p0_kind == "rollout_search" || p1_kind == "rollout_search");
 
     ygo_ai::CardIRDatabase ir_db;
     bool ir_loaded = false;
@@ -87,13 +107,20 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    int wins[3] = {0, 0, 0};
+    int wins_seat[3] = {0, 0, 0}; // p0_seat, p1_seat, draw
+    int agent_a_wins = 0;
+    int agent_b_wins = 0;
+    int total_games = 0;
     uint64_t total_turns = 0;
     uint64_t total_decisions = 0;
     uint64_t total_retries = 0;
     uint64_t total_script_errors = 0;
     uint64_t total_fow_violations = 0;
     uint64_t total_chain_windows = 0;
+    uint64_t total_search_calls = 0;
+    uint64_t total_rollouts = 0;
+    double total_search_ms = 0.0;
+    ygo_ai::BeliefEvalStats belief_stats;
     std::string last_retry_msg;
     bool has_sample = false;
     ygo_ai::FullDuelState sample_state;
@@ -102,35 +129,58 @@ int main(int argc, char* argv[]) {
     bool has_belief_sample = false;
     ygo_ai::BeliefSnapshot sample_belief;
 
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int m = 0; m < matches; ++m) {
-        const uint32_t seed = base_seed + static_cast<uint32_t>(m);
+    auto run_one = [&](uint32_t seed, bool swapped) {
         ygo_ai::DuelConfig cfg;
         cfg.cdb_path = "assets/cards.cdb";
         cfg.script_dir = "third_party/ygopro-scripts";
-        cfg.deck0_path = deck0;
-        cfg.deck1_path = deck1;
+        cfg.deck0_path = swapped ? deck1 : deck0;
+        cfg.deck1_path = swapped ? deck0 : deck1;
         cfg.seed = seed;
+        cfg.record_actions = need_record;
+        cfg.eval_belief = eval_belief;
 
-        auto p0 = CreateAgent(p0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U, "p0");
-        auto p1 = CreateAgent(p1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU, "p1");
+        const std::string& seat0_kind = swapped ? p1_kind : p0_kind;
+        const std::string& seat1_kind = swapped ? p0_kind : p1_kind;
+
+        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U, "p0", rollout_k);
+        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU, "p1", rollout_k);
 
         ygo_ai::DuelRunner runner(cfg);
         const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
 
-        if (r.winner == 0) {
-            ++wins[0];
-        } else if (r.winner == 1) {
-            ++wins[1];
-        } else {
-            ++wins[2];
+        if (auto* rs = dynamic_cast<ygo_ai::RolloutSearchAgent*>(p0.get())) {
+            total_search_calls += rs->SearchCalls();
+            total_rollouts += rs->RolloutsRun();
+            total_search_ms += rs->TotalSearchMs();
         }
+        if (auto* rs = dynamic_cast<ygo_ai::RolloutSearchAgent*>(p1.get())) {
+            total_search_calls += rs->SearchCalls();
+            total_rollouts += rs->RolloutsRun();
+            total_search_ms += rs->TotalSearchMs();
+        }
+
+        ++total_games;
+        if (r.winner == 0) {
+            ++wins_seat[0];
+            if (swapped) ++agent_b_wins;
+            else ++agent_a_wins;
+        } else if (r.winner == 1) {
+            ++wins_seat[1];
+            if (swapped) ++agent_a_wins;
+            else ++agent_b_wins;
+        } else {
+            ++wins_seat[2];
+        }
+
         total_turns += r.turns;
         total_decisions += r.decisions;
         total_retries += r.retry_count;
         total_script_errors += r.script_errors;
         total_fow_violations += r.fog_of_war_violations;
         total_chain_windows += r.chain_windows;
+        if (eval_belief) {
+            belief_stats.Merge(r.belief_eval);
+        }
         if (!r.last_retry_msg.empty()) {
             last_retry_msg = r.last_retry_msg;
         }
@@ -163,21 +213,38 @@ int main(int argc, char* argv[]) {
             };
             std::cout << end_msg.dump() << "\n" << std::flush;
         }
+    };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int m = 0; m < matches; ++m) {
+        const uint32_t seed = base_seed + static_cast<uint32_t>(m);
+        run_one(seed, false);
+        if (swap_seats) {
+            run_one(seed, true);
+        }
     }
     const auto t1 = std::chrono::steady_clock::now();
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
     nlohmann::json out = {
         {"matches", matches},
+        {"swap_seats", swap_seats},
+        {"pairs", swap_seats ? matches : 0},
+        {"total_games", total_games},
         {"p0_agent", p0_kind},
         {"p1_agent", p1_kind},
         {"deck0", deck0},
         {"deck1", deck1},
-        {"wins_p0", wins[0]},
-        {"wins_p1", wins[1]},
-        {"draws_or_unresolved", wins[2]},
-        {"avg_turns", matches > 0 ? static_cast<double>(total_turns) / matches : 0.0},
-        {"avg_decisions", matches > 0 ? static_cast<double>(total_decisions) / matches : 0.0},
+        {"wins_p0", wins_seat[0]},
+        {"wins_p1", wins_seat[1]},
+        {"draws_or_unresolved", wins_seat[2]},
+        {"p0_first_turn_win_rate", total_games > 0 ? static_cast<double>(wins_seat[0]) / total_games : 0.0},
+        {"agent_a_wins", agent_a_wins},
+        {"agent_b_wins", agent_b_wins},
+        {"agent_a_win_rate", total_games > 0 ? static_cast<double>(agent_a_wins) / total_games : 0.0},
+        {"agent_b_win_rate", total_games > 0 ? static_cast<double>(agent_b_wins) / total_games : 0.0},
+        {"avg_turns", total_games > 0 ? static_cast<double>(total_turns) / total_games : 0.0},
+        {"avg_decisions", total_games > 0 ? static_cast<double>(total_decisions) / total_games : 0.0},
         {"elapsed_ms", elapsed_ms},
         {"retry_count", total_retries},
         {"last_retry_msg", last_retry_msg},
@@ -189,22 +256,30 @@ int main(int argc, char* argv[]) {
         {"ir_load_ms", ir_load_ms}
     };
 
+    if (need_record) {
+        out["rollout_k"] = rollout_k;
+        out["search_calls"] = total_search_calls;
+        out["rollouts_run"] = total_rollouts;
+        out["total_search_ms"] = total_search_ms;
+    }
+
+    if (eval_belief) {
+        nlohmann::json per_tag = nlohmann::json::object();
+        for (const auto& kv : belief_stats.tag_samples) {
+            per_tag[kv.first] = belief_stats.tag_brier_sum[kv.first] / kv.second;
+        }
+        out["belief_samples"] = belief_stats.samples;
+        out["brier_score"] = belief_stats.samples > 0
+                                 ? belief_stats.brier_sum / static_cast<double>(belief_stats.samples)
+                                 : 0.0;
+        out["brier_by_tag"] = std::move(per_tag);
+    }
+
     if (dump_encoded_state && has_belief_sample) {
         ygo_ai::SemanticEncoder encoder(ir_loaded ? &ir_db : nullptr);
         out["encoded_state"] = encoder.EncodeDecisionContext(sample_context, &sample_belief);
     } else if (dump_state && has_sample) {
         out["sample_state"] = ygo_ai::ToJson(sample_state);
-    } else if (has_sample) {
-        const auto sj = ygo_ai::ToJson(sample_state);
-        out["sample_summary"] = {
-            {"turn_count", sj["turn_count"]},
-            {"phase", sj["phase"]},
-            {"lp", sj["lp"]},
-            {"field_cards_count", sj["field_cards"].size()},
-            {"my_deck_size", sj["my_deck_multiset"].size()},
-            {"my_deck_sorted", sj["my_deck_sorted"]},
-            {"opp_deck_count", sj["opp_deck_count"]}
-        };
     }
 
     if (stdio_mode) {

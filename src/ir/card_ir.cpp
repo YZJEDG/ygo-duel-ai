@@ -27,6 +27,34 @@ bool CardIR::HasTriggerEvent(std::string_view ev) const {
     return Contains(trigger_events, ev);
 }
 
+bool CardIR::HasBeneficialCost() const {
+    for (const auto& eff : effects) {
+        if (Contains(eff.cost_tags, "GY_SETUP_COST") ||
+            Contains(eff.cost_tags, "DESTROY_SYNERGY_COST")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CardIR::HasCostAction(std::string_view action) const {
+    for (const auto& eff : effects) {
+        if (Contains(eff.cost_actions, action)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CardIR::HasOpAction(std::string_view action) const {
+    for (const auto& eff : effects) {
+        if (Contains(eff.op_actions, action)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool CardIRDatabase::LoadFromFile(const std::string& json_path, std::string* err_msg) {
     std::ifstream ifs(json_path);
     if (!ifs.is_open()) {
@@ -80,6 +108,24 @@ bool CardIRDatabase::LoadFromFile(const std::string& json_path, std::string* err
         c.has_hopt = j.value("has_hopt", false);
         c.locks = j.value("locks", std::vector<std::string>{});
         c.bridge_tags = j.value("bridge_tags", std::vector<std::string>{});
+        c.parse_confidence = j.value("parse_confidence", std::string{"fallback"});
+
+        if (j.contains("effects") && j["effects"].is_array()) {
+            c.effects.reserve(j["effects"].size());
+            for (const auto& ej : j["effects"]) {
+                EffectIR e;
+                e.effect_id = ej.value("effect_id", std::string{});
+                e.effect_type = ej.value("effect_type", std::vector<std::string>{});
+                e.event_codes = ej.value("event_codes", std::vector<std::string>{});
+                e.range = ej.value("range", std::vector<std::string>{});
+                e.categories = ej.value("categories", std::vector<std::string>{});
+                e.has_hopt = ej.value("has_hopt", false);
+                e.cost_actions = ej.value("cost_actions", std::vector<std::string>{});
+                e.op_actions = ej.value("op_actions", std::vector<std::string>{});
+                e.cost_tags = ej.value("cost_tags", std::vector<std::string>{});
+                c.effects.push_back(std::move(e));
+            }
+        }
         cards_.emplace(c.code, std::move(c));
     }
     return true;

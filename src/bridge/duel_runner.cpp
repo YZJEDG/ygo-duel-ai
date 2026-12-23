@@ -3,8 +3,11 @@
 #include "bridge/random_agent.h"
 #include "ir/card_ir.h"
 
+#include "card.h"
 #include "card_data.h"
 #include "common.h"
+#include "duel.h"
+#include "field.h"
 #include "ocgapi.h"
 #include <sqlite3.h>
 
@@ -12,18 +15,26 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ygo_ai {
 
 namespace {
 
+struct DeckData {
+    std::vector<uint32_t> main;
+    std::vector<uint32_t> extra;
+};
+
 struct CoreEnv {
     std::unordered_map<uint32_t, card_data> cards;
+    std::unordered_map<std::string, DeckData> deck_cache;
+    std::unordered_map<std::string, std::vector<uint8_t>> script_cache;
     std::string script_dir;
-    std::vector<uint8_t> script_buf;
     uint32_t script_errors = 0;
     std::string loaded_cdb;
 };
@@ -56,21 +67,33 @@ uint8_t* ScriptReaderCallback(const char* script_name, int* len) {
         rel = rel.substr(2);
     }
     std::string full_path = g_env.script_dir + "/" + rel;
+    auto it = g_env.script_cache.find(full_path);
+    if (it != g_env.script_cache.end()) {
+        if (it->second.empty()) {
+            *len = 0;
+            return nullptr;
+        }
+        *len = static_cast<int>(it->second.size());
+        return it->second.data();
+    }
     std::ifstream ifs(full_path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
+        g_env.script_cache.emplace(full_path, std::vector<uint8_t>{});
         *len = 0;
         return nullptr;
     }
     auto size = ifs.tellg();
     if (size <= 0) {
+        g_env.script_cache.emplace(full_path, std::vector<uint8_t>{});
         *len = 0;
         return nullptr;
     }
-    g_env.script_buf.resize(static_cast<size_t>(size));
+    std::vector<uint8_t> buf(static_cast<size_t>(size));
     ifs.seekg(0, std::ios::beg);
-    ifs.read(reinterpret_cast<char*>(g_env.script_buf.data()), size);
-    *len = static_cast<int>(g_env.script_buf.size());
-    return g_env.script_buf.data();
+    ifs.read(reinterpret_cast<char*>(buf.data()), size);
+    auto [ins_it, _] = g_env.script_cache.emplace(full_path, std::move(buf));
+    *len = static_cast<int>(ins_it->second.size());
+    return ins_it->second.data();
 }
 
 uint32_t MessageHandlerCallback(intptr_t pduel, uint32_t msg_type) {
@@ -126,54 +149,36 @@ bool EnsureEnvLoaded(const std::string& cdb_path, const std::string& script_dir)
     return !g_env.cards.empty();
 }
 
-struct DeckData {
-    std::vector<uint32_t> main;
-    std::vector<uint32_t> extra;
-};
-
-DeckData LoadYdk(const std::string& path) {
+const DeckData& LoadYdkCached(const std::string& path) {
+    auto it = g_env.deck_cache.find(path);
+    if (it != g_env.deck_cache.end()) {
+        return it->second;
+    }
     DeckData d;
     std::ifstream ifs(path);
-    if (!ifs.is_open()) {
-        return d;
-    }
-    std::string line;
-    int section = 0;
-    while (std::getline(ifs, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        if (line.empty()) {
-            continue;
-        }
-        if (line == "#main") {
-            section = 1;
-            continue;
-        }
-        if (line == "#extra") {
-            section = 2;
-            continue;
-        }
-        if (line == "!side") {
-            section = 3;
-            continue;
-        }
-        if (line[0] == '#') {
-            continue;
-        }
-        uint32_t code = 0;
-        try {
-            code = static_cast<uint32_t>(std::stoul(line));
-        } catch (...) {
-            continue;
-        }
-        if (section == 1) {
-            d.main.push_back(code);
-        } else if (section == 2) {
-            d.extra.push_back(code);
+    if (ifs.is_open()) {
+        std::string line;
+        int section = 0;
+        while (std::getline(ifs, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) continue;
+            if (line == "#main") { section = 1; continue; }
+            if (line == "#extra") { section = 2; continue; }
+            if (line == "!side") { section = 3; continue; }
+            if (line[0] == '#') continue;
+            uint32_t code = 0;
+            try {
+                code = static_cast<uint32_t>(std::stoul(line));
+            } catch (...) {
+                continue;
+            }
+            if (section == 1) d.main.push_back(code);
+            else if (section == 2) d.extra.push_back(code);
         }
     }
-    return d;
+    return g_env.deck_cache.emplace(path, std::move(d)).first->second;
 }
 
 class BufReader {
@@ -251,11 +256,9 @@ bool SelectSumDFS(const std::vector<std::pair<int32_t, int32_t>>& params,
     if (idx >= params.size() || acc < 0 || static_cast<int32_t>(chosen.size()) >= max_cnt) {
         return false;
     }
-    // Option 1: skip
     if (SelectSumDFS(params, idx + 1, acc, min_cnt, max_cnt, chosen)) {
         return true;
     }
-    // Option 2: pick using o1
     const int32_t o1 = params[idx].first;
     const int32_t o2 = params[idx].second;
     if (o1 > 0 && o1 <= acc) {
@@ -275,87 +278,177 @@ bool SelectSumDFS(const std::vector<std::pair<int32_t, int32_t>>& params,
     return false;
 }
 
-} // namespace
+void DeterminizeHiddenState(intptr_t pduel, uint8_t perspective_player, uint32_t det_seed) {
+    if (pduel == 0 || perspective_player > 1) {
+        return;
+    }
+    auto* pd = reinterpret_cast<duel*>(pduel);
+    field* gf = pd->game_field;
+    if (!gf) {
+        return;
+    }
+    std::mt19937 rng(det_seed);
 
-DuelRunner::DuelRunner(DuelConfig config)
-    : config_(std::move(config)) {}
+    // 1. Fair-view iron rule: ALWAYS shuffle self main deck so search never peeks own top deck
+    auto& my_main = gf->player[perspective_player].list_main;
+    std::shuffle(my_main.begin(), my_main.end(), rng);
+    for (size_t i = 0; i < my_main.size(); ++i) {
+        if (my_main[i]) {
+            my_main[i]->current.sequence = static_cast<uint8_t>(i);
+        }
+    }
 
-DuelRunner::~DuelRunner() {
-    if (pduel_ != 0) {
-        end_duel(pduel_);
-        pduel_ = 0;
+    // 2. Shuffle opponent's hidden hand cards + opponent's main deck together
+    const uint8_t opp = static_cast<uint8_t>(1 - perspective_player);
+    auto& opp_hand = gf->player[opp].list_hand;
+    auto& opp_main = gf->player[opp].list_main;
+
+    std::vector<size_t> hidden_hand_slots;
+    std::vector<card*> pool;
+    for (size_t i = 0; i < opp_hand.size(); ++i) {
+        card* c = opp_hand[i];
+        if (c && !c->is_position(POS_FACEUP)) {
+            hidden_hand_slots.push_back(i);
+            pool.push_back(c);
+        }
+    }
+    const size_t hidden_hand_cnt = hidden_hand_slots.size();
+    for (card* c : opp_main) {
+        pool.push_back(c);
+    }
+    if (pool.size() > 1) {
+        std::shuffle(pool.begin(), pool.end(), rng);
+        for (size_t k = 0; k < hidden_hand_cnt; ++k) {
+            card* c = pool[k];
+            const size_t slot = hidden_hand_slots[k];
+            opp_hand[slot] = c;
+            if (c) {
+                c->current.location = LOCATION_HAND;
+                c->current.sequence = static_cast<uint8_t>(slot);
+            }
+        }
+        for (size_t k = 0; k < opp_main.size(); ++k) {
+            card* c = pool[hidden_hand_cnt + k];
+            opp_main[k] = c;
+            if (c) {
+                c->current.location = LOCATION_DECK;
+                c->current.sequence = static_cast<uint8_t>(k);
+            }
+        }
     }
 }
 
-DuelResult DuelRunner::RunRandomMatch(const CardIRDatabase* ir_db) {
-    RandomHeuristicAgent p0(config_.seed ^ 0xA5A5A5A5U);
-    RandomHeuristicAgent p1(config_.seed ^ 0x5A5A5A5AU);
-    return RunMatch(p0, p1, ir_db);
+// Side-channel evaluator ONLY (never fed back into BeliefEngine or agents)
+void EvaluateBeliefSideChannel(intptr_t pduel,
+                               const BeliefSnapshot& snap,
+                               const CardIRDatabase* ir_db,
+                               BeliefEvalStats& stats) {
+    if (pduel == 0 || snap.perspective_player > 1) {
+        return;
+    }
+    auto* pd = reinterpret_cast<duel*>(pduel);
+    field* gf = pd->game_field;
+    if (!gf) {
+        return;
+    }
+    const uint8_t opp = static_cast<uint8_t>(1 - snap.perspective_player);
+    std::unordered_set<std::string> true_tags;
+    for (card* c : gf->player[opp].list_hand) {
+        if (!c) continue;
+        const std::string tag = BeliefEngine::ClassifyHandtrapTag(c->data.code, ir_db);
+        if (!tag.empty()) {
+            true_tags.insert(tag);
+        }
+    }
+    for (const auto& hb : snap.handtrap_beliefs) {
+        const double y = true_tags.count(hb.archetype_tag) ? 1.0 : 0.0;
+        const double diff = hb.probability - y;
+        const double b = diff * diff;
+        stats.brier_sum += b;
+        stats.samples += 1;
+        stats.tag_brier_sum[hb.archetype_tag] += b;
+        stats.tag_samples[hb.archetype_tag] += 1;
+    }
 }
 
-DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const CardIRDatabase* ir_db) {
-    DuelResult result;
-
-    if (!EnsureEnvLoaded(config_.cdb_path, config_.script_dir)) {
-        result.script_errors = 1;
-        return result;
+intptr_t CreateAndStartDuel(const DuelConfig& cfg) {
+    if (!EnsureEnvLoaded(cfg.cdb_path, cfg.script_dir)) {
+        return 0;
     }
-
     set_card_reader(CardReaderCallback);
     set_script_reader(ScriptReaderCallback);
     set_message_handler(MessageHandlerCallback);
 
-    const uint32_t err_before = g_env.script_errors;
-
-    const DeckData d0 = LoadYdk(config_.deck0_path);
-    const DeckData d1 = LoadYdk(config_.deck1_path);
+    const DeckData& d0 = LoadYdkCached(cfg.deck0_path);
+    const DeckData& d1 = LoadYdkCached(cfg.deck1_path);
     if (d0.main.empty() || d1.main.empty()) {
-        result.script_errors = 1;
-        return result;
+        return 0;
     }
 
-    if (pduel_ != 0) {
-        end_duel(pduel_);
-        pduel_ = 0;
+    intptr_t pd = create_duel(cfg.seed);
+    if (pd == 0) {
+        return 0;
     }
-
-    pduel_ = create_duel(config_.seed);
-    if (pduel_ == 0) {
-        result.script_errors = 1;
-        return result;
-    }
-
-    set_player_info(pduel_, 0, 8000, 5, 1);
-    set_player_info(pduel_, 1, 8000, 5, 1);
+    set_player_info(pd, 0, 8000, 5, 1);
+    set_player_info(pd, 1, 8000, 5, 1);
 
     for (auto it = d0.main.rbegin(); it != d0.main.rend(); ++it) {
-        new_card(pduel_, *it, 0, 0, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
+        new_card(pd, *it, 0, 0, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
     }
     for (auto it = d0.extra.rbegin(); it != d0.extra.rend(); ++it) {
-        new_card(pduel_, *it, 0, 0, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
+        new_card(pd, *it, 0, 0, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
     }
     for (auto it = d1.main.rbegin(); it != d1.main.rend(); ++it) {
-        new_card(pduel_, *it, 1, 1, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
+        new_card(pd, *it, 1, 1, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
     }
     for (auto it = d1.extra.rbegin(); it != d1.extra.rend(); ++it) {
-        new_card(pduel_, *it, 1, 1, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
+        new_card(pd, *it, 1, 1, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
     }
+    start_duel(pd, 5 << 16);
+    return pd;
+}
 
-    start_duel(pduel_, 5 << 16); // Master Rule 2020
+DuelResult DriveDuelLoop(
+    intptr_t pduel,
+    const DuelConfig& cfg,
+    IDecisionAgent& p0,
+    IDecisionAgent& p1,
+    const CardIRDatabase* ir_db,
+    const std::vector<RecordedAction>* replay_prefix,
+    bool do_determinize,
+    uint8_t det_perspective,
+    uint32_t det_seed,
+    uint32_t forced_first_action_index,
+    bool has_forced_action,
+    bool stop_after_prefix) {
+    DuelResult result;
+    const uint32_t err_before = g_env.script_errors;
 
     BeliefEngine belief_p0(0, ir_db);
     BeliefEngine belief_p1(1, ir_db);
+    if (!cfg.fast_rollout_mode) {
+        const DeckData& d0 = LoadYdkCached(cfg.deck0_path);
+        const DeckData& d1 = LoadYdkCached(cfg.deck1_path);
+        belief_p0.LoadOpponentPriorDeck(d1.main);
+        belief_p1.LoadOpponentPriorDeck(d0.main);
+    }
 
     std::vector<uint8_t> msg_buf(0x20000);
     bool ended = false;
     std::string last_msg_name;
     std::string last_diag;
+    uint32_t turn_summon_count = 0;
+    bool last_was_summon = false;
     bool pending_opp_check = false;
     uint8_t pending_actor = 0;
     uint32_t pending_action_code = 0;
+    size_t replay_idx = 0;
+    bool forced_pending = has_forced_action;
+    bool determinized_done = false;
+    const size_t prefix_len = replay_prefix ? replay_prefix->size() : 0;
 
-    while (!ended && result.turns <= config_.max_turns && result.decisions <= config_.max_decisions) {
-        const uint32_t res = process(pduel_);
+    while (!ended && result.turns <= cfg.max_turns && result.decisions <= cfg.max_decisions) {
+        const uint32_t res = process(pduel);
         const int32_t len = static_cast<int32_t>(res & PROCESSOR_BUFFER_LEN);
         if (len <= 0) {
             if (res & PROCESSOR_END) {
@@ -363,43 +456,88 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
             }
             continue;
         }
-        const int32_t got = get_message(pduel_, msg_buf.data());
+        const int32_t got = get_message(pduel, msg_buf.data());
         BufReader r(msg_buf.data(), got);
 
         while (r.Remaining() > 0 && !ended) {
             const uint8_t msg = r.ReadU8();
             auto submit_decision = [&](DecisionContext& ctx, const std::string& diag) {
-                ctx.state = ExportFullState(pduel_, ctx.player);
-                result.fog_of_war_violations += CheckFogOfWar(ctx.state);
-
-                BeliefEngine& my_belief = (ctx.player == 0) ? belief_p0 : belief_p1;
-                my_belief.ObserveState(ctx.state);
-                const BeliefSnapshot snap = my_belief.GetSnapshot();
-                ctx.belief = &snap;
-
-                if (pending_opp_check && ctx.type != DecisionType::SelectChain) {
-                    BeliefEngine& actor_belief = (pending_actor == 0) ? belief_p0 : belief_p1;
-                    actor_belief.ObserveNoResponseOpportunity(pending_action_code);
-                    pending_opp_check = false;
+                const bool in_replay = (replay_prefix != nullptr && replay_idx < prefix_len);
+                if (in_replay) {
+                    const RecordedAction& rec = (*replay_prefix)[replay_idx++];
+                    if (rec.is_bytes) {
+                        uint8_t resp_buf[512]{};
+                        const size_t n = std::min(rec.responseb.size(), sizeof(resp_buf));
+                        if (n > 0) std::memcpy(resp_buf, rec.responseb.data(), n);
+                        set_responseb(pduel, resp_buf);
+                    } else {
+                        set_responsei(pduel, rec.responsei);
+                    }
+                    ++result.decisions;
+                    if (stop_after_prefix && replay_idx >= prefix_len) {
+                        result.sample_state = ExportFullState(pduel, det_perspective);
+                        result.has_sample_state = true;
+                        ended = true;
+                    }
+                    return;
                 }
 
-                if (!result.has_sample_state && result.decisions == 2) {
-                    result.sample_state = ctx.state;
-                    result.has_sample_state = true;
-                    result.sample_context = ctx;
-                    result.sample_context.belief = nullptr;
-                    result.has_sample_context = true;
+                if (do_determinize && !determinized_done) {
+                    DeterminizeHiddenState(pduel, det_perspective, det_seed);
+                    determinized_done = true;
                 }
 
-                IDecisionAgent& agent = (ctx.player == 0) ? p0 : p1;
+                ctx.state = ExportFullState(pduel, ctx.player);
+                if (!cfg.fast_rollout_mode) {
+                    result.fog_of_war_violations += CheckFogOfWar(ctx.state);
+                }
+
+                BeliefSnapshot snap;
+                if (!cfg.fast_rollout_mode) {
+                    BeliefEngine& my_belief = (ctx.player == 0) ? belief_p0 : belief_p1;
+                    my_belief.ObserveState(ctx.state);
+                    snap = my_belief.GetSnapshot();
+                    ctx.belief = &snap;
+
+                    if (cfg.eval_belief) {
+                        EvaluateBeliefSideChannel(pduel, snap, ir_db, result.belief_eval);
+                    }
+
+                    if (pending_opp_check && ctx.type != DecisionType::SelectChain) {
+                        BeliefEngine& actor_belief = (pending_actor == 0) ? belief_p0 : belief_p1;
+                        actor_belief.ObserveNoResponseOpportunity(pending_action_code);
+                        pending_opp_check = false;
+                    }
+
+                    if (!result.has_sample_state && result.decisions == 2) {
+                        result.sample_state = ctx.state;
+                        result.has_sample_state = true;
+                        result.sample_context = ctx;
+                        result.sample_context.belief = nullptr;
+                        result.has_sample_context = true;
+                    }
+                }
+
                 uint32_t idx = 0;
                 if (!ctx.legal_actions.empty()) {
-                    idx = agent.ChooseActionIndex(ctx);
-                    if (idx >= ctx.legal_actions.size()) {
-                        idx = 0;
+                    if (forced_pending) {
+                        idx = std::min<uint32_t>(
+                            forced_first_action_index,
+                            static_cast<uint32_t>(ctx.legal_actions.size() - 1));
+                        forced_pending = false;
+                    } else {
+                        IDecisionAgent& agent = (ctx.player == 0) ? p0 : p1;
+                        if (cfg.record_actions) {
+                            agent.BindReplayContext(&cfg, &result.recorded_actions);
+                        }
+                        idx = agent.ChooseActionIndex(ctx);
+                        if (idx >= ctx.legal_actions.size()) {
+                            idx = 0;
+                        }
                     }
+
                     const LegalAction& act = ctx.legal_actions[idx];
-                    if (ctx.type == DecisionType::SelectChain) {
+                    if (ctx.type == DecisionType::SelectChain && !cfg.fast_rollout_mode) {
                         TimingWindowEvent evt;
                         evt.turn_count = ctx.state.turn_count;
                         evt.phase = ctx.state.phase;
@@ -409,13 +547,17 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                         evt.last_chain_code = ctx.state.current_chain.empty()
                                                   ? 0
                                                   : ctx.state.current_chain.back().code;
+                        evt.turn_summon_count = turn_summon_count;
+                        evt.is_summon_window = last_was_summon;
+                        last_was_summon = false;
                         result.timing_events.push_back(evt);
                         belief_p0.ObserveTimingWindow(evt);
                         belief_p1.ObserveTimingWindow(evt);
                         if (pending_opp_check && ctx.player != pending_actor) {
                             pending_opp_check = false;
                         }
-                    } else if ((ctx.type == DecisionType::IdleCmd || ctx.type == DecisionType::BattleCmd) &&
+                    } else if (!cfg.fast_rollout_mode &&
+                               (ctx.type == DecisionType::IdleCmd || ctx.type == DecisionType::BattleCmd) &&
                                (act.category == "activate" || act.category == "spsummon") &&
                                act.card_code != 0) {
                         pending_opp_check = true;
@@ -423,19 +565,26 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                         pending_action_code = act.card_code;
                     }
 
+                    if (cfg.record_actions) {
+                        RecordedAction rec;
+                        rec.player = ctx.player;
+                        rec.is_bytes = act.is_bytes_response;
+                        rec.responsei = act.raw_responsei;
+                        rec.responseb = act.raw_responseb;
+                        result.recorded_actions.push_back(std::move(rec));
+                    }
+
                     if (act.is_bytes_response) {
                         uint8_t resp_buf[512]{};
                         const size_t n = std::min(act.raw_responseb.size(), sizeof(resp_buf));
-                        if (n > 0) {
-                            std::memcpy(resp_buf, act.raw_responseb.data(), n);
-                        }
+                        if (n > 0) std::memcpy(resp_buf, act.raw_responseb.data(), n);
                         last_diag = diag + " resp=bytes[" + std::to_string(n) + "]={" +
                                     std::to_string(resp_buf[0]) + "," +
                                     std::to_string(resp_buf[1]) + "}";
-                        set_responseb(pduel_, resp_buf);
+                        set_responseb(pduel, resp_buf);
                     } else {
                         last_diag = diag + " resp=i(" + std::to_string(act.raw_responsei) + ")";
-                        set_responsei(pduel_, act.raw_responsei);
+                        set_responsei(pduel, act.raw_responsei);
                     }
                 }
                 ++result.decisions;
@@ -447,11 +596,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 result.last_retry_msg = last_msg_name;
                 std::cerr << "[retry] turn=" << result.turns << " dec=" << result.decisions
                           << " last_msg=" << last_msg_name << " " << last_diag
-                          << " pkt_len=" << got << " rem=" << r.Remaining() << " hex=";
-                for (int32_t k = 0; k < std::min<int32_t>(got, 32); ++k) {
-                    std::cerr << static_cast<int>(msg_buf[k]) << ",";
-                }
-                std::cerr << "\n";
+                          << " pkt_len=" << got << " rem=" << r.Remaining() << "\n";
                 ended = true;
                 break;
             case MSG_WIN: {
@@ -465,22 +610,28 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 r.Skip(6);
                 break;
             case MSG_CARD_HINT:
-                r.Skip(9); // info_loc(4) + hint_type(1) + value(4)
+                r.Skip(9);
                 break;
             case MSG_PLAYER_HINT:
-                r.Skip(6); // player(1) + hint_type(1) + value(4)
+                r.Skip(6);
                 break;
             case MSG_NEW_TURN:
                 r.ReadU8();
                 ++result.turns;
+                turn_summon_count = 0;
+                last_was_summon = false;
                 break;
             case MSG_NEW_PHASE:
                 r.ReadU16();
                 break;
             case MSG_DRAW: {
-                r.ReadU8();
+                const uint8_t p = r.ReadU8();
                 const uint8_t count = r.ReadU8();
                 r.Skip(4 * count);
+                if (!cfg.fast_rollout_mode) {
+                    belief_p0.ObserveDraw(p, count);
+                    belief_p1.ObserveDraw(p, count);
+                }
                 break;
             }
             case MSG_SHUFFLE_DECK:
@@ -490,7 +641,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
             case MSG_REVERSE_DECK:
                 break;
             case MSG_DECK_TOP:
-                r.Skip(6); // player(1) + count(1) + code(4)
+                r.Skip(6);
                 break;
             case MSG_SHUFFLE_HAND:
             case MSG_SHUFFLE_EXTRA: {
@@ -500,22 +651,22 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 break;
             }
             case MSG_SHUFFLE_SET_CARD: {
-                r.ReadU8(); // loc
+                r.ReadU8();
                 const uint8_t count = r.ReadU8();
-                r.Skip(8 * count); // old_loc(4) + new_loc(4)
+                r.Skip(8 * count);
                 break;
             }
             case MSG_RANDOM_SELECTED: {
-                r.ReadU8(); // player
+                r.ReadU8();
                 const uint8_t count = r.ReadU8();
                 r.Skip(4 * count);
                 break;
             }
             case MSG_MISSED_EFFECT:
-                r.Skip(8); // info_loc(4) + code(4)
+                r.Skip(8);
                 break;
             case MSG_MATCH_KILL:
-                r.Skip(4); // code(4)
+                r.Skip(4);
                 break;
             case MSG_MOVE:
                 r.Skip(16);
@@ -540,6 +691,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
             case MSG_SUMMONED:
             case MSG_SPSUMMONED:
             case MSG_FLIPSUMMONED:
+                ++turn_summon_count;
+                last_was_summon = true;
                 break;
             case MSG_CHAINING:
                 r.Skip(16);
@@ -582,8 +735,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 break;
             }
             case MSG_CONFIRM_CARDS: {
-                r.ReadU8(); // playerid
-                r.ReadU8(); // skip_panel
+                r.ReadU8();
+                r.ReadU8();
                 const uint8_t count = r.ReadU8();
                 r.Skip(7 * count);
                 break;
@@ -621,15 +774,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                         const uint8_t loc = r.ReadU8();
                         const uint8_t seq = r.ReadU8();
                         const uint32_t desc = has_desc ? r.ReadU32() : 0;
-                        LegalAction a;
-                        a.action_id = id++;
-                        a.category = cat;
-                        a.card_code = code;
-                        a.location = loc;
-                        a.sequence = seq;
-                        a.desc_id = desc;
-                        a.raw_responsei = (static_cast<int32_t>(i) << 16) | cmd_type;
-                        ctx.legal_actions.push_back(std::move(a));
+                        ctx.legal_actions.push_back({id++, cat, code, desc, loc, seq,
+                                                     (static_cast<int32_t>(i) << 16) | cmd_type, {}, false});
                     }
                 };
                 read_cmd_list("summon", 0, false);
@@ -641,12 +787,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 const uint8_t to_bp = r.ReadU8();
                 const uint8_t to_ep = r.ReadU8();
                 r.ReadU8();
-                if (to_bp) {
-                    ctx.legal_actions.push_back({id++, "to_bp", 0, 0, 0, 0, 6, {}, false});
-                }
-                if (to_ep) {
-                    ctx.legal_actions.push_back({id++, "to_ep", 0, 0, 0, 0, 7, {}, false});
-                }
+                if (to_bp) ctx.legal_actions.push_back({id++, "to_bp", 0, 0, 0, 0, 6, {}, false});
+                if (to_ep) ctx.legal_actions.push_back({id++, "to_ep", 0, 0, 0, 0, 7, {}, false});
                 submit_decision(ctx, "actions=" + std::to_string(ctx.legal_actions.size()));
                 break;
             }
@@ -678,12 +820,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 }
                 const uint8_t to_m2 = r.ReadU8();
                 const uint8_t to_ep = r.ReadU8();
-                if (to_m2) {
-                    ctx.legal_actions.push_back({id++, "to_m2", 0, 0, 0, 0, 2, {}, false});
-                }
-                if (to_ep) {
-                    ctx.legal_actions.push_back({id++, "to_ep", 0, 0, 0, 0, 3, {}, false});
-                }
+                if (to_m2) ctx.legal_actions.push_back({id++, "to_m2", 0, 0, 0, 0, 2, {}, false});
+                if (to_ep) ctx.legal_actions.push_back({id++, "to_ep", 0, 0, 0, 0, 3, {}, false});
                 submit_decision(ctx, "actions=" + std::to_string(ctx.legal_actions.size()));
                 break;
             }
@@ -701,9 +839,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 for (uint8_t i = 0; i < count; ++i) {
                     r.ReadU8();
                     const uint8_t forced = r.ReadU8();
-                    if (forced != 0) {
-                        any_forced = true;
-                    }
+                    if (forced != 0) any_forced = true;
                     const uint32_t code = r.ReadU32();
                     r.ReadU8();
                     const uint8_t loc = r.ReadU8();
@@ -773,9 +909,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 std::vector<uint32_t> codes;
                 codes.reserve(count);
                 for (uint8_t i = 0; i < count; ++i) {
-                    const uint32_t code = r.ReadU32();
+                    codes.push_back(r.ReadU32());
                     r.ReadU32();
-                    codes.push_back(code);
                 }
                 const uint32_t effective_min = std::min<uint32_t>(std::max<uint32_t>(1, ctx.min_select), count);
                 if (count == 0) {
@@ -789,9 +924,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                     const uint8_t pick = static_cast<uint8_t>(effective_min);
                     std::vector<uint8_t> resp;
                     resp.push_back(pick);
-                    for (uint8_t i = 0; i < pick; ++i) {
-                        resp.push_back(i);
-                    }
+                    for (uint8_t i = 0; i < pick; ++i) resp.push_back(i);
                     ctx.legal_actions.push_back({0, "select_cards", codes[0], 0, 0, 0, 0, std::move(resp), true});
                 }
                 if (ctx.cancelable && count > 0) {
@@ -800,8 +933,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 }
                 submit_decision(ctx, "min=" + std::to_string(ctx.min_select) +
                                          " max=" + std::to_string(ctx.max_select) +
-                                         " count=" + std::to_string(count) +
-                                         " cancel=" + std::to_string(ctx.cancelable));
+                                         " count=" + std::to_string(count));
                 break;
             }
             case MSG_SELECT_TRIBUTE: {
@@ -815,13 +947,11 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 const uint8_t count = r.ReadU8();
                 std::vector<uint8_t> weights;
                 std::vector<uint32_t> codes;
-                weights.reserve(count);
-                codes.reserve(count);
                 for (uint8_t i = 0; i < count; ++i) {
                     codes.push_back(r.ReadU32());
                     r.Skip(3);
-                    const uint8_t release_param = r.ReadU8();
-                    weights.push_back(static_cast<uint8_t>(std::max<uint8_t>(1, release_param & 0xffU)));
+                    const uint8_t rp = r.ReadU8();
+                    weights.push_back(static_cast<uint8_t>(std::max<uint8_t>(1, rp & 0xffU)));
                 }
                 std::vector<uint8_t> picked;
                 uint32_t sum = 0;
@@ -829,23 +959,17 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                     picked.push_back(i);
                     sum += weights[i];
                 }
-                if (picked.empty() && count > 0) {
-                    picked.push_back(0);
-                }
+                if (picked.empty() && count > 0) picked.push_back(0);
                 std::vector<uint8_t> resp;
                 resp.push_back(static_cast<uint8_t>(picked.size()));
-                for (uint8_t idx : picked) {
-                    resp.push_back(idx);
-                }
+                for (uint8_t idx : picked) resp.push_back(idx);
                 ctx.legal_actions.push_back({0, "select_tribute",
                                              codes.empty() ? 0 : codes[picked[0]],
                                              0, 0, 0, 0, std::move(resp), true});
                 if (ctx.cancelable) {
                     ctx.legal_actions.push_back({1, "cancel", 0, 0, 0, 0, -1, {}, false});
                 }
-                submit_decision(ctx, "min=" + std::to_string(ctx.min_select) +
-                                         " max=" + std::to_string(ctx.max_select) +
-                                         " count=" + std::to_string(count));
+                submit_decision(ctx, "count=" + std::to_string(count));
                 break;
             }
             case MSG_SELECT_POSITION: {
@@ -884,20 +1008,16 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                     resp = {0, 0, 0};
                 } else {
                     const uint32_t scan_bits[] = {
-                        0, 1, 2, 3, 4, 5, 6,           // self MZONE
-                        8, 9, 10, 11, 12, 13,          // self SZONE + FZONE
-                        16, 17, 18, 19, 20, 21, 22,    // opp MZONE
-                        24, 25, 26, 27, 28, 29         // opp SZONE + FZONE
+                        0, 1, 2, 3, 4, 5, 6,
+                        8, 9, 10, 11, 12, 13,
+                        16, 17, 18, 19, 20, 21, 22,
+                        24, 25, 26, 27, 28, 29
                     };
                     uint8_t picked = 0;
                     for (uint32_t bit : scan_bits) {
-                        if (picked >= count) {
-                            break;
-                        }
+                        if (picked >= count) break;
                         const uint32_t mask = (1U << bit);
-                        if ((field_mask & mask) || (selected & mask)) {
-                            continue;
-                        }
+                        if ((field_mask & mask) || (selected & mask)) continue;
                         const uint8_t p = (bit < 16) ? ctx.player : static_cast<uint8_t>(1 - ctx.player);
                         const uint32_t local = bit % 16;
                         const uint8_t loc = (local < 8) ? LOCATION_MZONE : LOCATION_SZONE;
@@ -910,11 +1030,8 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                             first_seq = seq;
                         }
                         selected |= mask;
-                        if (bit == 5) {
-                            selected |= (1U << (16 + 6));
-                        } else if (bit == 6) {
-                            selected |= (1U << (16 + 5));
-                        }
+                        if (bit == 5) selected |= (1U << (16 + 6));
+                        else if (bit == 6) selected |= (1U << (16 + 5));
                         ++picked;
                     }
                     while (picked < count) {
@@ -925,7 +1042,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                     }
                 }
                 ctx.legal_actions.push_back({0, "place", 0, 0, first_loc, first_seq, 0, std::move(resp), true});
-                submit_decision(ctx, "count=" + std::to_string(count) + " mask=" + std::to_string(field_mask));
+                submit_decision(ctx, "count=" + std::to_string(count));
                 break;
             }
             case MSG_SELECT_UNSELECT_CARD: {
@@ -957,10 +1074,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                     ctx.cancelable = true;
                     ctx.legal_actions.push_back({id++, "finish", 0, 0, 0, 0, -1, {}, false});
                 }
-                submit_decision(ctx, "sel=" + std::to_string(sel_count) +
-                                         " unsel=" + std::to_string(unsel_count) +
-                                         " fin=" + std::to_string(finishable) +
-                                         " cancel=" + std::to_string(cancelable));
+                submit_decision(ctx, "sel=" + std::to_string(sel_count));
                 break;
             }
             case MSG_SORT_CARD: {
@@ -969,9 +1083,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 ctx.type = DecisionType::SortCard;
                 ctx.player = r.ReadU8();
                 const uint8_t count = r.ReadU8();
-                for (uint8_t i = 0; i < count; ++i) {
-                    r.Skip(7); // code(4)+con(1)+loc(1)+seq(1)
-                }
+                for (uint8_t i = 0; i < count; ++i) r.Skip(7);
                 std::vector<uint8_t> resp = {0xff};
                 ctx.legal_actions.push_back({0, "keep_order", 0, 0, 0, 0, 0, std::move(resp), true});
                 submit_decision(ctx, "count=" + std::to_string(count));
@@ -982,7 +1094,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 DecisionContext ctx;
                 ctx.type = DecisionType::SelectCounter;
                 ctx.player = r.ReadU8();
-                r.ReadU16(); // countertype
+                r.ReadU16();
                 uint16_t need = r.ReadU16();
                 const uint8_t count = r.ReadU8();
                 std::vector<uint16_t> avail(count, 0);
@@ -1004,7 +1116,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 last_msg_name = "MSG_SELECT_SUM";
                 DecisionContext ctx;
                 ctx.type = DecisionType::SelectSum;
-                const uint8_t select_mode = r.ReadU8(); // 0=exact(max>0), 1=at_least
+                const uint8_t select_mode = r.ReadU8();
                 ctx.player = r.ReadU8();
                 const int32_t acc = static_cast<int32_t>(r.ReadU32());
                 const uint8_t min_s = r.ReadU8();
@@ -1018,7 +1130,6 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 }
                 const uint8_t sel_count = r.ReadU8();
                 std::vector<std::pair<int32_t, int32_t>> params;
-                params.reserve(sel_count);
                 for (uint8_t i = 0; i < sel_count; ++i) {
                     r.Skip(7);
                     const uint32_t sp = r.ReadU32();
@@ -1037,14 +1148,10 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 }
                 std::vector<uint8_t> resp;
                 resp.push_back(static_cast<uint8_t>(must_count + chosen.size()));
-                for (uint8_t i = 0; i < must_count; ++i) {
-                    resp.push_back(0);
-                }
-                for (uint8_t idx : chosen) {
-                    resp.push_back(idx);
-                }
+                for (uint8_t i = 0; i < must_count; ++i) resp.push_back(0);
+                for (uint8_t idx : chosen) resp.push_back(idx);
                 ctx.legal_actions.push_back({0, "select_sum", 0, 0, 0, 0, 0, std::move(resp), true});
-                submit_decision(ctx, "mode=" + std::to_string(select_mode) + " acc=" + std::to_string(acc));
+                submit_decision(ctx, "mode=" + std::to_string(select_mode));
                 break;
             }
             case MSG_ANNOUNCE_RACE: {
@@ -1057,10 +1164,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 int32_t val = 0;
                 uint8_t picked = 0;
                 for (uint32_t bit = 1; bit < (1U << 26) && picked < count; bit <<= 1) {
-                    if (avail & bit) {
-                        val |= static_cast<int32_t>(bit);
-                        ++picked;
-                    }
+                    if (avail & bit) { val |= static_cast<int32_t>(bit); ++picked; }
                 }
                 ctx.legal_actions.push_back({0, "announce_race", 0, 0, 0, 0, val, {}, false});
                 submit_decision(ctx, "count=" + std::to_string(count));
@@ -1076,10 +1180,7 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
                 int32_t val = 0;
                 uint8_t picked = 0;
                 for (uint32_t bit = 1; bit < 0x80U && picked < count; bit <<= 1) {
-                    if (avail & bit) {
-                        val |= static_cast<int32_t>(bit);
-                        ++picked;
-                    }
+                    if (avail & bit) { val |= static_cast<int32_t>(bit); ++picked; }
                 }
                 ctx.legal_actions.push_back({0, "announce_attrib", 0, 0, 0, 0, val, {}, false});
                 submit_decision(ctx, "count=" + std::to_string(count));
@@ -1128,9 +1229,95 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
     }
 
     result.script_errors = g_env.script_errors - err_before;
+    return result;
+}
+
+} // namespace
+
+DuelRunner::DuelRunner(DuelConfig config)
+    : config_(std::move(config)) {}
+
+DuelRunner::~DuelRunner() {
+    if (pduel_ != 0) {
+        end_duel(pduel_);
+        pduel_ = 0;
+    }
+}
+
+DuelResult DuelRunner::RunRandomMatch(const CardIRDatabase* ir_db) {
+    RandomHeuristicAgent p0(config_.seed ^ 0xA5A5A5A5U);
+    RandomHeuristicAgent p1(config_.seed ^ 0x5A5A5A5AU);
+    return RunMatch(p0, p1, ir_db);
+}
+
+DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const CardIRDatabase* ir_db) {
+    if (pduel_ != 0) {
+        end_duel(pduel_);
+        pduel_ = 0;
+    }
+    pduel_ = CreateAndStartDuel(config_);
+    if (pduel_ == 0) {
+        DuelResult err;
+        err.script_errors = 1;
+        return err;
+    }
+    DuelResult r = DriveDuelLoop(
+        pduel_, config_, p0, p1, ir_db,
+        nullptr, false, 0, 0, 0, false, false);
     end_duel(pduel_);
     pduel_ = 0;
-    return result;
+    return r;
+}
+
+DuelResult DuelRunner::ReplayExact(
+    const DuelConfig& cfg,
+    const std::vector<RecordedAction>& prefix_actions,
+    uint8_t perspective_player,
+    const CardIRDatabase* ir_db) {
+    intptr_t sandbox = CreateAndStartDuel(cfg);
+    if (sandbox == 0) {
+        DuelResult err;
+        err.script_errors = 1;
+        return err;
+    }
+    RandomHeuristicAgent dummy0(0);
+    RandomHeuristicAgent dummy1(1);
+    DuelConfig replay_cfg = cfg;
+    replay_cfg.record_actions = false;
+    replay_cfg.fast_rollout_mode = true;
+    DuelResult r = DriveDuelLoop(
+        sandbox, replay_cfg, dummy0, dummy1, ir_db,
+        &prefix_actions, false, perspective_player, 0, 0, false, true);
+    end_duel(sandbox);
+    return r;
+}
+
+DuelResult DuelRunner::SimulateFromReplay(
+    const DuelConfig& cfg,
+    const std::vector<RecordedAction>& prefix_actions,
+    uint8_t perspective_player,
+    uint32_t determinization_seed,
+    uint32_t forced_first_action_index,
+    bool has_forced_action,
+    IDecisionAgent& p0_rollout,
+    IDecisionAgent& p1_rollout,
+    const CardIRDatabase* ir_db,
+    const BeliefSnapshot* /*belief_hint*/) {
+    intptr_t sandbox = CreateAndStartDuel(cfg);
+    if (sandbox == 0) {
+        DuelResult err;
+        err.script_errors = 1;
+        return err;
+    }
+    DuelConfig sim_cfg = cfg;
+    sim_cfg.record_actions = false;
+    sim_cfg.fast_rollout_mode = true;
+    DuelResult r = DriveDuelLoop(
+        sandbox, sim_cfg, p0_rollout, p1_rollout, ir_db,
+        &prefix_actions, true, perspective_player, determinization_seed,
+        forced_first_action_index, has_forced_action, false);
+    end_duel(sandbox);
+    return r;
 }
 
 } // namespace ygo_ai

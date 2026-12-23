@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace ygo_ai {
 
@@ -17,6 +19,27 @@ struct DuelConfig {
     uint32_t seed = 42;
     uint32_t max_turns = 200;
     uint32_t max_decisions = 5000;
+    bool record_actions = false;
+    bool fast_rollout_mode = false;
+    bool eval_belief = false;
+};
+
+struct BeliefEvalStats {
+    double brier_sum = 0.0;
+    uint64_t samples = 0;
+    std::unordered_map<std::string, double> tag_brier_sum;
+    std::unordered_map<std::string, uint64_t> tag_samples;
+
+    void Merge(const BeliefEvalStats& other) {
+        brier_sum += other.brier_sum;
+        samples += other.samples;
+        for (const auto& kv : other.tag_brier_sum) {
+            tag_brier_sum[kv.first] += kv.second;
+        }
+        for (const auto& kv : other.tag_samples) {
+            tag_samples[kv.first] += kv.second;
+        }
+    }
 };
 
 struct DuelResult {
@@ -33,6 +56,8 @@ struct DuelResult {
     DecisionContext sample_context;
     bool has_sample_context = false;
     std::vector<TimingWindowEvent> timing_events;
+    std::vector<RecordedAction> recorded_actions;
+    BeliefEvalStats belief_eval;
 };
 
 class DuelRunner {
@@ -45,6 +70,24 @@ public:
 
     DuelResult RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const CardIRDatabase* ir_db = nullptr);
     DuelResult RunRandomMatch(const CardIRDatabase* ir_db = nullptr);
+
+    static DuelResult ReplayExact(
+        const DuelConfig& cfg,
+        const std::vector<RecordedAction>& prefix_actions,
+        uint8_t perspective_player,
+        const CardIRDatabase* ir_db = nullptr);
+
+    static DuelResult SimulateFromReplay(
+        const DuelConfig& cfg,
+        const std::vector<RecordedAction>& prefix_actions,
+        uint8_t perspective_player,
+        uint32_t determinization_seed,
+        uint32_t forced_first_action_index,
+        bool has_forced_action,
+        IDecisionAgent& p0_rollout,
+        IDecisionAgent& p1_rollout,
+        const CardIRDatabase* ir_db,
+        const BeliefSnapshot* belief_hint = nullptr);
 
 private:
     DuelConfig config_;
