@@ -14,6 +14,8 @@ assets/cards.cdb
 assets/script/
 data/card_ir/
 data/traces/
+data/datasets/
+data/checkpoints/
 
 # Python environment
 .venv/

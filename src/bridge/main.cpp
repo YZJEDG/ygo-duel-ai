@@ -6,17 +6,20 @@
 #include "decision/ir_heuristic_agent.h"
 #include "decision/rollout_search_agent.h"
 #include "encoder/semantic_encoder.h"
+#include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
 
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -25,12 +28,13 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
     const ygo_ai::CardIRDatabase* ir_db,
     uint32_t seed,
     const std::string& name,
-    uint32_t rollout_k) {
+    uint32_t rollout_k,
+    bool stdio_tensor) {
     if (kind == "ir_heuristic") {
         return std::make_unique<ygo_ai::IRHeuristicAgent>(ir_db, seed);
     }
     if (kind == "stdio") {
-        return std::make_unique<ygo_ai::ExternalStdioAgent>(ir_db, name);
+        return std::make_unique<ygo_ai::ExternalStdioAgent>(ir_db, name, stdio_tensor);
     }
     if (kind == "rollout_search") {
         ygo_ai::RolloutSearchConfig scfg;
@@ -60,6 +64,10 @@ int main(int argc, char* argv[]) {
     bool dump_encoded_state = false;
     bool swap_seats = false;
     bool eval_belief = false;
+    bool stdio_tensor = false;
+    std::string dump_dataset_path;
+    bool append_dataset = false;
+    double gamma = 0.995;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -87,6 +95,14 @@ int main(int argc, char* argv[]) {
             swap_seats = true;
         } else if (arg == "--eval-belief") {
             eval_belief = true;
+        } else if (arg == "--stdio-tensor") {
+            stdio_tensor = true;
+        } else if (arg == "--dump-dataset" && i + 1 < argc) {
+            dump_dataset_path = argv[++i];
+        } else if (arg == "--append-dataset") {
+            append_dataset = true;
+        } else if (arg == "--gamma" && i + 1 < argc) {
+            gamma = std::stod(argv[++i]);
         }
     }
 
@@ -129,6 +145,29 @@ int main(int argc, char* argv[]) {
     bool has_belief_sample = false;
     ygo_ai::BeliefSnapshot sample_belief;
 
+    std::ofstream dataset_ofs;
+    uint64_t dataset_matches_written = 0;
+    uint64_t dataset_samples_written = 0;
+    if (!dump_dataset_path.empty()) {
+        const std::filesystem::path dp(dump_dataset_path);
+        if (dp.has_parent_path()) {
+            std::filesystem::create_directories(dp.parent_path());
+        }
+        const auto mode = std::ios::out | (append_dataset ? std::ios::app : std::ios::trunc);
+        dataset_ofs.open(dp, mode);
+        if (!dataset_ofs.is_open()) {
+            std::cerr << "[ygo-duel-ai] Failed to open dataset output: " << dump_dataset_path << "\n";
+            return 1;
+        }
+    }
+    const ygo_ai::TensorEncoder tensor_encoder(ir_loaded ? &ir_db : nullptr);
+
+    struct PendingSample {
+        uint8_t player = 0;
+        uint32_t action_idx = 0;
+        nlohmann::json tensor_json;
+    };
+
     auto run_one = [&](uint32_t seed, bool swapped) {
         ygo_ai::DuelConfig cfg;
         cfg.cdb_path = "assets/cards.cdb";
@@ -139,14 +178,59 @@ int main(int argc, char* argv[]) {
         cfg.record_actions = need_record;
         cfg.eval_belief = eval_belief;
 
+        std::vector<PendingSample> match_samples;
+        if (dataset_ofs.is_open()) {
+            match_samples.reserve(160);
+            cfg.on_decision = [&](const ygo_ai::DecisionContext& ctx, uint32_t chosen_idx) {
+                if (ctx.legal_actions.empty()) {
+                    return;
+                }
+                PendingSample ps;
+                ps.player = ctx.player;
+                ps.action_idx = chosen_idx;
+                ps.tensor_json = tensor_encoder.Encode(ctx, ctx.belief).ToJson();
+                match_samples.push_back(std::move(ps));
+            };
+        }
+
         const std::string& seat0_kind = swapped ? p1_kind : p0_kind;
         const std::string& seat1_kind = swapped ? p0_kind : p1_kind;
 
-        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U, "p0", rollout_k);
-        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU, "p1", rollout_k);
+        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U, "p0", rollout_k, stdio_tensor);
+        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU, "p1", rollout_k, stdio_tensor);
 
         ygo_ai::DuelRunner runner(cfg);
         const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
+
+        if (dataset_ofs.is_open() && (r.winner == 0 || r.winner == 1) && !match_samples.empty()) {
+            const std::string match_key = std::to_string(seed) + ":" + (swapped ? "1" : "0") + ":" +
+                                          p0_kind + ":" + p1_kind + ":" + deck0 + ":" + deck1;
+            uint64_t match_id = 14695981039346656037ULL;
+            for (unsigned char ch : match_key) {
+                match_id ^= static_cast<uint64_t>(ch);
+                match_id *= 1099511628211ULL;
+            }
+            const size_t total_steps = match_samples.size();
+            for (size_t t = 0; t < total_steps; ++t) {
+                const auto& s = match_samples[t];
+                const double r_final = (static_cast<int>(s.player) == r.winner) ? 1.0 : -1.0;
+                const double z = r_final * std::pow(gamma, static_cast<double>(total_steps - 1 - t));
+                nlohmann::json row = {
+                    {"match_id", match_id},
+                    {"player", s.player},
+                    {"step", t},
+                    {"total_steps", total_steps},
+                    {"z", std::round(z * 1000000.0) / 1000000.0},
+                    {"action_idx", s.action_idx},
+                    {"global", s.tensor_json["global"]},
+                    {"entities", s.tensor_json["entities"]},
+                    {"actions", s.tensor_json["actions"]}
+                };
+                dataset_ofs << row.dump() << "\n";
+            }
+            ++dataset_matches_written;
+            dataset_samples_written += static_cast<uint64_t>(total_steps);
+        }
 
         if (auto* rs = dynamic_cast<ygo_ai::RolloutSearchAgent*>(p0.get())) {
             total_search_calls += rs->SearchCalls();
@@ -204,6 +288,7 @@ int main(int argc, char* argv[]) {
                 {"type", "match_end"},
                 {"result", {
                     {"winner", r.winner},
+                    {"swapped", swapped},
                     {"turns", r.turns},
                     {"decisions", r.decisions},
                     {"retry_count", r.retry_count},
@@ -273,6 +358,15 @@ int main(int argc, char* argv[]) {
                                  ? belief_stats.brier_sum / static_cast<double>(belief_stats.samples)
                                  : 0.0;
         out["brier_by_tag"] = std::move(per_tag);
+    }
+
+    if (!dump_dataset_path.empty()) {
+        dataset_ofs.flush();
+        out["dataset_path"] = dump_dataset_path;
+        out["dataset_gamma"] = gamma;
+        out["dataset_matches_written"] = dataset_matches_written;
+        out["dataset_samples_written"] = dataset_samples_written;
+        out["dataset_append"] = append_dataset;
     }
 
     if (dump_encoded_state && has_belief_sample) {

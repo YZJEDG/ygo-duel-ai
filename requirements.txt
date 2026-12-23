@@ -1,2 +1,6 @@
-# Python dependencies for offline Card-IR / script analysis (Milestone 2+)
-# Standard library (sqlite3, json, re, pathlib) is available out of the box.
+# Python dependencies for offline Card-IR, Policy-Value training, and ONNX inference
+# PyTorch CUDA 12.8 wheel: uv pip install torch --index-url https://download.pytorch.org/whl/cu128
+torch>=2.6
+numpy>=1.26
+onnx>=1.16
+onnxruntime>=1.19

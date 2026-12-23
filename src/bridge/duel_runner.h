@@ -3,6 +3,7 @@
 #include "bridge/decision_agent.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -10,6 +11,8 @@
 namespace ygo_ai {
 
 class CardIRDatabase;
+
+using DecisionCallback = std::function<void(const DecisionContext&, uint32_t)>;
 
 struct DuelConfig {
     std::string cdb_path;
@@ -22,6 +25,7 @@ struct DuelConfig {
     bool record_actions = false;
     bool fast_rollout_mode = false;
     bool eval_belief = false;
+    DecisionCallback on_decision;
 };
 
 struct BeliefEvalStats {

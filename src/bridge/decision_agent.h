@@ -3,6 +3,7 @@
 #include "bridge/state_exporter.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -62,6 +63,7 @@ struct DecisionContext {
     FullDuelState state;
     std::vector<LegalAction> legal_actions;
     const BeliefSnapshot* belief = nullptr;
+    uint32_t turn_summon_count = 0;
 };
 
 struct TimingWindowEvent {

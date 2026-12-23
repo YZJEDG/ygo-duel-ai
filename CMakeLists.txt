@@ -46,6 +46,7 @@ add_library(ygo_ai_core STATIC
     src/ir/card_ir.cpp
     src/belief/belief_engine.cpp
     src/encoder/semantic_encoder.cpp
+    src/encoder/tensor_encoder.cpp
     src/decision/ir_heuristic_agent.cpp
     src/decision/external_stdio_agent.cpp
     src/decision/rollout_search_agent.cpp

@@ -1,9 +1,12 @@
 #include "belief/belief_engine.h"
 #include "bridge/duel_runner.h"
 #include "bridge/random_agent.h"
+#include "common.h"
+#include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
 
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -140,6 +143,121 @@ void TestDeterministicReplay(const ygo_ai::CardIRDatabase& ir_db) {
            "replay field_cards size match");
 }
 
+void TestTensorEncoderInvariants(const ygo_ai::CardIRDatabase& ir_db) {
+    std::cout << "[TEST] test_tensor_encoder_invariants\n";
+    ygo_ai::TensorEncoder enc(&ir_db);
+
+    // Build two contexts where opponent has a masked hand card (Ash Blossom vs Vanilla Blue-Eyes)
+    // and a masked facedown backrow card (Infinite Impermanence vs Mirror Force).
+    auto make_ctx = [](uint32_t hidden_hand_code, uint32_t hidden_szone_code) {
+        ygo_ai::DecisionContext ctx;
+        ctx.type = ygo_ai::DecisionType::IdleCmd;
+        ctx.player = 0;
+        ctx.cancelable = false;
+        ctx.turn_summon_count = 3;
+        ctx.state.perspective_player = 0;
+        ctx.state.turn_player = 0;
+        ctx.state.turn_count = 1;
+        ctx.state.phase = PHASE_MAIN1;
+        ctx.state.lp[0] = 8000;
+        ctx.state.lp[1] = 7200;
+        ctx.state.opp_deck_count = 35;
+        ctx.state.my_deck_multiset = {44455560, 2526224, 14558127};
+
+        ygo_ai::CardInstanceState my_hand;
+        my_hand.code = 2526224; // 炎王神兽 麒麟
+        my_hand.controller = 0;
+        my_hand.location = LOCATION_HAND;
+        my_hand.sequence = 0;
+        my_hand.position = POS_FACEUP_ATTACK;
+        my_hand.is_masked = false;
+        ctx.state.field_cards.push_back(my_hand);
+
+        ygo_ai::CardInstanceState opp_hand;
+        opp_hand.code = hidden_hand_code;
+        opp_hand.controller = 1;
+        opp_hand.location = LOCATION_HAND;
+        opp_hand.sequence = 0;
+        opp_hand.position = POS_FACEDOWN;
+        opp_hand.attack = (hidden_hand_code == 14558127) ? 0 : 3000;
+        opp_hand.defense = (hidden_hand_code == 14558127) ? 1800 : 2500;
+        opp_hand.is_masked = true;
+        ctx.state.field_cards.push_back(opp_hand);
+
+        ygo_ai::CardInstanceState opp_set;
+        opp_set.code = hidden_szone_code;
+        opp_set.controller = 1;
+        opp_set.location = LOCATION_SZONE;
+        opp_set.sequence = 1;
+        opp_set.position = POS_FACEDOWN;
+        opp_set.is_masked = true;
+        ctx.state.field_cards.push_back(opp_set);
+
+        ygo_ai::LegalAction a0;
+        a0.action_id = 0;
+        a0.category = "activate";
+        a0.card_code = 2526224;
+        a0.location = LOCATION_HAND;
+        a0.sequence = 0;
+        ctx.legal_actions.push_back(a0);
+
+        ygo_ai::LegalAction a1;
+        a1.action_id = 1;
+        a1.category = "to_ep";
+        ctx.legal_actions.push_back(a1);
+
+        // Adversarial action referencing hidden opponent set card
+        ygo_ai::LegalAction a2;
+        a2.action_id = 2;
+        a2.category = "select_card";
+        a2.card_code = hidden_szone_code;
+        a2.location = LOCATION_SZONE;
+        a2.sequence = 1;
+        ctx.legal_actions.push_back(a2);
+
+        return ctx;
+    };
+
+    const auto ctx_ash = make_ctx(14558127, 10045474);
+    const auto ctx_vanilla = make_ctx(89631139, 44095762);
+
+    ygo_ai::BeliefEngine be(0, &ir_db);
+    be.ObserveState(ctx_ash.state);
+    const auto snap = be.GetSnapshot();
+
+    const auto obs_ash = enc.Encode(ctx_ash, &snap);
+    const auto obs_vanilla = enc.Encode(ctx_vanilla, &snap);
+
+    Expect(obs_ash.global_feats.size() == ygo_ai::kGlobalFeatDim, "global_feats dim == 32");
+    Expect(obs_ash.entity_feats.size() == 3, "entity_feats count == 3");
+    Expect(obs_ash.action_feats.size() == ctx_ash.legal_actions.size(), "action_feats matches legal_actions");
+
+    for (float v : obs_ash.global_feats) {
+        Expect(std::isfinite(v), "global_feats finite");
+    }
+    for (const auto& ef : obs_ash.entity_feats) {
+        for (float v : ef) {
+            Expect(std::isfinite(v), "entity_feats finite");
+        }
+    }
+    for (const auto& af : obs_ash.action_feats) {
+        for (float v : af) {
+            Expect(std::isfinite(v), "action_feats finite");
+        }
+    }
+
+    // Entities are ordered: SZONE (opp_set), own HAND (my_hand), opp HAND (opp_hand)
+    Expect(std::memcmp(obs_ash.entity_feats[0].data(), obs_vanilla.entity_feats[0].data(),
+                       sizeof(obs_ash.entity_feats[0])) == 0,
+           "masked opponent backrow token is byte-identical across different card codes");
+    Expect(std::memcmp(obs_ash.entity_feats[2].data(), obs_vanilla.entity_feats[2].data(),
+                       sizeof(obs_ash.entity_feats[2])) == 0,
+           "masked opponent hand token is byte-identical across Ash vs Vanilla");
+    Expect(std::memcmp(obs_ash.action_feats[2].data(), obs_vanilla.action_feats[2].data(),
+                       sizeof(obs_ash.action_feats[2])) == 0,
+           "action targeting masked opponent card leaks zero IR features");
+}
+
 } // namespace
 
 int main() {
@@ -154,6 +272,7 @@ int main() {
     TestFogOfWarMasking(ir_db);
     TestBeliefEngineInvariants(ir_db);
     TestDeterministicReplay(ir_db);
+    TestTensorEncoderInvariants(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";

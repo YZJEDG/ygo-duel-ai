@@ -488,6 +488,7 @@ DuelResult DriveDuelLoop(
                 }
 
                 ctx.state = ExportFullState(pduel, ctx.player);
+                ctx.turn_summon_count = turn_summon_count;
                 if (!cfg.fast_rollout_mode) {
                     result.fog_of_war_violations += CheckFogOfWar(ctx.state);
                 }
@@ -533,6 +534,9 @@ DuelResult DriveDuelLoop(
                         idx = agent.ChooseActionIndex(ctx);
                         if (idx >= ctx.legal_actions.size()) {
                             idx = 0;
+                        }
+                        if (!cfg.fast_rollout_mode && cfg.on_decision) {
+                            cfg.on_decision(ctx, idx);
                         }
                     }
 

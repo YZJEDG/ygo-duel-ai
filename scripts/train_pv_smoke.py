@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""Lightweight Entity-Attention Policy-Value smoke trainer with watchdogs and ONNX export."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import time
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+import onnx
+import onnxruntime as ort
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+GLOBAL_DIM = 32
+ENTITY_DIM = 48
+ACTION_DIM = 32
+
+
+class YgoDataset(Dataset):
+    """Stores parsed variable-length TensorObservation samples."""
+
+    def __init__(self, samples: List[dict]) -> None:
+        self.samples = samples
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> dict:
+        return self.samples[idx]
+
+
+def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
+    bsz = len(batch)
+    max_e = max(max(1, int(s["entities"].shape[0])) for s in batch)
+    max_a = max(max(1, int(s["actions"].shape[0])) for s in batch)
+
+    globals_t = np.zeros((bsz, GLOBAL_DIM), dtype=np.float32)
+    entities_t = np.zeros((bsz, max_e, ENTITY_DIM), dtype=np.float32)
+    entity_mask = np.zeros((bsz, max_e), dtype=bool)
+    actions_t = np.zeros((bsz, max_a, ACTION_DIM), dtype=np.float32)
+    action_mask = np.zeros((bsz, max_a), dtype=bool)
+    targets_a = np.zeros((bsz,), dtype=np.int64)
+    targets_z = np.zeros((bsz,), dtype=np.float32)
+    action_counts = np.zeros((bsz,), dtype=np.int64)
+
+    for i, s in enumerate(batch):
+        globals_t[i] = s["global"]
+        ne = int(s["entities"].shape[0])
+        if ne > 0:
+            entities_t[i, :ne] = s["entities"]
+            entity_mask[i, :ne] = True
+        na = int(s["actions"].shape[0])
+        if na > 0:
+            actions_t[i, :na] = s["actions"]
+            action_mask[i, :na] = True
+        targets_a[i] = int(s["action_idx"])
+        targets_z[i] = float(s["z"])
+        action_counts[i] = na
+
+    return {
+        "global": torch.from_numpy(globals_t),
+        "entities": torch.from_numpy(entities_t),
+        "entity_mask": torch.from_numpy(entity_mask),
+        "actions": torch.from_numpy(actions_t),
+        "action_mask": torch.from_numpy(action_mask),
+        "target_action": torch.from_numpy(targets_a),
+        "target_z": torch.from_numpy(targets_z),
+        "action_counts": torch.from_numpy(action_counts),
+    }
+
+
+class YgoEntityPolicyValueNet(nn.Module):
+    """Lightweight Entity-Attention Policy-Value network for 8GB GPUs."""
+
+    def __init__(
+        self,
+        global_dim: int = GLOBAL_DIM,
+        entity_dim: int = ENTITY_DIM,
+        action_dim: int = ACTION_DIM,
+        d_model: int = 192,
+        nhead: int = 6,
+        d_ff: int = 512,
+        num_layers: int = 2,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.scale = 1.0 / math.sqrt(float(d_model))
+
+        self.entity_in = nn.Sequential(
+            nn.Linear(entity_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+        )
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=d_ff,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.entity_encoder = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers,
+            enable_nested_tensor=False,
+        )
+        self.pool_attn = nn.Linear(d_model, 1)
+
+        self.state_fusion = nn.Sequential(
+            nn.Linear(global_dim + d_model, d_model),
+            nn.GELU(),
+            nn.Linear(d_model, d_model),
+            nn.GELU(),
+        )
+
+        self.action_proj = nn.Sequential(
+            nn.Linear(action_dim, d_model),
+            nn.GELU(),
+            nn.Linear(d_model, d_model),
+        )
+
+        self.value_head = nn.Sequential(
+            nn.Linear(d_model, 64),
+            nn.GELU(),
+            nn.Linear(64, 1),
+            nn.Tanh(),
+        )
+
+    def forward(
+        self,
+        global_feats: torch.Tensor,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        actions: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Entity encoding with safe handling for rows with zero valid entities
+        ent_f = entities.to(dtype=global_feats.dtype)
+        e_valid = entity_mask.to(dtype=torch.bool)
+        has_any_ent = e_valid.any(dim=1, keepdim=True)  # (B, 1)
+
+        # Ensure at least slot 0 is unmasked during attention to avoid all-masked NaNs
+        safe_key_pad = ~e_valid
+        safe_key_pad = safe_key_pad.clone()
+        safe_key_pad[:, 0] = safe_key_pad[:, 0] & has_any_ent.squeeze(1)
+
+        h = self.entity_in(ent_f)
+        h = self.entity_encoder(h, src_key_padding_mask=safe_key_pad)
+
+        # Masked attention pooling in strict float32 (disable AMP autocast to prevent fp16 -1e9 overflow)
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            h_f32 = h.float()
+            attn_scores = self.pool_attn(h_f32).squeeze(-1)
+            attn_scores = attn_scores.masked_fill(~e_valid, -1e9)
+            attn_weights = torch.softmax(attn_scores, dim=-1)
+            attn_weights = attn_weights * e_valid.float()
+            weight_sum = attn_weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            attn_weights = attn_weights / weight_sum
+            pooled = torch.sum(h_f32 * attn_weights.unsqueeze(-1), dim=1)
+            pooled = torch.where(has_any_ent, pooled, torch.zeros_like(pooled))
+        pooled = pooled.to(dtype=global_feats.dtype)
+
+        state_vec = self.state_fusion(torch.cat([global_feats, pooled], dim=-1))
+
+        # Scaled dot-product policy logits over variable-length legal actions in strict float32
+        act_emb = self.action_proj(actions.to(dtype=state_vec.dtype))
+        with torch.amp.autocast(device_type=state_vec.device.type, enabled=False):
+            logits = torch.einsum("bd,bad->ba", state_vec.float(), act_emb.float()) * self.scale
+            a_valid = action_mask.to(dtype=torch.bool)
+            logits = logits.masked_fill(~a_valid, -1e9)
+            value = self.value_head(state_vec.float()).squeeze(-1)
+        return logits, value
+
+
+def load_dataset(path: Path) -> Tuple[List[dict], dict]:
+    samples: List[dict] = []
+    match_ids = set()
+    skipped_nonfinite = 0
+    total_entities = 0
+    total_actions = 0
+    z_values: List[float] = []
+
+    with path.open("r", encoding="utf-8") as f:
+        for line_no, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            g = np.asarray(row["global"], dtype=np.float32)
+            e = np.asarray(row["entities"], dtype=np.float32)
+            if e.ndim == 1 and e.size == 0:
+                e = np.zeros((0, ENTITY_DIM), dtype=np.float32)
+            a = np.asarray(row["actions"], dtype=np.float32)
+            if a.ndim == 1 and a.size == 0:
+                continue
+            z = float(row["z"])
+            aidx = int(row["action_idx"])
+
+            if (
+                g.shape != (GLOBAL_DIM,)
+                or e.ndim != 2
+                or (e.shape[0] > 0 and e.shape[1] != ENTITY_DIM)
+                or a.ndim != 2
+                or a.shape[1] != ACTION_DIM
+                or aidx < 0
+                or aidx >= a.shape[0]
+            ):
+                raise ValueError(f"Invalid tensor shape at line {line_no}")
+
+            if (
+                not np.all(np.isfinite(g))
+                or not np.all(np.isfinite(e))
+                or not np.all(np.isfinite(a))
+                or not math.isfinite(z)
+            ):
+                skipped_nonfinite += 1
+                continue
+
+            mid = int(row["match_id"])
+            match_ids.add(mid)
+            total_entities += int(e.shape[0])
+            total_actions += int(a.shape[0])
+            z_values.append(z)
+            samples.append(
+                {
+                    "match_id": mid,
+                    "global": g,
+                    "entities": e,
+                    "actions": a,
+                    "action_idx": aidx,
+                    "z": z,
+                }
+            )
+
+    if not samples:
+        raise RuntimeError(f"No valid samples loaded from {path}")
+
+    z_arr = np.asarray(z_values, dtype=np.float32)
+    stats = {
+        "total_samples": len(samples),
+        "total_matches": len(match_ids),
+        "skipped_nonfinite": skipped_nonfinite,
+        "avg_entities": round(total_entities / len(samples), 3),
+        "avg_actions": round(total_actions / len(samples), 3),
+        "z_min": round(float(z_arr.min()), 6),
+        "z_max": round(float(z_arr.max()), 6),
+        "z_mean": round(float(z_arr.mean()), 6),
+        "z_positive_ratio": round(float((z_arr > 0).mean()), 4),
+    }
+    return samples, stats
+
+
+def split_by_match(samples: List[dict], val_ratio: float, seed: int) -> Tuple[List[dict], List[dict]]:
+    match_ids = sorted({s["match_id"] for s in samples})
+    rng = random.Random(seed)
+    rng.shuffle(match_ids)
+    n_val = max(1, int(round(len(match_ids) * val_ratio))) if len(match_ids) > 1 else 0
+    val_set = set(match_ids[:n_val])
+    train_samples = [s for s in samples if s["match_id"] not in val_set]
+    val_samples = [s for s in samples if s["match_id"] in val_set]
+    if not val_samples:
+        val_samples = train_samples[: max(1, len(train_samples) // 10)]
+    return train_samples, val_samples
+
+
+def compute_losses(
+    logits: torch.Tensor,
+    value: torch.Tensor,
+    target_action: torch.Tensor,
+    target_z: torch.Tensor,
+    action_counts: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    multi_mask = action_counts > 1
+    if multi_mask.any():
+        policy_loss = F.cross_entropy(logits[multi_mask], target_action[multi_mask])
+    else:
+        policy_loss = logits.new_tensor(0.0)
+    value_loss = F.mse_loss(value, target_z)
+    total_loss = policy_loss + value_loss
+    return total_loss, policy_loss, value_loss
+
+
+def evaluate(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+) -> Dict[str, float]:
+    model.eval()
+    total_loss_sum = 0.0
+    policy_loss_sum = 0.0
+    value_loss_sum = 0.0
+    total_n = 0
+    multi_n = 0
+    multi_correct = 0
+
+    with torch.no_grad():
+        for batch in loader:
+            g = batch["global"].to(device, non_blocking=True)
+            e = batch["entities"].to(device, non_blocking=True)
+            em = batch["entity_mask"].to(device, non_blocking=True)
+            a = batch["actions"].to(device, non_blocking=True)
+            am = batch["action_mask"].to(device, non_blocking=True)
+            ta = batch["target_action"].to(device, non_blocking=True)
+            tz = batch["target_z"].to(device, non_blocking=True)
+            ac = batch["action_counts"].to(device, non_blocking=True)
+
+            logits, value = model(g, e, em, a, am)
+            total_l, pol_l, val_l = compute_losses(logits, value, ta, tz, ac)
+            bsz = g.shape[0]
+            total_loss_sum += float(total_l.item()) * bsz
+            policy_loss_sum += float(pol_l.item()) * bsz
+            value_loss_sum += float(val_l.item()) * bsz
+            total_n += bsz
+
+            mm = ac > 1
+            if mm.any():
+                preds = logits[mm].argmax(dim=-1)
+                multi_correct += int((preds == ta[mm]).sum().item())
+                multi_n += int(mm.sum().item())
+
+    return {
+        "total_loss": total_loss_sum / max(1, total_n),
+        "policy_loss": policy_loss_sum / max(1, total_n),
+        "value_loss": value_loss_sum / max(1, total_n),
+        "policy_acc_multi": multi_correct / max(1, multi_n),
+    }
+
+
+def save_checkpoint(
+    path: Path,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+    epoch: int,
+    best_val_loss: float,
+    config: dict,
+    history: List[dict],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(
+        {
+            "model_state": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "scaler_state": scaler.state_dict(),
+            "epoch": epoch,
+            "best_val_loss": best_val_loss,
+            "config": config,
+            "history": history,
+        },
+        tmp_path,
+    )
+    os.replace(tmp_path, path)
+
+
+class _OnnxFriendlyEncoderLayer(nn.Module):
+    """Dynamic-shape-safe equivalent of norm_first nn.TransformerEncoderLayer (eval mode)."""
+
+    def __init__(self, src_layer: nn.TransformerEncoderLayer) -> None:
+        super().__init__()
+        self.num_heads = src_layer.self_attn.num_heads
+        self.embed_dim = src_layer.self_attn.embed_dim
+        self.head_dim = self.embed_dim // self.num_heads
+        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+        self.norm1 = src_layer.norm1
+        self.norm2 = src_layer.norm2
+        self.linear1 = src_layer.linear1
+        self.linear2 = src_layer.linear2
+        self.in_proj_weight = src_layer.self_attn.in_proj_weight
+        self.in_proj_bias = src_layer.self_attn.in_proj_bias
+        self.out_proj = src_layer.self_attn.out_proj
+
+    def forward(self, x: torch.Tensor, key_padding_mask: torch.Tensor) -> torch.Tensor:
+        # Pre-norm self-attention with fully dynamic (B, L) reshapes
+        h = self.norm1(x)
+        bsz, seq_len, _ = h.shape
+        qkv = F.linear(h, self.in_proj_weight, self.in_proj_bias)
+        qkv = qkv.reshape(bsz, seq_len, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        attn = attn.masked_fill(key_padding_mask.unsqueeze(1).unsqueeze(2), -1e9)
+        attn = torch.softmax(attn, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).reshape(bsz, seq_len, self.embed_dim)
+        x = x + self.out_proj(out)
+        # Pre-norm FFN (GELU)
+        h2 = self.norm2(x)
+        x = x + self.linear2(F.gelu(self.linear1(h2)))
+        return x
+
+
+class _OnnxExportWrapper(nn.Module):
+    """Wraps YgoEntityPolicyValueNet with dynamic-shape-safe attention for ONNX export."""
+
+    def __init__(self, model: YgoEntityPolicyValueNet) -> None:
+        super().__init__()
+        self.d_model = model.d_model
+        self.scale = model.scale
+        self.entity_in = model.entity_in
+        self.layers = nn.ModuleList(
+            [_OnnxFriendlyEncoderLayer(layer) for layer in model.entity_encoder.layers]
+        )
+        self.pool_attn = model.pool_attn
+        self.state_fusion = model.state_fusion
+        self.action_proj = model.action_proj
+        self.value_head = model.value_head
+
+    def forward(
+        self,
+        global_feats: torch.Tensor,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        actions: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        e_valid = entity_mask.to(dtype=torch.bool)
+        has_any_ent = e_valid.any(dim=1, keepdim=True)
+        # Safe key_padding_mask: ensure slot 0 is unmasked when row has zero entities
+        first_col_valid = e_valid[:, :1] | (~has_any_ent)
+        safe_e_valid = torch.cat([first_col_valid, e_valid[:, 1:]], dim=1)
+        safe_key_pad = ~safe_e_valid
+
+        h = self.entity_in(entities)
+        for layer in self.layers:
+            h = layer(h, safe_key_pad)
+
+        attn_scores = self.pool_attn(h).squeeze(-1)
+        attn_scores = attn_scores.masked_fill(~e_valid, -1e9)
+        attn_weights = torch.softmax(attn_scores, dim=-1) * e_valid.float()
+        attn_weights = attn_weights / attn_weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        pooled = torch.sum(h * attn_weights.unsqueeze(-1), dim=1)
+        pooled = torch.where(has_any_ent, pooled, torch.zeros_like(pooled))
+
+        state_vec = self.state_fusion(torch.cat([global_feats, pooled], dim=-1))
+        act_emb = self.action_proj(actions)
+        logits = torch.sum(state_vec.unsqueeze(1) * act_emb, dim=-1) * self.scale
+        logits = logits.masked_fill(~action_mask.to(dtype=torch.bool), -1e9)
+        value = self.value_head(state_vec).squeeze(-1)
+        return logits, value
+
+
+def export_and_verify_onnx(
+    model: nn.Module,
+    onnx_path: Path,
+    device: torch.device,
+) -> dict:
+    model_cpu = model.to(torch.device("cpu")).eval()
+    export_mod = _OnnxExportWrapper(model_cpu).eval()
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+
+    dummy_g = torch.randn(2, GLOBAL_DIM, dtype=torch.float32)
+    dummy_e = torch.randn(2, 12, ENTITY_DIM, dtype=torch.float32)
+    dummy_em = torch.ones(2, 12, dtype=torch.bool)
+    dummy_em[1, 8:] = False
+    dummy_a = torch.randn(2, 7, ACTION_DIM, dtype=torch.float32)
+    dummy_am = torch.ones(2, 7, dtype=torch.bool)
+    dummy_am[1, 5:] = False
+
+    torch.onnx.export(
+        export_mod,
+        (dummy_g, dummy_e, dummy_em, dummy_a, dummy_am),
+        str(onnx_path),
+        input_names=["global", "entities", "entity_mask", "actions", "action_mask"],
+        output_names=["policy_logits", "value"],
+        dynamic_axes={
+            "global": {0: "batch"},
+            "entities": {0: "batch", 1: "num_entities"},
+            "entity_mask": {0: "batch", 1: "num_entities"},
+            "actions": {0: "batch", 1: "num_actions"},
+            "action_mask": {0: "batch", 1: "num_actions"},
+            "policy_logits": {0: "batch", 1: "num_actions"},
+            "value": {0: "batch"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+
+    onnx_model = onnx.load(str(onnx_path))
+    onnx.checker.check_model(onnx_model)
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+
+    test_cases = [
+        (1, 5, 3, False),
+        (2, 12, 7, False),
+        (3, 18, 11, True),  # includes zero-entity row
+    ]
+    max_logit_err = 0.0
+    max_value_err = 0.0
+    rng = np.random.default_rng(1234)
+    for b, ne, na, include_zero_ent in test_cases:
+        g_np = rng.standard_normal((b, GLOBAL_DIM)).astype(np.float32)
+        e_np = rng.standard_normal((b, ne, ENTITY_DIM)).astype(np.float32)
+        em_np = np.ones((b, ne), dtype=bool)
+        if b > 1:
+            em_np[0, max(1, ne - 2) :] = False
+        if include_zero_ent:
+            em_np[-1, :] = False
+        a_np = rng.standard_normal((b, na, ACTION_DIM)).astype(np.float32)
+        am_np = np.ones((b, na), dtype=bool)
+        if b > 1:
+            am_np[0, max(1, na - 2) :] = False
+
+        with torch.no_grad():
+            pt_logits, pt_val = model_cpu(
+                torch.from_numpy(g_np),
+                torch.from_numpy(e_np),
+                torch.from_numpy(em_np),
+                torch.from_numpy(a_np),
+                torch.from_numpy(am_np),
+            )
+        ort_logits, ort_val = sess.run(
+            None,
+            {
+                "global": g_np,
+                "entities": e_np,
+                "entity_mask": em_np,
+                "actions": a_np,
+                "action_mask": am_np,
+            },
+        )
+        # Compare valid action logits only (masked entries are both -1e9)
+        valid_diff = np.abs(pt_logits.numpy()[am_np] - ort_logits[am_np])
+        max_logit_err = max(max_logit_err, float(valid_diff.max()))
+        max_value_err = max(max_value_err, float(np.abs(pt_val.numpy() - ort_val).max()))
+
+    model.to(device)
+    max_err = max(max_logit_err, max_value_err)
+    if max_err >= 1e-4:
+        raise RuntimeError(
+            f"ONNX parity check failed: max_logit_err={max_logit_err:.3e}, max_value_err={max_value_err:.3e}"
+        )
+
+    return {
+        "onnx_path": str(onnx_path),
+        "onnx_size_mb": round(onnx_path.stat().st_size / (1024 * 1024), 3),
+        "max_logit_abs_err": float(f"{max_logit_err:.3e}"),
+        "max_value_abs_err": float(f"{max_value_err:.3e}"),
+        "max_abs_err": float(f"{max_err:.3e}"),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Train lightweight YGO Policy-Value smoke model.")
+    parser.add_argument("--dataset", type=str, required=True)
+    parser.add_argument("--out-dir", type=str, default="data/checkpoints")
+    parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--val-ratio", type=float, default=0.15)
+    parser.add_argument("--d-model", type=int, default=192)
+    parser.add_argument("--nhead", type=int, default=6)
+    parser.add_argument("--d-ff", type=int, default=512)
+    parser.add_argument("--num-layers", type=int, default=2)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--max-minutes", type=float, default=15.0)
+    parser.add_argument("--seed", type=int, default=20261240)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--cpu", action="store_true")
+    args = parser.parse_args()
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    use_cuda = torch.cuda.is_available() and not args.cpu
+    device = torch.device("cuda" if use_cuda else "cpu")
+    device_name = torch.cuda.get_device_name(0) if use_cuda else "CPU"
+    use_bf16 = bool(use_cuda and torch.cuda.is_bf16_supported())
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    use_scaler = bool(use_cuda and not use_bf16)
+    print(
+        f"[train] device={device} ({device_name}) torch={torch.__version__} "
+        f"amp={'bfloat16' if use_bf16 else ('float16+scaler' if use_cuda else 'fp32')}",
+        flush=True,
+    )
+
+    dataset_path = Path(args.dataset)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    latest_ckpt = out_dir / "latest.pt"
+    best_ckpt = out_dir / "best.pt"
+    onnx_path = out_dir / "ygo_pv_smoke.onnx"
+
+    samples, ds_stats = load_dataset(dataset_path)
+    train_samples, val_samples = split_by_match(samples, args.val_ratio, args.seed)
+    print(
+        f"[dataset] {json.dumps(ds_stats, ensure_ascii=False)} "
+        f"train={len(train_samples)} val={len(val_samples)}",
+        flush=True,
+    )
+
+    train_loader = DataLoader(
+        YgoDataset(train_samples),
+        batch_size=args.batch_size,
+        shuffle=True,
+        collate_fn=collate_batch,
+        pin_memory=use_cuda,
+    )
+    val_loader = DataLoader(
+        YgoDataset(val_samples),
+        batch_size=args.batch_size,
+        shuffle=False,
+        collate_fn=collate_batch,
+        pin_memory=use_cuda,
+    )
+
+    model_cfg = {
+        "global_dim": GLOBAL_DIM,
+        "entity_dim": ENTITY_DIM,
+        "action_dim": ACTION_DIM,
+        "d_model": args.d_model,
+        "nhead": args.nhead,
+        "d_ff": args.d_ff,
+        "num_layers": args.num_layers,
+        "dropout": args.dropout,
+    }
+    model = YgoEntityPolicyValueNet(**model_cfg).to(device)
+    param_count = sum(p.numel() for p in model.parameters())
+    print(f"[model] YgoEntityPolicyValueNet params={param_count:,} ({param_count / 1e6:.3f}M)", flush=True)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+    start_epoch = 1
+    best_val_loss = float("inf")
+    history: List[dict] = []
+
+    if args.resume and latest_ckpt.exists():
+        ckpt = torch.load(latest_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state"])
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+        if "scaler_state" in ckpt:
+            scaler.load_state_dict(ckpt["scaler_state"])
+        start_epoch = int(ckpt["epoch"]) + 1
+        best_val_loss = float(ckpt["best_val_loss"])
+        history = list(ckpt.get("history", []))
+        print(f"[resume] resumed from epoch {start_epoch - 1}, best_val_loss={best_val_loss:.5f}", flush=True)
+
+    if use_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+
+    t_start = time.monotonic()
+    aborted_reason = ""
+
+    for epoch in range(start_epoch, args.epochs + 1):
+        elapsed_min = (time.monotonic() - t_start) / 60.0
+        if elapsed_min >= args.max_minutes:
+            aborted_reason = f"watchdog_timeout ({elapsed_min:.2f}m >= {args.max_minutes:.2f}m)"
+            print(f"[watchdog] {aborted_reason}, stopping cleanly.", flush=True)
+            break
+
+        ep_t0 = time.monotonic()
+        model.train()
+        tr_total_sum = 0.0
+        tr_pol_sum = 0.0
+        tr_val_sum = 0.0
+        tr_n = 0
+
+        for step, batch in enumerate(train_loader, start=1):
+            g = batch["global"].to(device, non_blocking=True)
+            e = batch["entities"].to(device, non_blocking=True)
+            em = batch["entity_mask"].to(device, non_blocking=True)
+            a = batch["actions"].to(device, non_blocking=True)
+            am = batch["action_mask"].to(device, non_blocking=True)
+            ta = batch["target_action"].to(device, non_blocking=True)
+            tz = batch["target_z"].to(device, non_blocking=True)
+            ac = batch["action_counts"].to(device, non_blocking=True)
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=use_cuda, dtype=amp_dtype):
+                logits, value = model(g, e, em, a, am)
+                total_l, pol_l, val_l = compute_losses(logits.float(), value.float(), ta, tz, ac)
+
+            if not (torch.isfinite(total_l) and torch.isfinite(pol_l) and torch.isfinite(val_l)):
+                aborted_reason = f"nan_or_inf_loss at epoch={epoch} step={step}"
+                print(f"[watchdog] FATAL: {aborted_reason}. Keeping last healthy checkpoint.", flush=True)
+                return 2
+
+            scaler.scale(total_l).backward()
+            scaler.unscale_(optimizer)
+
+            grads_finite = True
+            for p in model.parameters():
+                if p.grad is not None and not torch.isfinite(p.grad).all():
+                    grads_finite = False
+                    break
+            if not grads_finite:
+                if use_scaler:
+                    # Allow GradScaler dynamic backoff on transient fp16 overflow, abort if repeated
+                    scaler.step(optimizer)
+                    scaler.update()
+                    if scaler.get_scale() < 1.0:
+                        aborted_reason = f"persistent_fp16_overflow at epoch={epoch} step={step}"
+                        print(f"[watchdog] FATAL: {aborted_reason}. Keeping last healthy checkpoint.", flush=True)
+                        return 2
+                    continue
+                aborted_reason = f"nan_or_inf_grad at epoch={epoch} step={step}"
+                print(f"[watchdog] FATAL: {aborted_reason}. Keeping last healthy checkpoint.", flush=True)
+                return 2
+
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+
+            bsz = g.shape[0]
+            tr_total_sum += float(total_l.item()) * bsz
+            tr_pol_sum += float(pol_l.item()) * bsz
+            tr_val_sum += float(val_l.item()) * bsz
+            tr_n += bsz
+
+        train_total = tr_total_sum / max(1, tr_n)
+        train_pol = tr_pol_sum / max(1, tr_n)
+        train_val = tr_val_sum / max(1, tr_n)
+        val_metrics = evaluate(model, val_loader, device)
+        ep_s = time.monotonic() - ep_t0
+        peak_mb = (torch.cuda.max_memory_allocated(device) / (1024 * 1024)) if use_cuda else 0.0
+
+        rec = {
+            "epoch": epoch,
+            "train_total": round(train_total, 5),
+            "train_policy": round(train_pol, 5),
+            "train_value": round(train_val, 5),
+            "val_total": round(val_metrics["total_loss"], 5),
+            "val_policy": round(val_metrics["policy_loss"], 5),
+            "val_value": round(val_metrics["value_loss"], 5),
+            "val_policy_acc_multi": round(val_metrics["policy_acc_multi"], 4),
+            "epoch_s": round(ep_s, 3),
+            "peak_vram_mb": round(peak_mb, 2),
+        }
+        history.append(rec)
+        print(
+            f"[epoch {epoch:02d}/{args.epochs:02d}] "
+            f"tr_tot={train_total:.4f} (pol={train_pol:.4f}, val={train_val:.4f}) | "
+            f"va_tot={val_metrics['total_loss']:.4f} (pol={val_metrics['policy_loss']:.4f}, "
+            f"val={val_metrics['value_loss']:.4f}, acc={val_metrics['policy_acc_multi']:.3f}) | "
+            f"t={ep_s:.2f}s vram={peak_mb:.1f}MB",
+            flush=True,
+        )
+
+        save_checkpoint(latest_ckpt, model, optimizer, scaler, epoch, best_val_loss, model_cfg, history)
+        if val_metrics["total_loss"] < best_val_loss:
+            best_val_loss = val_metrics["total_loss"]
+            save_checkpoint(best_ckpt, model, optimizer, scaler, epoch, best_val_loss, model_cfg, history)
+
+    total_s = time.monotonic() - t_start
+    peak_vram_mb = (torch.cuda.max_memory_allocated(device) / (1024 * 1024)) if use_cuda else 0.0
+
+    # Export best checkpoint to ONNX and verify numerical parity
+    if best_ckpt.exists():
+        best_state = torch.load(best_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(best_state["model_state"])
+    onnx_info = export_and_verify_onnx(model, onnx_path, device)
+    print(f"[onnx] {json.dumps(onnx_info, ensure_ascii=False)}", flush=True)
+
+    summary = {
+        "device": str(device),
+        "device_name": device_name,
+        "torch_version": torch.__version__,
+        "model_config": model_cfg,
+        "param_count": param_count,
+        "dataset": ds_stats,
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+        "epochs_completed": len(history),
+        "best_val_loss": round(best_val_loss, 6),
+        "total_train_s": round(total_s, 3),
+        "peak_vram_mb": round(peak_vram_mb, 2),
+        "aborted_reason": aborted_reason,
+        "history": history,
+        "onnx": onnx_info,
+    }
+    summary_path = out_dir / "train_summary.json"
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[done] summary saved to {summary_path}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
