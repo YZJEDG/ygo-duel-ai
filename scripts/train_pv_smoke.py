@@ -288,25 +288,192 @@ def load_dataset(path: Path) -> Tuple[List[dict], dict]:
         "z_mean": round(float(z_arr.mean()), 6),
         "z_positive_ratio": round(float((z_arr > 0).mean()), 4),
     }
+REQUIRED_CSR_KEYS = (
+    "globals",
+    "entities",
+    "entity_offsets",
+    "actions",
+    "action_offsets",
+    "action_idx",
+    "z",
+    "match_id",
+)
+
+
+def _validate_and_summarize_csr(csr: dict, source_label: str, skipped_nonfinite: int = 0, extra: dict | None = None) -> dict:
+    for key in REQUIRED_CSR_KEYS:
+        if key not in csr:
+            raise ValueError(f"CSR missing required key '{key}' in {source_label}")
+
+    g = np.asarray(csr["globals"], dtype=np.float32)
+    e = np.asarray(csr["entities"], dtype=np.float32)
+    eo = np.asarray(csr["entity_offsets"], dtype=np.int64)
+    a = np.asarray(csr["actions"], dtype=np.float32)
+    ao = np.asarray(csr["action_offsets"], dtype=np.int64)
+    aidx = np.asarray(csr["action_idx"], dtype=np.int64)
+    z_arr = np.asarray(csr["z"], dtype=np.float32)
+    mids = np.asarray(csr["match_id"], dtype=np.uint64)
+
+    n = int(z_arr.shape[0])
+    if n <= 0:
+        raise ValueError(f"CSR contains 0 samples in {source_label}")
+    if g.shape != (n, GLOBAL_DIM):
+        raise ValueError(f"Invalid globals shape {g.shape} (expected ({n}, {GLOBAL_DIM})) in {source_label}")
+    if e.ndim != 2 or e.shape[1] != ENTITY_DIM:
+        raise ValueError(f"Invalid entities shape {e.shape} (expected (*, {ENTITY_DIM})) in {source_label}")
+    if a.ndim != 2 or a.shape[1] != ACTION_DIM:
+        raise ValueError(f"Invalid actions shape {a.shape} (expected (*, {ACTION_DIM})) in {source_label}")
+    if eo.shape != (n + 1,) or ao.shape != (n + 1,):
+        raise ValueError(f"Invalid offset shapes eo={eo.shape}, ao={ao.shape} (expected ({n + 1},)) in {source_label}")
+    if aidx.shape != (n,) or mids.shape != (n,):
+        raise ValueError(f"Invalid index shapes action_idx={aidx.shape}, match_id={mids.shape} in {source_label}")
+    if int(eo[0]) != 0 or int(eo[-1]) != int(e.shape[0]):
+        raise ValueError(f"Entity offset boundary mismatch in {source_label}: [{eo[0]}..{eo[-1]}] vs {e.shape[0]}")
+    if int(ao[0]) != 0 or int(ao[-1]) != int(a.shape[0]):
+        raise ValueError(f"Action offset boundary mismatch in {source_label}: [{ao[0]}..{ao[-1]}] vs {a.shape[0]}")
+
+    ent_counts = np.diff(eo)
+    act_counts = np.diff(ao)
+    if np.any(ent_counts < 0) or np.any(act_counts <= 0):
+        raise ValueError(f"Invalid non-monotonic offsets or zero-action sample in {source_label}")
+    if np.any(aidx < 0) or np.any(aidx >= act_counts):
+        raise ValueError(f"Out-of-range action_idx detected in {source_label}")
+
+    if not (np.all(np.isfinite(g)) and np.all(np.isfinite(e)) and np.all(np.isfinite(a)) and np.all(np.isfinite(z_arr))):
+        raise ValueError(f"Non-finite (NaN/Inf) value detected in CSR {source_label}")
+
+    stats = {
+        "total_samples": n,
+        "total_matches": int(np.unique(mids).shape[0]),
+        "skipped_nonfinite": int(skipped_nonfinite),
+        "avg_entities": round(float(ent_counts.mean()), 3),
+        "avg_actions": round(float(act_counts.mean()), 3),
+        "z_min": round(float(z_arr.min()), 6),
+        "z_max": round(float(z_arr.max()), 6),
+        "z_mean": round(float(z_arr.mean()), 6),
+        "z_positive_ratio": round(float((z_arr > 0).mean()), 4),
+    }
+    if extra:
+        stats.update(extra)
+    return stats
+
+
+def _load_csr_file(path: Path) -> Tuple[dict, dict]:
+    if not path.exists():
+        raise FileNotFoundError(f"CSR shard not found: {path}")
+    with np.load(path, allow_pickle=False) as data:
+        csr = {k: data[k] for k in data.files}
+    stats = _validate_and_summarize_csr(
+        csr,
+        str(path),
+        extra={"cache_size_mb": round(path.stat().st_size / (1024 * 1024), 2)},
+    )
+    return csr, stats
+
+
+def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[dict, dict]:
+    if not shard_paths:
+        raise ValueError("No CSR shards provided")
+
+    g_parts: List[np.ndarray] = []
+    e_parts: List[np.ndarray] = []
+    a_parts: List[np.ndarray] = []
+    eo_parts: List[np.ndarray] = []
+    ao_parts: List[np.ndarray] = []
+    aidx_parts: List[np.ndarray] = []
+    z_parts: List[np.ndarray] = []
+    mid_parts: List[np.ndarray] = []
+
+    e_base = 0
+    a_base = 0
+    next_mid_base = np.uint64(1)
+    shard_stats: List[dict] = []
+
+    for sp in shard_paths:
+        csr, st = _load_csr_file(sp)
+        g_parts.append(np.asarray(csr["globals"], dtype=np.float32))
+        e_arr = np.asarray(csr["entities"], dtype=np.float32)
+        a_arr = np.asarray(csr["actions"], dtype=np.float32)
+        eo_arr = np.asarray(csr["entity_offsets"], dtype=np.int64)
+        ao_arr = np.asarray(csr["action_offsets"], dtype=np.int64)
+
+        e_parts.append(e_arr)
+        a_parts.append(a_arr)
+        if not eo_parts:
+            eo_parts.append(eo_arr + e_base)
+            ao_parts.append(ao_arr + a_base)
+        else:
+            eo_parts.append(eo_arr[1:] + e_base)
+            ao_parts.append(ao_arr[1:] + a_base)
+
+        e_base += int(e_arr.shape[0])
+        a_base += int(a_arr.shape[0])
+
+        aidx_parts.append(np.asarray(csr["action_idx"], dtype=np.int64))
+        z_parts.append(np.asarray(csr["z"], dtype=np.float32))
+
+        # Remap match_id per shard to guarantee zero cross-shard collisions
+        raw_mids = np.asarray(csr["match_id"], dtype=np.uint64)
+        uniq_mids, inv = np.unique(raw_mids, return_inverse=True)
+        remapped_mids = inv.astype(np.uint64) + next_mid_base
+        next_mid_base = np.uint64(int(next_mid_base) + int(uniq_mids.shape[0]))
+        mid_parts.append(remapped_mids)
+
+        shard_stats.append(
+            {
+                "path": str(sp),
+                "samples": st["total_samples"],
+                "matches": st["total_matches"],
+                "size_mb": st["cache_size_mb"],
+            }
+        )
+
+    merged = {
+        "globals": np.concatenate(g_parts, axis=0),
+        "entities": np.concatenate(e_parts, axis=0) if e_base > 0 else np.zeros((0, ENTITY_DIM), dtype=np.float32),
+        "entity_offsets": np.concatenate(eo_parts, axis=0),
+        "actions": np.concatenate(a_parts, axis=0),
+        "action_offsets": np.concatenate(ao_parts, axis=0),
+        "action_idx": np.concatenate(aidx_parts, axis=0),
+        "z": np.concatenate(z_parts, axis=0),
+        "match_id": np.concatenate(mid_parts, axis=0),
+    }
+
+    raw_total = int(merged["z"].shape[0])
+    truncated = False
+    if max_samples > 0 and raw_total > max_samples:
+        start = raw_total - max_samples
+        e_start = int(merged["entity_offsets"][start])
+        a_start = int(merged["action_offsets"][start])
+        merged = {
+            "globals": merged["globals"][start:],
+            "entities": merged["entities"][e_start:],
+            "entity_offsets": merged["entity_offsets"][start:] - e_start,
+            "actions": merged["actions"][a_start:],
+            "action_offsets": merged["action_offsets"][start:] - a_start,
+            "action_idx": merged["action_idx"][start:],
+            "z": merged["z"][start:],
+            "match_id": merged["match_id"][start:],
+        }
+        truncated = True
+
+    stats = _validate_and_summarize_csr(
+        merged,
+        f"{len(shard_paths)} csr shards",
+        extra={
+            "num_shards": len(shard_paths),
+            "raw_total_samples": raw_total,
+            "truncated_to_max_samples": truncated,
+            "shards": shard_stats,
+        },
+    )
+    return merged, stats
+
+
 def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
     if cache_path.exists() and cache_path.stat().st_mtime >= path.stat().st_mtime:
-        data = np.load(cache_path, allow_pickle=False)
-        csr = {k: data[k] for k in data.files}
-        z_arr = csr["z"]
-        ent_counts = np.diff(csr["entity_offsets"])
-        act_counts = np.diff(csr["action_offsets"])
-        stats = {
-            "total_samples": int(z_arr.shape[0]),
-            "total_matches": int(np.unique(csr["match_id"]).shape[0]),
-            "skipped_nonfinite": 0,
-            "avg_entities": round(float(ent_counts.mean()), 3),
-            "avg_actions": round(float(act_counts.mean()), 3),
-            "z_min": round(float(z_arr.min()), 6),
-            "z_max": round(float(z_arr.max()), 6),
-            "z_mean": round(float(z_arr.mean()), 6),
-            "z_positive_ratio": round(float((z_arr > 0).mean()), 4),
-            "cache_hit": True,
-        }
+        csr, stats = _load_csr_file(cache_path)
+        stats["cache_hit"] = True
         return csr, stats
 
     g_list: List[np.ndarray] = []
@@ -386,21 +553,15 @@ def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
     os.replace(tmp_cache, cache_path)
 
     z_arr = csr["z"]
-    ent_counts = np.diff(csr["entity_offsets"])
-    act_counts = np.diff(csr["action_offsets"])
-    stats = {
-        "total_samples": int(z_arr.shape[0]),
-        "total_matches": int(np.unique(csr["match_id"]).shape[0]),
-        "skipped_nonfinite": skipped_nonfinite,
-        "avg_entities": round(float(ent_counts.mean()), 3),
-        "avg_actions": round(float(act_counts.mean()), 3),
-        "z_min": round(float(z_arr.min()), 6),
-        "z_max": round(float(z_arr.max()), 6),
-        "z_mean": round(float(z_arr.mean()), 6),
-        "z_positive_ratio": round(float((z_arr > 0).mean()), 4),
-        "cache_hit": False,
-        "cache_size_mb": round(cache_path.stat().st_size / (1024 * 1024), 2),
-    }
+    stats = _validate_and_summarize_csr(
+        csr,
+        str(cache_path),
+        skipped_nonfinite=skipped_nonfinite,
+        extra={
+            "cache_hit": False,
+            "cache_size_mb": round(cache_path.stat().st_size / (1024 * 1024), 2),
+        },
+    )
     return csr, stats
 
 
@@ -707,8 +868,11 @@ def export_and_verify_onnx(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train lightweight YGO Policy-Value smoke model.")
-    parser.add_argument("--dataset", type=str, required=True)
+    parser.add_argument("--dataset", type=str, default="")
+    parser.add_argument("--csr-shards", nargs="+", default=[])
     parser.add_argument("--cache-npz", type=str, default="")
+    parser.add_argument("--convert-only", action="store_true")
+    parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--out-dir", type=str, default="data/checkpoints")
     parser.add_argument("--onnx-name", type=str, default="ygo_pv_smoke.onnx")
     parser.add_argument("--policy-weight-mode", type=str, default="advantage", choices=["uniform", "outcome", "advantage"])
@@ -730,6 +894,34 @@ def main() -> int:
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()
 
+    if not args.dataset and not args.csr_shards:
+        parser.error("Either --dataset or --csr-shards must be provided.")
+    if args.convert_only and not args.dataset:
+        parser.error("--convert-only requires --dataset.")
+    if args.max_samples < 0:
+        parser.error("--max-samples must be >= 0.")
+
+    if args.convert_only:
+        t_conv = time.monotonic()
+        dataset_path = Path(args.dataset)
+        cache_path = Path(args.cache_npz) if args.cache_npz else dataset_path.with_suffix(".csr.npz")
+        _, ds_stats = _load_or_build_csr_cache(dataset_path, cache_path)
+        conv_s = round(time.monotonic() - t_conv, 3)
+        print(
+            json.dumps(
+                {
+                    "convert_only": True,
+                    "dataset": str(dataset_path),
+                    "cache_npz": str(cache_path),
+                    "convert_s": conv_s,
+                    **ds_stats,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return 0
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -748,8 +940,6 @@ def main() -> int:
         flush=True,
     )
 
-    dataset_path = Path(args.dataset)
-    cache_path = Path(args.cache_npz) if args.cache_npz else dataset_path.with_suffix(".csr.npz")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     latest_ckpt = out_dir / "latest.pt"
@@ -757,7 +947,37 @@ def main() -> int:
     onnx_path = out_dir / args.onnx_name
 
     t_load = time.monotonic()
-    csr, ds_stats = _load_or_build_csr_cache(dataset_path, cache_path)
+    if args.csr_shards:
+        shard_paths = [Path(p) for p in args.csr_shards]
+        csr, ds_stats = _concat_csr_shards(shard_paths, max_samples=args.max_samples)
+    else:
+        dataset_path = Path(args.dataset)
+        cache_path = Path(args.cache_npz) if args.cache_npz else dataset_path.with_suffix(".csr.npz")
+        csr, ds_stats = _load_or_build_csr_cache(dataset_path, cache_path)
+        if args.max_samples > 0 and int(csr["z"].shape[0]) > args.max_samples:
+            raw_total = int(csr["z"].shape[0])
+            start = raw_total - args.max_samples
+            e_start = int(csr["entity_offsets"][start])
+            a_start = int(csr["action_offsets"][start])
+            csr = {
+                "globals": csr["globals"][start:],
+                "entities": csr["entities"][e_start:],
+                "entity_offsets": csr["entity_offsets"][start:] - e_start,
+                "actions": csr["actions"][a_start:],
+                "action_offsets": csr["action_offsets"][start:] - a_start,
+                "action_idx": csr["action_idx"][start:],
+                "z": csr["z"][start:],
+                "match_id": csr["match_id"][start:],
+            }
+            ds_stats = _validate_and_summarize_csr(
+                csr,
+                str(cache_path),
+                skipped_nonfinite=ds_stats.get("skipped_nonfinite", 0),
+                extra={
+                    "raw_total_samples": raw_total,
+                    "truncated_to_max_samples": True,
+                },
+            )
     train_idx, val_idx = split_indices_by_match(csr["match_id"], args.val_ratio, args.seed)
     load_s = time.monotonic() - t_load
     print(

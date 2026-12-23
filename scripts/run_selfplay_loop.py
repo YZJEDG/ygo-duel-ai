@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""Unattended self-play iteration orchestrator for ygo-duel-ai (Milestone 7).
+
+Loop per iteration:
+  1. Multi-process C++ self-play/mixed collection (60% self / 25% pool / 15% ir_heuristic)
+  2. Stream-merge & convert JSONL -> compact CSR .npz shard, immediately deleting all .jsonl
+  3. Sliding-window GPU Advantage-Weighted training + ONNX parity check (< 1e-4)
+  4. Swap-seats arena gating (vs champion, vs ir_heuristic, vs random) + atomic promotion
+  5. Persist metrics.csv, state.json, and prune old shards beyond keep window
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import datetime as dt
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+METRICS_HEADER = [
+    "iter",
+    "timestamp",
+    "games_collected",
+    "total_games",
+    "shard_samples",
+    "pool_samples",
+    "train_sec",
+    "best_val_loss",
+    "val_acc",
+    "onnx_err",
+    "vs_champ_wr",
+    "vs_heur_wr",
+    "vs_rand_wr",
+    "holdout_heur_wr",
+    "deck_pool_size",
+    "promoted",
+    "elapsed_hours",
+]
+
+
+def _utc_iso_now() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _worker_env() -> dict:
+    env = os.environ.copy()
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("MKL_NUM_THREADS", "1")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    env.setdefault("NUMEXPR_NUM_THREADS", "1")
+    return env
+
+
+def _cleanup_jsonl_in_dir(directory: Path) -> None:
+    if not directory.exists():
+        return
+    for p in directory.glob("*.jsonl"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"[warn] failed to remove temp jsonl {p}: {exc}", flush=True)
+
+
+def _split_pairs(total: int, max_chunks: int) -> List[int]:
+    if total <= 0:
+        return []
+    n_chunks = max(1, min(total, max_chunks))
+    base, rem = divmod(total, n_chunks)
+    return [base + (1 if i < rem else 0) for i in range(n_chunks)]
+
+
+def _parse_harness_json(stdout: str, label: str) -> dict:
+    text = stdout.strip()
+    if not text:
+        raise RuntimeError(f"Empty JSON stdout from harness ({label})")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON stdout from harness ({label}): {exc}\n{text[-500:]}") from exc
+
+
+def _check_harness_invariants(res: dict, label: str) -> None:
+    retries = int(res.get("retry_count", -1))
+    script_err = int(res.get("script_errors", -1))
+    fow = int(res.get("fog_of_war_violations", -1))
+    if retries != 0 or script_err != 0 or fow != 0:
+        raise RuntimeError(
+            f"Invariant violation in {label}: "
+            f"retry_count={retries}, script_errors={script_err}, fog_of_war_violations={fow}"
+        )
+
+
+def _run_collection_batch(
+    harness: Path,
+    deck0: Path,
+    deck1: Path,
+    pairs: int,
+    seed: int,
+    p0_onnx: Path,
+    p1_kind: str,
+    p1_onnx: Path | None,
+    nn_temp: float,
+    gamma: float,
+    out_jsonl: Path,
+    label: str,
+) -> dict:
+    cmd = [
+        str(harness),
+        "--matches", str(pairs),
+        "--swap-seats",
+        "--seed", str(seed),
+        "--deck0", str(deck0),
+        "--deck1", str(deck1),
+        "--p0-agent", "onnx_pv",
+        "--p0-onnx-model", str(p0_onnx),
+        "--p1-agent", p1_kind,
+        "--nn-temp", f"{nn_temp:.4f}",
+        "--gamma", f"{gamma:.6f}",
+        "--dump-dataset", str(out_jsonl),
+    ]
+    if p1_kind == "onnx_pv":
+        if p1_onnx is None:
+            raise ValueError(f"p1_onnx is required when p1_kind=onnx_pv ({label})")
+        cmd.extend(["--p1-onnx-model", str(p1_onnx)])
+
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_worker_env(),
+    )
+    elapsed_s = round(time.monotonic() - t0, 2)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Worker {label} failed (rc={proc.returncode}): {proc.stderr.strip()[-600:]}"
+        )
+    res = _parse_harness_json(proc.stdout, label)
+    _check_harness_invariants(res, label)
+    res["_label"] = label
+    res["_wall_s"] = elapsed_s
+    res["_jsonl"] = str(out_jsonl)
+    return res
+
+
+def _run_arena_eval(
+    harness: Path,
+    deck0: Path,
+    deck1: Path,
+    pairs: int,
+    seed: int,
+    candidate_onnx: Path,
+    opponent_kind: str,
+    opponent_onnx: Path | None,
+    label: str,
+) -> dict:
+    cmd = [
+        str(harness),
+        "--matches", str(pairs),
+        "--swap-seats",
+        "--seed", str(seed),
+        "--deck0", str(deck0),
+        "--deck1", str(deck1),
+        "--p0-agent", "onnx_pv",
+        "--p0-onnx-model", str(candidate_onnx),
+        "--p1-agent", opponent_kind,
+        "--nn-temp", "0.0",
+    ]
+    if opponent_kind == "onnx_pv":
+        if opponent_onnx is None:
+            raise ValueError(f"opponent_onnx is required for {label}")
+        cmd.extend(["--p1-onnx-model", str(opponent_onnx)])
+
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_worker_env(),
+    )
+    elapsed_s = round(time.monotonic() - t0, 2)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Arena {label} failed (rc={proc.returncode}): {proc.stderr.strip()[-600:]}"
+        )
+    res = _parse_harness_json(proc.stdout, label)
+    _check_harness_invariants(res, label)
+    res["_label"] = label
+    res["_wall_s"] = elapsed_s
+    return res
+
+
+def _run_multi_deck_arena(
+    harness: Path,
+    decks: List[Path],
+    total_pairs: int,
+    seed: int,
+    candidate_onnx: Path,
+    opponent_kind: str,
+    opponent_onnx: Path | None,
+    label: str,
+    workers: int,
+    rng: random.Random,
+) -> dict:
+    """Evaluate candidate across multiple decks (mirror deck0==deck1 with --swap-seats
+    so seat order is balanced and deck strength variance cancels out).
+    """
+    if len(decks) == 1:
+        r = _run_arena_eval(
+            harness, decks[0], decks[0], total_pairs, seed,
+            candidate_onnx, opponent_kind, opponent_onnx, label,
+        )
+        return {
+            "agent_a_wins": int(r.get("agent_a_wins", 0)),
+            "total_games": int(r.get("total_games", 0)),
+            "agent_a_win_rate": float(r.get("agent_a_win_rate", 0.0)),
+            "draws": int(r.get("draws_or_unresolved", 0)),
+            "decks_used": 1,
+        }
+
+    n_slots = min(len(decks), max(1, total_pairs))
+    chosen = rng.sample(decks, k=n_slots) if len(decks) > n_slots else list(decks[:n_slots])
+    pair_alloc = _split_pairs(total_pairs, len(chosen))
+    wins = 0
+    games = 0
+    draws = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(chosen)))) as ex:
+        futs = []
+        for idx, (dk, npairs) in enumerate(zip(chosen, pair_alloc)):
+            futs.append(
+                ex.submit(
+                    _run_arena_eval,
+                    harness, dk, dk, npairs, seed + idx * 131,
+                    candidate_onnx, opponent_kind, opponent_onnx, f"{label}:{dk.stem}",
+                )
+            )
+        for fut in concurrent.futures.as_completed(futs):
+            r = fut.result()
+            wins += int(r.get("agent_a_wins", 0))
+            games += int(r.get("total_games", 0))
+            draws += int(r.get("draws_or_unresolved", 0))
+    return {
+        "agent_a_wins": wins,
+        "total_games": games,
+        "agent_a_win_rate": wins / max(1, games),
+        "draws": draws,
+        "decks_used": len(chosen),
+    }
+
+
+def _pick_matchup_decks(decks: List[Path], mirror_ratio: float, rng: random.Random) -> Tuple[Path, Path]:
+    if len(decks) == 1:
+        return decks[0], decks[0]
+    if rng.random() < mirror_ratio:
+        dk = rng.choice(decks)
+        return dk, dk
+    d0, d1 = rng.sample(decks, 2)
+    return d0, d1
+
+
+def _build_collection_plan(
+    iter_idx: int,
+    total_pairs: int,
+    workers: int,
+    seed_base: int,
+    champion_onnx: Path,
+    pool_paths: List[Path],
+    decks: List[Path],
+    mirror_ratio: float,
+    rng: random.Random,
+) -> List[Tuple[str, int, int, Path, Path, str, Path | None]]:
+    """Return list of (label, pairs, seed, deck0, deck1, p1_kind, p1_onnx).
+
+    In multi-deck mode, splits into finer matchups (2-4 pairs per matchup) for broad
+    heterogeneous coverage while amortizing C++ Card-IR load time.
+    """
+    valid_pool = [p for p in pool_paths if p.exists()]
+    heur_pairs = max(1, int(round(total_pairs * 0.15))) if total_pairs >= 4 else 0
+    pool_pairs = int(round(total_pairs * 0.25)) if valid_pool else 0
+    if heur_pairs + pool_pairs > total_pairs:
+        pool_pairs = max(0, total_pairs - heur_pairs)
+    self_pairs = total_pairs - heur_pairs - pool_pairs
+
+    def _chunk_count(cat_pairs: int, single_cap: int) -> int:
+        if cat_pairs <= 0:
+            return 0
+        if len(decks) <= 1:
+            return max(1, min(single_cap, cat_pairs))
+        # Target ~3 pairs per distinct deck matchup in multi-deck mode
+        return max(min(single_cap, cat_pairs), (cat_pairs + 2) // 3)
+
+    iter_seed_base = seed_base + iter_idx * 100000
+    next_seed = iter_seed_base
+    plan: List[Tuple[str, int, int, Path, Path, str, Path | None]] = []
+
+    self_chunks = _split_pairs(self_pairs, _chunk_count(self_pairs, max(1, workers)))
+    for ci, cp in enumerate(self_chunks):
+        d0, d1 = _pick_matchup_decks(decks, mirror_ratio, rng)
+        plan.append((f"self_{ci}", cp, next_seed, d0, d1, "onnx_pv", champion_onnx))
+        next_seed += cp + 10
+
+    pool_chunks = _split_pairs(pool_pairs, _chunk_count(pool_pairs, max(1, min(len(valid_pool), workers)))) if valid_pool else []
+    for ci, cp in enumerate(pool_chunks):
+        d0, d1 = _pick_matchup_decks(decks, mirror_ratio, rng)
+        opp = rng.choice(valid_pool)
+        plan.append((f"pool_{ci}", cp, next_seed, d0, d1, "onnx_pv", opp))
+        next_seed += cp + 10
+
+    heur_chunks = _split_pairs(heur_pairs, _chunk_count(heur_pairs, max(1, min(2, workers))))
+    for ci, cp in enumerate(heur_chunks):
+        d0, d1 = _pick_matchup_decks(decks, mirror_ratio, rng)
+        plan.append((f"heur_{ci}", cp, next_seed, d0, d1, "ir_heuristic", None))
+        next_seed += cp + 10
+
+    return plan
+
+
+def _stream_merge_and_convert(
+    python_exe: str,
+    train_script: Path,
+    worker_jsonls: List[Path],
+    merged_jsonl: Path,
+    shard_path: Path,
+) -> dict:
+    merged_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    shard_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lines_written = 0
+    try:
+        with merged_jsonl.open("w", encoding="utf-8") as out_f:
+            for wp in worker_jsonls:
+                if not wp.exists():
+                    continue
+                with wp.open("r", encoding="utf-8") as in_f:
+                    for line in in_f:
+                        if line.strip():
+                            out_f.write(line if line.endswith("\n") else line + "\n")
+                            lines_written += 1
+                wp.unlink(missing_ok=True)
+
+        if lines_written == 0:
+            raise RuntimeError("No dataset lines collected from workers")
+
+        proc = subprocess.run(
+            [
+                python_exe,
+                str(train_script),
+                "--convert-only",
+                "--dataset", str(merged_jsonl),
+                "--cache-npz", str(shard_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"CSR conversion failed (rc={proc.returncode}): {proc.stdout}\n{proc.stderr}"
+            )
+        if not shard_path.exists():
+            raise RuntimeError(f"CSR shard missing after convert-only: {shard_path}")
+
+        last_line = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()][-1]
+        conv_stats = json.loads(last_line)
+        return conv_stats
+    finally:
+        for wp in worker_jsonls:
+            wp.unlink(missing_ok=True)
+        merged_jsonl.unlink(missing_ok=True)
+
+
+def _run_training(
+    python_exe: str,
+    train_script: Path,
+    shard_paths: List[Path],
+    init_pt: Path,
+    run_dir: Path,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    max_samples: int,
+    max_minutes: float,
+    seed: int,
+) -> dict:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = run_dir / "train.log"
+    cmd = [
+        python_exe,
+        str(train_script),
+        "--csr-shards", *[str(p) for p in shard_paths],
+        "--init-from", str(init_pt),
+        "--policy-weight-mode", "advantage",
+        "--out-dir", str(run_dir),
+        "--onnx-name", "candidate.onnx",
+        "--epochs", str(epochs),
+        "--batch-size", str(batch_size),
+        "--lr", str(lr),
+        "--max-samples", str(max_samples),
+        "--max-minutes", f"{max(1.0, max_minutes):.2f}",
+        "--seed", str(seed),
+    ]
+
+    t0 = time.monotonic()
+    with log_path.open("w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lf.write(line)
+            if line.startswith(("[train]", "[dataset]", "[epoch", "[onnx]", "[watchdog]", "[done]", "[init]")):
+                print(f"  {line.rstrip()}", flush=True)
+        rc = proc.wait()
+    wall_s = round(time.monotonic() - t0, 2)
+
+    if rc != 0:
+        raise RuntimeError(f"Training failed (rc={rc}), see {log_path}")
+
+    summary_path = run_dir / "train_summary.json"
+    if not summary_path.exists():
+        raise RuntimeError(f"Missing train_summary.json at {summary_path}")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    onnx_err = float(summary.get("onnx", {}).get("max_abs_err", 1.0))
+    if not math.isfinite(onnx_err) or onnx_err >= 1e-4:
+        raise RuntimeError(f"ONNX parity error out of bounds: {onnx_err}")
+    summary["_wall_s"] = wall_s
+    return summary
+
+
+def _append_metrics_row(metrics_path: Path, row: dict) -> None:
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    need_header = not metrics_path.exists() or metrics_path.stat().st_size == 0
+    with metrics_path.open("a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=METRICS_HEADER)
+        if need_header:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def _prune_old_shards(shards_dir: Path, max_keep: int) -> int:
+    if max_keep <= 0:
+        return 0
+    shards = sorted(shards_dir.glob("iter_*.csr.npz"))
+    removed = 0
+    if len(shards) > max_keep:
+        for old in shards[: len(shards) - max_keep]:
+            old.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+def _resolve_pool_paths(work_dir: Path, raw_pool: List[str]) -> List[Path]:
+    out: List[Path] = []
+    for item in raw_pool:
+        p = Path(item)
+        if not p.is_absolute():
+            cand = work_dir / p
+            p = cand if cand.exists() else p
+        out.append(p)
+    return out
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Unattended self-play training loop for ygo-duel-ai.")
+    parser.add_argument("--harness", type=str, default="build/headless_harness.exe")
+    parser.add_argument("--deck", type=str, default="assets/decks/fire_king_modern_ht.ydk")
+    parser.add_argument("--deck-pool", type=str, default="", help="Directory of .ydk decks for multi-deck training")
+    parser.add_argument("--holdout-pool", type=str, default="", help="Optional unseen holdout .ydk directory")
+    parser.add_argument("--mirror-ratio", type=float, default=0.25, help="Fraction of mirror matches in multi-deck mode")
+    parser.add_argument("--init-pt", type=str, default="data/checkpoints/iter1/best.pt")
+    parser.add_argument("--init-onnx", type=str, default="data/checkpoints/ygo_pv_iter1.onnx")
+    parser.add_argument("--work-dir", type=str, default="data/selfplay/fk_modern")
+    parser.add_argument("--max-iters", type=int, default=20)
+    parser.add_argument("--max-hours", type=float, default=6.0)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--games-per-iter", type=int, default=300)
+    parser.add_argument("--window-shards", type=int, default=4)
+    parser.add_argument("--keep-shards", type=int, default=8)
+    parser.add_argument("--max-samples", type=int, default=0)
+    parser.add_argument("--epochs", type=int, default=6)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=6e-4)
+    parser.add_argument("--temp", type=float, default=0.30)
+    parser.add_argument("--eval-pairs", type=int, default=10)
+    parser.add_argument("--promote-threshold", type=float, default=0.55)
+    parser.add_argument("--gamma", type=float, default=0.995)
+    parser.add_argument("--seed-base", type=int, default=20261250)
+    parser.add_argument("--python", type=str, default=sys.executable)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+
+    if args.games_per_iter < 2 or args.games_per_iter % 2 != 0:
+        parser.error("--games-per-iter must be an even integer >= 2.")
+    if args.workers < 1:
+        parser.error("--workers must be >= 1.")
+    if args.window_shards < 1:
+        parser.error("--window-shards must be >= 1.")
+    if args.eval_pairs < 1:
+        parser.error("--eval-pairs must be >= 1.")
+    if not (0.0 <= args.mirror_ratio <= 1.0):
+        parser.error("--mirror-ratio must be in [0.0, 1.0].")
+
+    harness = Path(args.harness)
+    train_script = Path(__file__).resolve().parent / "train_pv_smoke.py"
+    if not harness.exists():
+        raise FileNotFoundError(f"Harness not found: {harness}")
+    if not train_script.exists():
+        raise FileNotFoundError(f"Trainer script not found: {train_script}")
+
+    if args.deck_pool:
+        dp_dir = Path(args.deck_pool)
+        deck_list = sorted(dp_dir.glob("*.ydk"))
+        if not deck_list:
+            raise FileNotFoundError(f"No .ydk files found in --deck-pool: {dp_dir}")
+    else:
+        deck = Path(args.deck)
+        if not deck.exists():
+            raise FileNotFoundError(f"Deck not found: {deck}")
+        deck_list = [deck]
+
+    holdout_list: List[Path] = []
+    if args.holdout_pool:
+        hp_dir = Path(args.holdout_pool)
+        holdout_list = sorted(hp_dir.glob("*.ydk"))
+        if not holdout_list:
+            raise FileNotFoundError(f"No .ydk files found in --holdout-pool: {hp_dir}")
+
+    print(
+        f"[decks] pool_size={len(deck_list)} holdout_size={len(holdout_list)} "
+        f"mirror_ratio={args.mirror_ratio:.2f}",
+        flush=True,
+    )
+
+    work_dir = Path(args.work_dir)
+    shards_dir = work_dir / "shards"
+    models_dir = work_dir / "models"
+    pool_dir = models_dir / "pool"
+    runs_dir = work_dir / "runs"
+    tmp_dir = work_dir / "tmp"
+    state_path = work_dir / "state.json"
+    metrics_path = work_dir / "metrics.csv"
+    champion_pt = models_dir / "champion.pt"
+    champion_onnx = models_dir / "champion.onnx"
+
+    for d in (shards_dir, models_dir, pool_dir, runs_dir, tmp_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    _cleanup_jsonl_in_dir(tmp_dir)
+
+    session_t0 = time.monotonic()
+
+    if args.resume:
+        if not state_path.exists():
+            raise FileNotFoundError(f"--resume requested but state file not found: {state_path}")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not champion_pt.exists() or not champion_onnx.exists():
+            raise FileNotFoundError("Missing champion.pt or champion.onnx in work_dir/models/")
+        start_iter = int(state["iter"]) + 1
+        print(
+            f"[resume] work_dir={work_dir} next_iter={start_iter} "
+            f"champion_iter={state['champion_iter']} total_games={state['total_games']} "
+            f"best_heur_wr={state['best_heuristic_wr']:.3f} pool={len(state.get('pool', []))}",
+            flush=True,
+        )
+    else:
+        if state_path.exists():
+            raise RuntimeError(
+                f"Existing state found at {state_path}. Pass --resume to continue or pick a new --work-dir."
+            )
+        init_pt = Path(args.init_pt)
+        init_onnx = Path(args.init_onnx)
+        if not init_pt.exists():
+            raise FileNotFoundError(f"Initial checkpoint not found: {init_pt}")
+        if not init_onnx.exists():
+            raise FileNotFoundError(f"Initial ONNX not found: {init_onnx}")
+
+        _atomic_copy(init_pt, champion_pt)
+        _atomic_copy(init_onnx, champion_onnx)
+
+        # Measure baseline win rate against ir_heuristic for fair promotion gating
+        base_eval = _run_multi_deck_arena(
+            harness=harness,
+            decks=deck_list,
+            total_pairs=args.eval_pairs,
+            seed=args.seed_base - 1000,
+            candidate_onnx=champion_onnx,
+            opponent_kind="ir_heuristic",
+            opponent_onnx=None,
+            label="baseline_heur",
+            workers=args.workers,
+            rng=random.Random(args.seed_base - 1000),
+        )
+        base_heur_wr = float(base_eval.get("agent_a_win_rate", 0.0))
+        state = {
+            "iter": 0,
+            "champion_iter": 0,
+            "best_heuristic_wr": round(base_heur_wr, 6),
+            "pool": [],
+            "total_games": 0,
+            "total_elapsed_sec": 0.0,
+            "created_at": _utc_iso_now(),
+            "updated_at": _utc_iso_now(),
+        }
+        _atomic_write_json(state_path, state)
+        start_iter = 1
+        print(
+            f"[init] work_dir={work_dir} copied champion from {init_pt} / {init_onnx} | "
+            f"baseline vs ir_heuristic={base_heur_wr:.3f} ({base_eval['total_games']}g, {base_eval['decks_used']} decks)",
+            flush=True,
+        )
+
+    prior_elapsed_sec = float(state.get("total_elapsed_sec", 0.0))
+    total_pairs = args.games_per_iter // 2
+    keep_shards = max(args.window_shards, args.keep_shards)
+
+    if start_iter > args.max_iters:
+        print(
+            f"[done] Already at iter={state['iter']} >= max_iters={args.max_iters}. Nothing to do.",
+            flush=True,
+        )
+        return 0
+
+    for it in range(start_iter, args.max_iters + 1):
+        elapsed_h = (time.monotonic() - session_t0) / 3600.0
+        if elapsed_h >= args.max_hours:
+            print(
+                f"[watchdog] Session reached max_hours ({elapsed_h:.3f}h >= {args.max_hours:.3f}h) "
+                f"before iter {it}. Stopping cleanly.",
+                flush=True,
+            )
+            break
+
+        iter_t0 = time.monotonic()
+        iter_tag = f"iter_{it:04d}"
+        print(f"\n=== [{iter_tag}] start ({_utc_iso_now()}) ===", flush=True)
+        rng = random.Random(args.seed_base + it * 9973)
+        pool_paths = _resolve_pool_paths(work_dir, list(state.get("pool", [])))
+
+        # Step 1: Multi-process mixed collection -> stream convert -> delete temp JSONLs
+        plan = _build_collection_plan(
+            iter_idx=it,
+            total_pairs=total_pairs,
+            workers=args.workers,
+            seed_base=args.seed_base,
+            champion_onnx=champion_onnx,
+            pool_paths=pool_paths,
+            decks=deck_list,
+            mirror_ratio=args.mirror_ratio,
+            rng=rng,
+        )
+        worker_jsonls: List[Path] = []
+        collect_t0 = time.monotonic()
+        collect_failed = False
+        games_collected = 0
+        draws_total = 0
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool_exec:
+                futs = []
+                for label, pairs, seed, d0, d1, p1_kind, p1_onnx in plan:
+                    out_jsonl = tmp_dir / f"{iter_tag}_{label}.jsonl"
+                    worker_jsonls.append(out_jsonl)
+                    futs.append(
+                        pool_exec.submit(
+                            _run_collection_batch,
+                            harness,
+                            d0,
+                            d1,
+                            pairs,
+                            seed,
+                            champion_onnx,
+                            p1_kind,
+                            p1_onnx,
+                            args.temp,
+                            args.gamma,
+                            out_jsonl,
+                            f"{iter_tag}:{label}",
+                        )
+                    )
+                for fut in concurrent.futures.as_completed(futs):
+                    res = fut.result()
+                    games_collected += int(res.get("total_games", 0))
+                    draws_total += int(res.get('draws_or_unresolved', 0))
+                    if len(plan) <= 8:
+                        print(
+                            f"  [collect] {res['_label']} games={res['total_games']} "
+                            f"draws={res.get('draws_or_unresolved', 0)} "
+                            f"wrA={res.get('agent_a_win_rate', 0.0):.3f} t={res['_wall_s']}s",
+                            flush=True,
+                        )
+            if len(plan) > 8:
+                print(
+                    f"  [collect] {len(plan)} matchup batches completed: "
+                    f"games={games_collected} draws={draws_total}",
+                    flush=True,
+                )
+        except Exception as exc:
+            collect_failed = True
+            print(f"  [error] Step 1 collection failed for {iter_tag}: {exc}", flush=True)
+            _cleanup_jsonl_in_dir(tmp_dir)
+
+        if collect_failed:
+            print(f"  [skip] Skipping {iter_tag} to preserve healthy champion.", flush=True)
+            continue
+
+        shard_path = shards_dir / f"{iter_tag}.csr.npz"
+        merged_jsonl = tmp_dir / f"{iter_tag}_merged.jsonl"
+        try:
+            conv_stats = _stream_merge_and_convert(
+                python_exe=args.python,
+                train_script=train_script,
+                worker_jsonls=worker_jsonls,
+                merged_jsonl=merged_jsonl,
+                shard_path=shard_path,
+            )
+        except Exception as exc:
+            print(f"  [error] CSR conversion failed for {iter_tag}: {exc}", flush=True)
+            shard_path.unlink(missing_ok=True)
+            _cleanup_jsonl_in_dir(tmp_dir)
+            continue
+
+        collect_sec = round(time.monotonic() - collect_t0, 2)
+        shard_samples = int(conv_stats.get("total_samples", 0))
+        shard_mb = float(conv_stats.get("cache_size_mb", 0.0))
+        print(
+            f"  [shard] {shard_path.name} samples={shard_samples} matches={conv_stats.get('total_matches')} "
+            f"size={shard_mb:.2f}MB draws={draws_total} collect_s={collect_sec:.1f}s",
+            flush=True,
+        )
+
+        # Check time budget before GPU training
+        elapsed_h = (time.monotonic() - session_t0) / 3600.0
+        if elapsed_h >= args.max_hours:
+            print(
+                f"[watchdog] Session reached max_hours ({elapsed_h:.3f}h >= {args.max_hours:.3f}h) "
+                f"before training {iter_tag}. Keeping shard and stopping cleanly.",
+                flush=True,
+            )
+            break
+
+        # Step 2: Sliding-window GPU Advantage-Weighted training + ONNX check
+        all_shards = sorted(shards_dir.glob("iter_*.csr.npz"))
+        window_shards = all_shards[-args.window_shards :]
+        run_dir = runs_dir / iter_tag
+        rem_minutes = max(1.0, (args.max_hours - elapsed_h) * 60.0)
+        try:
+            train_summary = _run_training(
+                python_exe=args.python,
+                train_script=train_script,
+                shard_paths=window_shards,
+                init_pt=champion_pt,
+                run_dir=run_dir,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                lr=args.lr,
+                max_samples=args.max_samples,
+                max_minutes=min(30.0, rem_minutes),
+                seed=args.seed_base + it * 31,
+            )
+        except Exception as exc:
+            print(f"  [error] Step 2 training failed for {iter_tag}: {exc}", flush=True)
+            continue
+
+        pool_samples = int(train_summary.get("dataset", {}).get("total_samples", 0))
+        train_sec = float(train_summary.get("total_train_s", train_summary.get("_wall_s", 0.0)))
+        best_val_loss = float(train_summary.get("best_val_loss", 0.0))
+        history = train_summary.get("history", [])
+        val_acc = float(history[-1].get("val_policy_acc_multi", 0.0)) if history else 0.0
+        if history:
+            best_ep = min(history, key=lambda r: float(r.get("val_total", 1e9)))
+            val_acc = float(best_ep.get("val_policy_acc_multi", val_acc))
+        onnx_err = float(train_summary.get("onnx", {}).get("max_abs_err", 0.0))
+
+        # Step 3: Swap-seats Arena Gating (--nn-temp 0.0)
+        cand_pt = run_dir / "best.pt"
+        cand_onnx = run_dir / "candidate.onnx"
+        rand_pairs = max(5, args.eval_pairs // 2)
+        arena_seed = args.seed_base + it * 100000 + 80000
+        arena_t0 = time.monotonic()
+
+        try:
+            arena_rng = random.Random(arena_seed)
+            r_champ = _run_multi_deck_arena(
+                harness, deck_list, args.eval_pairs, arena_seed,
+                cand_onnx, "onnx_pv", champion_onnx, f"{iter_tag}:vs_champ",
+                args.workers, arena_rng,
+            )
+            r_heur = _run_multi_deck_arena(
+                harness, deck_list, args.eval_pairs, arena_seed + 1000,
+                cand_onnx, "ir_heuristic", None, f"{iter_tag}:vs_heur",
+                args.workers, arena_rng,
+            )
+            r_rand = _run_multi_deck_arena(
+                harness, deck_list, rand_pairs, arena_seed + 2000,
+                cand_onnx, "random", None, f"{iter_tag}:vs_rand",
+                args.workers, arena_rng,
+            )
+            holdout_heur_wr = -1.0
+            if holdout_list:
+                r_hold = _run_multi_deck_arena(
+                    harness, holdout_list, len(holdout_list), arena_seed + 3000,
+                    cand_onnx, "ir_heuristic", None, f"{iter_tag}:holdout",
+                    args.workers, random.Random(arena_seed + 3000),
+                )
+                holdout_heur_wr = float(r_hold.get("agent_a_win_rate", 0.0))
+        except Exception as exc:
+            print(f"  [error] Step 3 arena failed for {iter_tag}: {exc}", flush=True)
+            continue
+
+        arena_sec = round(time.monotonic() - arena_t0, 2)
+        vs_champ_wr = float(r_champ.get("agent_a_win_rate", 0.0))
+        vs_heur_wr = float(r_heur.get("agent_a_win_rate", 0.0))
+        vs_rand_wr = float(r_rand.get("agent_a_win_rate", 0.0))
+
+        prev_best_heur = float(state.get("best_heuristic_wr", 0.0))
+        promoted = (vs_champ_wr >= args.promote_threshold) or (
+            vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.45
+        )
+
+        if promoted:
+            _atomic_copy(cand_pt, champion_pt)
+            _atomic_copy(cand_onnx, champion_onnx)
+            pool_copy = pool_dir / f"champ_{iter_tag}.onnx"
+            _atomic_copy(cand_onnx, pool_copy)
+            rel_pool = pool_copy.relative_to(work_dir).as_posix()
+            pool_list = list(state.get("pool", []))
+            if rel_pool not in pool_list:
+                pool_list.append(rel_pool)
+            state["pool"] = pool_list
+            state["champion_iter"] = it
+            state["best_heuristic_wr"] = round(max(prev_best_heur, vs_heur_wr), 6)
+
+        # Step 4: Persist metrics.csv, state.json, and prune old shards
+        state["iter"] = it
+        state["total_games"] = int(state.get("total_games", 0)) + games_collected
+        session_elapsed_sec = time.monotonic() - session_t0
+        total_elapsed_sec = prior_elapsed_sec + session_elapsed_sec
+        state["total_elapsed_sec"] = round(total_elapsed_sec, 2)
+        state["updated_at"] = _utc_iso_now()
+        _atomic_write_json(state_path, state)
+
+        total_elapsed_hours = total_elapsed_sec / 3600.0
+        row = {
+            "iter": it,
+            "timestamp": state["updated_at"],
+            "games_collected": games_collected,
+            "total_games": state["total_games"],
+            "shard_samples": shard_samples,
+            "pool_samples": pool_samples,
+            "train_sec": round(train_sec, 2),
+            "best_val_loss": round(best_val_loss, 6),
+            "val_acc": round(val_acc, 4),
+            "onnx_err": f"{onnx_err:.3e}",
+            "vs_champ_wr": round(vs_champ_wr, 4),
+            "vs_heur_wr": round(vs_heur_wr, 4),
+            "vs_rand_wr": round(vs_rand_wr, 4),
+            "holdout_heur_wr": round(holdout_heur_wr, 4) if holdout_heur_wr >= 0.0 else -1,
+            "deck_pool_size": len(deck_list),
+            "promoted": int(promoted),
+            "elapsed_hours": round(total_elapsed_hours, 4),
+        }
+        _append_metrics_row(metrics_path, row)
+
+        pruned = _prune_old_shards(shards_dir, keep_shards)
+        _cleanup_jsonl_in_dir(tmp_dir)
+        iter_wall_s = round(time.monotonic() - iter_t0, 2)
+        hold_str = f"{holdout_heur_wr:.3f}" if holdout_heur_wr >= 0.0 else "N/A"
+        print(
+            f"[{iter_tag}] done in {iter_wall_s:.1f}s "
+            f"(collect={collect_sec:.1f}s train={train_sec:.1f}s arena={arena_sec:.1f}s) | "
+            f"decks={len(deck_list)} pool={pool_samples} val_loss={best_val_loss:.4f} acc={val_acc:.3f} onnx={onnx_err:.2e} | "
+            f"vs_champ={vs_champ_wr:.3f} vs_heur={vs_heur_wr:.3f} vs_rand={vs_rand_wr:.3f} holdout={hold_str} | "
+            f"promoted={promoted} champ_iter={state['champion_iter']} pruned={pruned} "
+            f"elapsed={total_elapsed_hours:.3f}h",
+            flush=True,
+        )
+
+    _cleanup_jsonl_in_dir(tmp_dir)
+    print(
+        f"\n[loop-exit] iter={state['iter']} champion_iter={state['champion_iter']} "
+        f"total_games={state['total_games']} best_heur_wr={state['best_heuristic_wr']:.3f} "
+        f"metrics={metrics_path}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

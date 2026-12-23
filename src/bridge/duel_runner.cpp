@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <stack>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1215,8 +1216,171 @@ DuelResult DriveDuelLoop(
                 ctx.type = DecisionType::AnnounceCard;
                 ctx.player = r.ReadU8();
                 const uint8_t count = r.ReadU8();
-                r.Skip(4 * count);
-                ctx.legal_actions.push_back({0, "announce_card", 89631139, 0, 0, 0, 89631139, {}, false});
+                std::vector<uint32_t> opcodes;
+                opcodes.reserve(count);
+                for (uint8_t i = 0; i < count; ++i) {
+                    opcodes.push_back(r.ReadU32());
+                }
+
+                auto is_declarable = [&](const card_data& cd) -> bool {
+                    if (cd.alias != 0) {
+                        return false;
+                    }
+                    std::stack<int32_t> st;
+                    for (uint32_t op : opcodes) {
+                        switch (op) {
+                        case OPCODE_ADD:
+                            if (st.size() >= 2) {
+                                const int32_t rhs = st.top(); st.pop();
+                                const int32_t lhs = st.top(); st.pop();
+                                st.push(lhs + rhs);
+                            }
+                            break;
+                        case OPCODE_SUB:
+                            if (st.size() >= 2) {
+                                const int32_t rhs = st.top(); st.pop();
+                                const int32_t lhs = st.top(); st.pop();
+                                st.push(lhs - rhs);
+                            }
+                            break;
+                        case OPCODE_MUL:
+                            if (st.size() >= 2) {
+                                const int32_t rhs = st.top(); st.pop();
+                                const int32_t lhs = st.top(); st.pop();
+                                st.push(lhs * rhs);
+                            }
+                            break;
+                        case OPCODE_DIV:
+                            if (st.size() >= 2) {
+                                const int32_t rhs = st.top(); st.pop();
+                                const int32_t lhs = st.top(); st.pop();
+                                st.push(rhs != 0 ? lhs / rhs : 0);
+                            }
+                            break;
+                        case OPCODE_AND:
+                            if (st.size() >= 2) {
+                                const int32_t rhs = st.top(); st.pop();
+                                const int32_t lhs = st.top(); st.pop();
+                                st.push(static_cast<int32_t>(lhs && rhs));
+                            }
+                            break;
+                        case OPCODE_OR:
+                            if (st.size() >= 2) {
+                                const int32_t rhs = st.top(); st.pop();
+                                const int32_t lhs = st.top(); st.pop();
+                                st.push(static_cast<int32_t>(lhs || rhs));
+                            }
+                            break;
+                        case OPCODE_NEG:
+                            if (!st.empty()) {
+                                const int32_t val = st.top(); st.pop();
+                                st.push(-val);
+                            }
+                            break;
+                        case OPCODE_NOT:
+                            if (!st.empty()) {
+                                const int32_t val = st.top(); st.pop();
+                                st.push(static_cast<int32_t>(!val));
+                            }
+                            break;
+                        case OPCODE_ISCODE:
+                            if (!st.empty()) {
+                                const int32_t code = st.top(); st.pop();
+                                st.push(static_cast<int32_t>(cd.code == static_cast<uint32_t>(code)));
+                            }
+                            break;
+                        case OPCODE_ISSETCARD:
+                            if (!st.empty()) {
+                                const int32_t sc = st.top(); st.pop();
+                                st.push(static_cast<int32_t>(cd.is_setcode(sc)));
+                            }
+                            break;
+                        case OPCODE_ISTYPE:
+                            if (!st.empty()) {
+                                const int32_t val = st.top(); st.pop();
+                                st.push(static_cast<int32_t>(cd.type & static_cast<uint32_t>(val)));
+                            }
+                            break;
+                        case OPCODE_ISRACE:
+                            if (!st.empty()) {
+                                const int32_t race = st.top(); st.pop();
+                                st.push(static_cast<int32_t>(cd.race & static_cast<uint32_t>(race)));
+                            }
+                            break;
+                        case OPCODE_ISATTRIBUTE:
+                            if (!st.empty()) {
+                                const int32_t attr = st.top(); st.pop();
+                                st.push(static_cast<int32_t>(cd.attribute & static_cast<uint32_t>(attr)));
+                            }
+                            break;
+                        default:
+                            st.push(static_cast<int32_t>(op));
+                            break;
+                        }
+                    }
+                    if (st.size() != 1 || st.top() == 0) {
+                        return false;
+                    }
+                    if (!second_code.count(cd.code) && (cd.rule_code || (cd.type & TYPE_TOKEN))) {
+                        return false;
+                    }
+                    return true;
+                };
+
+                std::unordered_set<uint32_t> seen_codes;
+                constexpr size_t kMaxAnnounceOptions = 16;
+                auto try_push_code = [&](uint32_t code) {
+                    if (ctx.legal_actions.size() >= kMaxAnnounceOptions || code == 0) {
+                        return;
+                    }
+                    if (seen_codes.count(code)) {
+                        return;
+                    }
+                    auto it = g_env.cards.find(code);
+                    if (it == g_env.cards.end()) {
+                        return;
+                    }
+                    if (opcodes.empty() || is_declarable(it->second)) {
+                        seen_codes.insert(code);
+                        const uint32_t aid = static_cast<uint32_t>(ctx.legal_actions.size());
+                        ctx.legal_actions.push_back(
+                            {aid, "announce_card", code, 0, 0, 0, static_cast<int32_t>(code), {}, false});
+                    }
+                };
+
+                // Fair Fog-of-War: only check own private zones + public opponent zones
+                auto* pd = reinterpret_cast<duel*>(pduel);
+                if (pd && pd->game_field && ctx.player <= 1) {
+                    const uint8_t me = ctx.player;
+                    const uint8_t opp = static_cast<uint8_t>(1 - me);
+                    const auto& my_p = pd->game_field->player[me];
+                    for (card* c : my_p.list_main) { if (c) try_push_code(c->data.code); }
+                    for (card* c : my_p.list_hand) { if (c) try_push_code(c->data.code); }
+                    for (card* c : my_p.list_mzone) { if (c) try_push_code(c->data.code); }
+                    for (card* c : my_p.list_szone) { if (c) try_push_code(c->data.code); }
+                    for (card* c : my_p.list_grave) { if (c) try_push_code(c->data.code); }
+                    const auto& opp_p = pd->game_field->player[opp];
+                    for (card* c : opp_p.list_mzone) { if (c && (c->current.position & POS_FACEUP)) try_push_code(c->data.code); }
+                    for (card* c : opp_p.list_szone) { if (c && (c->current.position & POS_FACEUP)) try_push_code(c->data.code); }
+                    for (card* c : opp_p.list_grave) { if (c) try_push_code(c->data.code); }
+                    for (card* c : opp_p.list_remove) { if (c && (c->current.position & POS_FACEUP)) try_push_code(c->data.code); }
+                }
+                for (uint32_t staple : {14558127U, 23434538U, 10045474U, 89631139U, 46986414U}) {
+                    try_push_code(staple);
+                }
+                if (ctx.legal_actions.empty()) {
+                    for (const auto& kv : g_env.cards) {
+                        if (is_declarable(kv.second)) {
+                            const uint32_t code = kv.first;
+                            ctx.legal_actions.push_back(
+                                {0, "announce_card", code, 0, 0, 0, static_cast<int32_t>(code), {}, false});
+                            break;
+                        }
+                    }
+                }
+                if (ctx.legal_actions.empty()) {
+                    ctx.legal_actions.push_back({0, "announce_card", 89631139, 0, 0, 0, 89631139, {}, false});
+                }
                 submit_decision(ctx, "op_count=" + std::to_string(count));
                 break;
             }

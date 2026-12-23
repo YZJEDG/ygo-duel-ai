@@ -13,10 +13,16 @@ third_party/nlohmann/
 # Local game assets & generated data
 assets/cards.cdb
 assets/script/
+assets/lflist.conf
+assets/decks/pool/
+assets/decks/holdout/
+assets/decks/custom/
 data/card_ir/
 data/traces/
 data/datasets/
 data/checkpoints/
+data/selfplay/
+data/deck_stats/
 
 # Python environment
 .venv/
