@@ -1,12 +1,23 @@
 # Build artifacts
 build/
 
-# External dependencies (cloned separately)
+# External dependencies (cloned/downloaded separately)
 third_party/ygopro-core/
+third_party/ygopro-database/
+third_party/ygopro-scripts/
+third_party/lua/
+third_party/sqlite3/
+third_party/nlohmann/
 
-# Local game assets
+# Local game assets & generated data
 assets/cards.cdb
 assets/script/
+data/card_ir/
+
+# Python environment
+.venv/
+__pycache__/
+*.pyc
 
 # Task handoff file
 GEMINI_TASK.md

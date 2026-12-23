@@ -1,0 +1,2 @@
+# Python dependencies for offline Card-IR / script analysis (Milestone 2+)
+# Standard library (sqlite3, json, re, pathlib) is available out of the box.
