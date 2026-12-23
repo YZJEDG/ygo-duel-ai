@@ -1,0 +1,12 @@
+# Build artifacts
+build/
+
+# External dependencies (cloned separately)
+third_party/ygopro-core/
+
+# Local game assets
+assets/cards.cdb
+assets/script/
+
+# Task handoff file
+GEMINI_TASK.md
