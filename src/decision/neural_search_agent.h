@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace ygo_ai {
@@ -35,19 +36,29 @@ public:
     void BindReplayContext(const DuelConfig* cfg,
                            const std::vector<RecordedAction>* prefix) override;
     uint32_t ChooseActionIndex(const DecisionContext& ctx) override;
+    MoveAdvice EvaluateAdvice(const DecisionContext& ctx, uint32_t top_k = 3) const;
 
     uint64_t SearchCalls() const { return search_calls_; }
     uint64_t LeafEvals() const { return leaf_evals_; }
     double TotalSearchMs() const { return total_search_ms_; }
     uint64_t LoopBreaks() const { return loop_breaks_; }
+    uint64_t TTHits() const { return tt_hits_; }
+    uint64_t FoldedActions() const { return folded_actions_; }
+    uint64_t ElidedSearches() const { return elided_searches_; }
+
+    static uint64_t ComputeCanonicalStateHash(const DecisionContext& ctx,
+                                              const BeliefSnapshot* belief);
 
 private:
+    static constexpr size_t kMaxLeafTTEntries = 16384;
+
     std::shared_ptr<const OnnxPolicyValueModel> model_;
     const CardIRDatabase* ir_db_ = nullptr;
     TensorEncoder encoder_;
     LoopSuppressor loop_;
     NeuralSearchConfig cfg_;
     OnnxPolicyValueAgent fallback_;
+    std::unordered_map<uint64_t, double> leaf_tt_;
 
     const DuelConfig* bound_cfg_ = nullptr;
     const std::vector<RecordedAction>* bound_prefix_ = nullptr;
@@ -56,6 +67,9 @@ private:
     uint64_t leaf_evals_ = 0;
     double total_search_ms_ = 0.0;
     uint64_t loop_breaks_ = 0;
+    uint64_t tt_hits_ = 0;
+    uint64_t folded_actions_ = 0;
+    uint64_t elided_searches_ = 0;
 };
 
 } // namespace ygo_ai

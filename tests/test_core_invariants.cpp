@@ -637,6 +637,367 @@ void TestNeuralSearchQuiescentPuct(const ygo_ai::CardIRDatabase& ir_db) {
 #endif
 }
 
+void TestSelectPlaceSpatialGuard(const ygo_ai::CardIRDatabase& ir_db) {
+    std::cout << "[TEST] test_select_place_spatial_guard\n";
+    ygo_ai::FullDuelState empty;
+    empty.perspective_player = 0;
+
+    // 1. All 5 MMZ open, no risk -> folded to 1 representative (center col seq=2)
+    {
+        const uint32_t mask_mmz = ~0x1FU;
+        const auto acts = ygo_ai::BuildSelectPlaceActions(0, mask_mmz, empty, false, &ir_db);
+        Expect(acts.size() == 1 && acts[0].location == LOCATION_MZONE && acts[0].sequence == 2,
+               "empty MMZ folds to single center representative (seq=2)");
+    }
+
+    // 2. EMZ (5, 6) + MMZ (0..4) open -> EMZs stay separate from MMZ
+    {
+        const uint32_t mask_emz_mmz = ~0x7FU;
+        const auto acts = ygo_ai::BuildSelectPlaceActions(0, mask_emz_mmz, empty, false, &ir_db);
+        Expect(acts.size() == 3, "EMZ 5, 6 + 1 folded MMZ yields 3 actions");
+        bool has_5 = false, has_6 = false, has_mmz = false;
+        for (const auto& a : acts) {
+            if (a.location == LOCATION_MZONE && a.sequence == 5) has_5 = true;
+            if (a.location == LOCATION_MZONE && a.sequence == 6) has_6 = true;
+            if (a.location == LOCATION_MZONE && a.sequence < 5) has_mmz = true;
+        }
+        Expect(has_5 && has_6 && has_mmz, "EMZ 5/6 preserved independently from MMZ");
+    }
+
+    // 3. Opponent facedown backrow (masked, code=0) at opp seq=2 -> player col=2 risk bucket
+    {
+        ygo_ai::FullDuelState st = empty;
+        ygo_ai::CardInstanceState set_trap;
+        set_trap.controller = 1;
+        set_trap.location = LOCATION_SZONE;
+        set_trap.sequence = 2; // opposite player col = 4 - 2 = 2
+        set_trap.position = POS_FACEDOWN;
+        set_trap.is_masked = true;
+        set_trap.code = 0;
+        st.field_cards.push_back(set_trap);
+
+        const uint32_t mask_mmz = ~0x1FU;
+        const auto acts = ygo_ai::BuildSelectPlaceActions(0, mask_mmz, st, false, &ir_db);
+        Expect(acts.size() == 2, "opp backrow splits MMZ into safe + risk buckets");
+        bool has_risk = false, has_safe = false;
+        for (const auto& a : acts) {
+            if (a.sequence == 2) has_risk = true;
+            else has_safe = true;
+        }
+        Expect(has_risk && has_safe, "MMZ preserves both risk col (2) and safe col");
+    }
+
+    // 4. Symmetric mirror column mapping: opp seq=0 -> player col=4
+    {
+        ygo_ai::FullDuelState st = empty;
+        ygo_ai::CardInstanceState set_trap;
+        set_trap.controller = 1;
+        set_trap.location = LOCATION_SZONE;
+        set_trap.sequence = 0; // opposite player col = 4 - 0 = 4
+        set_trap.position = POS_FACEDOWN;
+        set_trap.is_masked = true;
+        set_trap.code = 0;
+        st.field_cards.push_back(set_trap);
+
+        const uint32_t mask_mmz = ~0x1FU;
+        const auto acts = ygo_ai::BuildSelectPlaceActions(0, mask_mmz, st, false, &ir_db);
+        Expect(acts.size() == 2, "opp seq=0 splits MMZ into safe + risk col=4");
+        bool has_col4 = false, has_col2 = false;
+        for (const auto& a : acts) {
+            if (a.sequence == 4) has_col4 = true;
+            if (a.sequence == 2) has_col2 = true;
+        }
+        Expect(has_col4 && has_col2, "opp seq=0 maps to player col=4 while safe rep stays col=2");
+    }
+
+    // 5. Link risk keeps all 5 MMZ slots
+    {
+        const uint32_t mask_mmz = ~0x1FU;
+        const auto acts = ygo_ai::BuildSelectPlaceActions(0, mask_mmz, empty, true, &ir_db);
+        Expect(acts.size() == 5, "link_summon_flow preserves all 5 legal MMZ slots");
+    }
+
+    // 6. Face-up Link on field (if 146746 present in IR)
+    if (ir_db.Find(146746) != nullptr && (ir_db.Find(146746)->type & TYPE_LINK) != 0) {
+        ygo_ai::FullDuelState st = empty;
+        ygo_ai::CardInstanceState lnk;
+        lnk.controller = 0;
+        lnk.location = LOCATION_MZONE;
+        lnk.sequence = 5;
+        lnk.position = POS_FACEUP_ATTACK;
+        lnk.is_masked = false;
+        lnk.code = 146746;
+        st.field_cards.push_back(lnk);
+        const auto acts = ygo_ai::BuildSelectPlaceActions(0, ~0x1FU, st, false, &ir_db);
+        Expect(acts.size() == 5, "face-up Link monster disables MMZ folding");
+    }
+
+    // 7. Pendulum risk keeps SZONE 0 and 4 separate, folds 1..3
+    if (ir_db.Find(41546) != nullptr && (ir_db.Find(41546)->type & TYPE_PENDULUM) != 0) {
+        ygo_ai::FullDuelState st = empty;
+        ygo_ai::CardInstanceState pend;
+        pend.controller = 0;
+        pend.location = LOCATION_HAND;
+        pend.sequence = 0;
+        pend.position = POS_FACEUP;
+        pend.is_masked = false;
+        pend.code = 41546;
+        st.field_cards.push_back(pend);
+        const uint32_t mask_sz = ~(0x1F00U); // SZONE seq 0..4
+        const auto acts = ygo_ai::BuildSelectPlaceActions(0, mask_sz, st, false, &ir_db);
+        Expect(acts.size() == 3, "pendulum risk keeps SZONE 0, 4 separate and folds 1..3");
+        bool has_0 = false, has_4 = false, has_mid = false;
+        for (const auto& a : acts) {
+            if (a.location == LOCATION_SZONE && a.sequence == 0) has_0 = true;
+            if (a.location == LOCATION_SZONE && a.sequence == 4) has_4 = true;
+            if (a.location == LOCATION_SZONE && a.sequence >= 1 && a.sequence <= 3) has_mid = true;
+        }
+        Expect(has_0 && has_4 && has_mid, "SZONE pendulum endpoints 0 & 4 preserved");
+    }
+}
+
+void TestNeuralSearchFoldingAndTT(const ygo_ai::CardIRDatabase& ir_db) {
+    std::cout << "[TEST] test_neural_search_folding_and_tt\n";
+
+    // 1. Canonical hash unordered-zone invariance, field sensitivity, and FoW safety
+    auto make_card = [](uint8_t ctrl, uint8_t loc, uint8_t seq, uint32_t code, bool masked) {
+        ygo_ai::CardInstanceState c;
+        c.controller = ctrl;
+        c.location = loc;
+        c.sequence = seq;
+        c.position = masked ? POS_FACEDOWN : POS_FACEUP_ATTACK;
+        c.code = code;
+        c.is_masked = masked;
+        return c;
+    };
+
+    ygo_ai::DecisionContext ctx1;
+    ctx1.type = ygo_ai::DecisionType::IdleCmd;
+    ctx1.player = 0;
+    ctx1.turn_summon_count = 1;
+    ctx1.state.perspective_player = 0;
+    ctx1.state.turn_count = 1;
+    ctx1.state.phase = PHASE_MAIN1;
+    ctx1.state.lp[0] = 8000;
+    ctx1.state.lp[1] = 8000;
+    ctx1.state.field_cards = {
+        make_card(0, LOCATION_HAND, 0, 14558127, false),
+        make_card(0, LOCATION_HAND, 1, 23434538, false),
+        make_card(0, LOCATION_GRAVE, 0, 10045474, false),
+        make_card(0, LOCATION_GRAVE, 1, 27204311, false),
+        make_card(0, LOCATION_MZONE, 0, 59438930, false),
+        make_card(1, LOCATION_SZONE, 2, 11111111, true)
+    };
+    ctx1.legal_actions.push_back({0, "to_ep", 0, 0, 0, 0, 0, {}, false});
+
+    ygo_ai::DecisionContext ctx2 = ctx1;
+    ctx2.state.field_cards = {
+        make_card(0, LOCATION_HAND, 1, 14558127, false), // swapped hand seq
+        make_card(0, LOCATION_HAND, 0, 23434538, false),
+        make_card(0, LOCATION_GRAVE, 1, 10045474, false), // swapped grave seq
+        make_card(0, LOCATION_GRAVE, 0, 27204311, false),
+        make_card(0, LOCATION_MZONE, 0, 59438930, false),
+        make_card(1, LOCATION_SZONE, 2, 22222222, true)  // different hidden code behind mask
+    };
+
+    const uint64_t h1 = ygo_ai::NeuralSearchAgent::ComputeCanonicalStateHash(ctx1, nullptr);
+    const uint64_t h2 = ygo_ai::NeuralSearchAgent::ComputeCanonicalStateHash(ctx2, nullptr);
+    Expect(h1 == h2, "canonical hash invariant to unordered zone order and masked hidden codes");
+
+    ygo_ai::DecisionContext ctx_zone_diff = ctx1;
+    ctx_zone_diff.state.field_cards[4].sequence = 1; // MZONE seq changed
+    Expect(ygo_ai::NeuralSearchAgent::ComputeCanonicalStateHash(ctx_zone_diff, nullptr) != h1,
+           "canonical hash sensitive to on-field MZONE sequence");
+
+    ygo_ai::DecisionContext ctx_code_diff = ctx1;
+    ctx_code_diff.state.field_cards[4].code = 14558127; // MZONE code changed
+    Expect(ygo_ai::NeuralSearchAgent::ComputeCanonicalStateHash(ctx_code_diff, nullptr) != h1,
+           "canonical hash sensitive to face-up card code");
+
+    ygo_ai::BeliefSnapshot b_low, b_high;
+    b_low.archetype_profile.otk_threat = 0.01f;
+    b_high.archetype_profile.otk_threat = 0.90f;
+    Expect(ygo_ai::NeuralSearchAgent::ComputeCanonicalStateHash(ctx1, &b_low) !=
+               ygo_ai::NeuralSearchAgent::ComputeCanonicalStateHash(ctx1, &b_high),
+           "canonical hash sensitive to quantized belief profile");
+
+#ifdef YGO_HAS_ONNXRUNTIME
+    std::string model_path = "data/runs/m9_teacher_4m_smoke/model.onnx";
+    if (!std::filesystem::exists(model_path)) {
+        model_path = "data/selfplay/ocg_meta_m75/models/champion.onnx";
+    }
+    if (!std::filesystem::exists(model_path)) {
+        std::cout << "[SKIP] NeuralSearch folding/TT runtime check (no ONNX model)\n";
+        return;
+    }
+    auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+    std::string err;
+    Expect(model->Load(model_path, &err), "M9.5 test model loads");
+
+    // 2. Identical hand actions -> folded into 1 class & forced-move elided (0 leaf evals)
+    {
+        ygo_ai::NeuralSearchConfig fcfg;
+        fcfg.search_budget = 8;
+        fcfg.max_candidates = 4;
+        fcfg.seed = 77;
+        ygo_ai::NeuralSearchAgent agent(model, &ir_db, fcfg);
+
+        ygo_ai::DuelConfig dummy_cfg;
+        std::vector<ygo_ai::RecordedAction> empty_prefix;
+        agent.BindReplayContext(&dummy_cfg, &empty_prefix);
+
+        ygo_ai::DecisionContext fctx = ctx1;
+        fctx.legal_actions.clear();
+        for (uint32_t i = 0; i < 3; ++i) {
+            fctx.legal_actions.push_back({i, "activate", 14558127, 0, LOCATION_HAND, static_cast<uint8_t>(i), static_cast<int32_t>(i), {}, false});
+        }
+        const uint32_t pick = agent.ChooseActionIndex(fctx);
+        Expect(pick < 3, "folded forced-move returns valid index");
+        Expect(agent.FoldedActions() == 2, "3 identical hand actions fold 2 duplicates");
+        Expect(agent.ElidedSearches() == 1, "single equivalence class triggers forced-move elision");
+        Expect(agent.LeafEvals() == 0, "forced-move elision performs 0 simulation leaf evals");
+    }
+
+    // 3. Real match smoke verifying zero FoW violations and TT telemetry integrity
+    {
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.deck0_path = "assets/decks/fire_king_modern_ht.ydk";
+        cfg.deck1_path = "assets/decks/fire_king_modern_ht.ydk";
+        cfg.seed = 20261295;
+        cfg.record_actions = true;
+        cfg.max_decisions = 120;
+        cfg.max_turns = 8;
+
+        ygo_ai::NeuralSearchConfig scfg;
+        scfg.search_budget = 16;
+        scfg.max_candidates = 4;
+        scfg.lookahead_steps = 1;
+        scfg.quiescent_extra_steps = 2;
+        scfg.max_search_ms = 80.0;
+        scfg.seed = 42;
+        ygo_ai::NeuralSearchAgent p0(model, &ir_db, scfg);
+        ygo_ai::IRHeuristicAgent p1(&ir_db, 43);
+        const auto r = ygo_ai::DuelRunner(cfg).RunMatch(p0, p1, &ir_db);
+        Expect(r.retry_count == 0, "M9.5 neural search match retry_count == 0");
+        Expect(r.script_errors == 0, "M9.5 neural search match script_errors == 0");
+        Expect(r.fog_of_war_violations == 0, "M9.5 neural search match fog_of_war_violations == 0");
+        Expect(p0.LeafEvals() > 0, "M9.5 neural search match leaf_evals > 0");
+        std::cout << "[INFO] M9.5 smoke stats: calls=" << p0.SearchCalls()
+                  << " leaf_evals=" << p0.LeafEvals()
+                  << " tt_hits=" << p0.TTHits()
+                  << " folded=" << p0.FoldedActions()
+                  << " elided=" << p0.ElidedSearches() << "\n";
+    }
+#endif
+}
+
+void TestMoveAdviceInvariants(const ygo_ai::CardIRDatabase& ir_db) {
+#if !defined(YGO_HAS_ONNXRUNTIME)
+    (void)ir_db;
+    std::cout << "[SKIP] MoveAdvice invariants (ONNX Runtime disabled)\n";
+#else
+    std::vector<std::string> model_paths = {
+        "data/selfplay/m95_teacher_4m/models/champion.onnx",
+        "data/selfplay/ocg_meta_m75/models/champion.onnx"
+    };
+
+    ygo_ai::DecisionContext ctx;
+    ctx.type = ygo_ai::DecisionType::IdleCmd;
+    ctx.player = 0;
+    ctx.state.perspective_player = 0;
+    ctx.state.turn_player = 0;
+    ctx.state.turn_count = 1;
+    ctx.state.phase = PHASE_MAIN1;
+    ctx.state.lp[0] = 8000;
+    ctx.state.lp[1] = 8000;
+    ctx.state.opp_deck_count = 35;
+
+    // Own hand cards + strictly masked opponent hand card (FoW safe)
+    ygo_ai::CardInstanceState c0;
+    c0.code = 14558127;
+    c0.controller = 0;
+    c0.location = LOCATION_HAND;
+    c0.sequence = 0;
+    c0.position = POS_FACEUP_ATTACK;
+    ctx.state.field_cards.push_back(c0);
+
+    ygo_ai::CardInstanceState c1;
+    c1.code = 14558127;
+    c1.controller = 0;
+    c1.location = LOCATION_HAND;
+    c1.sequence = 1;
+    c1.position = POS_FACEUP_ATTACK;
+    ctx.state.field_cards.push_back(c1);
+
+    ygo_ai::CardInstanceState opp_hidden;
+    opp_hidden.code = 0;
+    opp_hidden.controller = 1;
+    opp_hidden.location = LOCATION_HAND;
+    opp_hidden.sequence = 0;
+    opp_hidden.position = POS_FACEDOWN_DEFENSE;
+    opp_hidden.is_masked = true;
+    ctx.state.field_cards.push_back(opp_hidden);
+
+    ctx.legal_actions.push_back({0, "activate", 14558127, 0, LOCATION_HAND, 0, 0, {}, false});
+    ctx.legal_actions.push_back({1, "activate", 14558127, 0, LOCATION_HAND, 1, 1, {}, false});
+    ctx.legal_actions.push_back({2, "summon", 14558127, 0, LOCATION_HAND, 0, 2, {}, false});
+    ctx.legal_actions.push_back({3, "to_ep", 0, 0, 0, 0, 7, {}, false});
+
+    int tested = 0;
+    for (const auto& mp : model_paths) {
+        if (!std::filesystem::exists(mp)) {
+            continue;
+        }
+        auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+        std::string err;
+        Expect(model->Load(mp, &err), ("MoveAdvice loads model: " + mp).c_str());
+
+        // 1. OnnxPolicyValueAgent::EvaluateAdvice
+        ygo_ai::OnnxPolicyValueAgent pv_agent(model, &ir_db, 0.0f, 42, true);
+        const ygo_ai::MoveAdvice pv_adv = pv_agent.EvaluateAdvice(ctx, 3);
+        Expect(pv_adv.root_value >= -1.0f && pv_adv.root_value <= 1.0f, "PV root_value in [-1, 1]");
+        Expect(pv_adv.root_win_prob >= 0.0 && pv_adv.root_win_prob <= 1.0, "PV root_win_prob in [0, 1]");
+        Expect(pv_adv.top_candidates.size() == 3, "PV returns requested top_k=3");
+        double pv_prior_sum = 0.0;
+        for (size_t i = 0; i < pv_adv.top_candidates.size(); ++i) {
+            const auto& it = pv_adv.top_candidates[i];
+            Expect(it.prior >= 0.0 && it.prior <= 1.0001, "PV candidate prior in [0, 1]");
+            Expect(it.q_value >= 0.0 && it.q_value <= 1.0, "PV candidate q_value in [0, 1]");
+            Expect(it.visits == 0, "PV mode visits == 0");
+            pv_prior_sum += it.prior;
+            if (i > 0) {
+                Expect(pv_adv.top_candidates[i - 1].prior >= it.prior - 1e-12, "PV candidates sorted by prior desc");
+            }
+        }
+        Expect(pv_prior_sum <= 1.001, "PV top_k prior sum <= 1");
+        Expect(pv_agent.InferencesRun() == 0, "PV EvaluateAdvice is read-only (does not mutate counters)");
+
+        // 2. NeuralSearchAgent::EvaluateAdvice (graceful folded-prior fallback without replay context)
+        ygo_ai::NeuralSearchConfig ncfg;
+        ncfg.search_budget = 8;
+        ncfg.max_candidates = 4;
+        ygo_ai::NeuralSearchAgent ns_agent(model, &ir_db, ncfg);
+        const ygo_ai::MoveAdvice ns_adv = ns_agent.EvaluateAdvice(ctx, 3);
+        Expect(ns_adv.root_value >= -1.0f && ns_adv.root_value <= 1.0f, "NS root_value in [-1, 1]");
+        Expect(ns_adv.root_win_prob >= 0.0 && ns_adv.root_win_prob <= 1.0, "NS root_win_prob in [0, 1]");
+        Expect(ns_adv.folded_actions >= 1, "NS EvaluateAdvice folds duplicate hand actions");
+        Expect(ns_adv.top_candidates.size() >= 1 && ns_adv.top_candidates.size() <= 3, "NS returns bounded candidates");
+        double ns_prior_sum = 0.0;
+        for (const auto& it : ns_adv.top_candidates) {
+            Expect(it.prior >= 0.0 && it.prior <= 1.0001, "NS candidate prior in [0, 1]");
+            Expect(it.q_value >= 0.0 && it.q_value <= 1.0, "NS candidate q_value in [0, 1]");
+            ns_prior_sum += it.prior;
+        }
+        Expect(ns_prior_sum <= 1.001, "NS prior sum <= 1");
+        Expect(ns_agent.SearchCalls() == 0, "NS EvaluateAdvice is read-only (does not mutate counters)");
+        ++tested;
+    }
+    Expect(tested >= 1, "MoveAdvice tested at least one ONNX model");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -658,6 +1019,9 @@ int main() {
     TestHistoryAndArchetypeFoW(ir_db);
     TestOnnxDualVersionCompat(ir_db);
     TestNeuralSearchQuiescentPuct(ir_db);
+    TestSelectPlaceSpatialGuard(ir_db);
+    TestNeuralSearchFoldingAndTT(ir_db);
+    TestMoveAdviceInvariants(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";

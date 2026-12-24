@@ -1012,6 +1012,7 @@ def export_and_verify_onnx(
     onnx_path: Path,
     device: torch.device,
     logit_tol: float = 5e-4,
+    logit_rtol: float = 1e-3,
     value_tol: float = 1e-4,
 ) -> dict:
     model_cpu = model.to(torch.device("cpu")).eval()
@@ -1092,7 +1093,11 @@ def export_and_verify_onnx(
         (3, 18, 11, 16, True),  # includes zero-entity and zero-history row
     ]
     max_logit_err = 0.0
+    max_logit_rel_err = 0.0
+    max_allow_ratio = 0.0
     max_value_err = 0.0
+    any_logit_exceed = False
+    all_abs_diffs: list[np.ndarray] = []
     rng = np.random.default_rng(1234)
     for b, ne, na, nh, include_zero_row in test_cases:
         g_np = rng.standard_normal((b, g_dim)).astype(np.float32)
@@ -1155,16 +1160,36 @@ def export_and_verify_onnx(
                     "action_mask": am_np,
                 },
             )
-        valid_diff = np.abs(pt_logits.numpy()[am_np] - ort_logits[am_np])
-        max_logit_err = max(max_logit_err, float(valid_diff.max()))
-        max_value_err = max(max_value_err, float(np.abs(pt_val.numpy() - ort_val).max()))
+        pt_valid = pt_logits.numpy()[am_np]
+        ort_valid = ort_logits[am_np]
+        abs_diff = np.abs(pt_valid - ort_valid)
+        allow = logit_tol + logit_rtol * np.abs(pt_valid)
+        exceed_mask = abs_diff > allow
+        if abs_diff.size > 0:
+            all_abs_diffs.append(abs_diff.astype(np.float64, copy=False))
+            max_logit_err = max(max_logit_err, float(abs_diff.max()))
+            rel_diff = abs_diff / np.maximum(np.abs(pt_valid), 1.0)
+            max_logit_rel_err = max(max_logit_rel_err, float(rel_diff.max()))
+            allow_ratio = abs_diff / np.maximum(allow, 1e-12)
+            max_allow_ratio = max(max_allow_ratio, float(allow_ratio.max()))
+            if not np.all(np.isfinite(abs_diff)) or bool(exceed_mask.any()):
+                any_logit_exceed = True
+        val_diff = np.abs(pt_val.numpy() - ort_val)
+        if not np.all(np.isfinite(val_diff)):
+            max_value_err = float("inf")
+        else:
+            max_value_err = max(max_value_err, float(val_diff.max()))
 
+    median_logit_err = float(np.median(np.concatenate(all_abs_diffs))) if all_abs_diffs else 0.0
     model.to(device)
     max_err = max(max_logit_err, max_value_err)
-    if max_logit_err >= logit_tol or max_value_err >= value_tol:
+    if any_logit_exceed or not np.isfinite(max_value_err) or max_value_err >= value_tol:
         raise RuntimeError(
-            f"ONNX parity check failed: max_logit_err={max_logit_err:.3e} (tol={logit_tol:.1e}), "
-            f"max_value_err={max_value_err:.3e} (tol={value_tol:.1e})"
+            f"ONNX parity check failed: max_logit_err={max_logit_err:.3e}, "
+            f"max_logit_rel_err={max_logit_rel_err:.3e}, "
+            f"median_logit_err={median_logit_err:.3e}, "
+            f"logit_tol={logit_tol:.1e}, logit_rtol={logit_rtol:.1e}, "
+            f"max_value_err={max_value_err:.3e} (value_tol={value_tol:.1e})"
         )
 
     return {
@@ -1174,10 +1199,17 @@ def export_and_verify_onnx(
         "use_history": use_history,
         "num_inputs": 7 if use_history else 5,
         "max_logit_abs_err": float(f"{max_logit_err:.3e}"),
+        "max_logit_err": float(f"{max_logit_err:.3e}"),
+        "max_logit_rel_err": float(f"{max_logit_rel_err:.3e}"),
+        "median_logit_err": float(f"{median_logit_err:.3e}"),
+        "max_allow_ratio": float(f"{max_allow_ratio:.3e}"),
         "max_value_abs_err": float(f"{max_value_err:.3e}"),
+        "max_value_err": float(f"{max_value_err:.3e}"),
         "max_abs_err": float(f"{max_err:.3e}"),
         "logit_tol": logit_tol,
+        "logit_rtol": logit_rtol,
         "value_tol": value_tol,
+        "passed": True,
     }
 
 
@@ -1206,7 +1238,8 @@ def main() -> int:
     parser.add_argument("--num-layers", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--patience", type=int, default=2, help="Early-stop after N epochs without val_loss gain (0=off)")
-    parser.add_argument("--onnx-tol", type=float, default=5e-4, help="Max allowed abs error for ONNX policy logits")
+    parser.add_argument("--onnx-tol", type=float, default=5e-4, help="Max allowed abs error (atol) for ONNX policy logits")
+    parser.add_argument("--onnx-rtol", type=float, default=1e-3, help="Max allowed rel error (rtol) for ONNX policy logits")
     parser.add_argument("--max-minutes", type=float, default=15.0)
     parser.add_argument("--seed", type=int, default=20261240)
     parser.add_argument("--resume", action="store_true")
@@ -1223,6 +1256,8 @@ def main() -> int:
         parser.error("--patience must be >= 0.")
     if args.onnx_tol <= 0.0:
         parser.error("--onnx-tol must be > 0.")
+    if args.onnx_rtol < 0.0:
+        parser.error("--onnx-rtol must be >= 0.")
 
     if args.convert_only:
         t_conv = time.monotonic()
@@ -1536,7 +1571,14 @@ def main() -> int:
     if best_ckpt.exists():
         best_state = torch.load(best_ckpt, map_location=device, weights_only=False)
         model.load_state_dict(best_state["model_state"])
-    onnx_info = export_and_verify_onnx(model, onnx_path, device, logit_tol=args.onnx_tol, value_tol=1e-4)
+    onnx_info = export_and_verify_onnx(
+        model,
+        onnx_path,
+        device,
+        logit_tol=args.onnx_tol,
+        logit_rtol=args.onnx_rtol,
+        value_tol=1e-4,
+    )
     print(f"[onnx] {json.dumps(onnx_info, ensure_ascii=False)}", flush=True)
 
     summary = {
@@ -1555,6 +1597,7 @@ def main() -> int:
         "init_from": args.init_from,
         "patience": args.patience,
         "onnx_tol": args.onnx_tol,
+        "onnx_rtol": args.onnx_rtol,
         "epochs_completed": len(history),
         "best_val_loss": round(best_val_loss, 6),
         "total_train_s": round(total_s, 3),

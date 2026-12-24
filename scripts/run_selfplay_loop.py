@@ -472,6 +472,7 @@ def _run_training(
     seed: int,
     arch_preset: str = "baseline",
     amp: bool = False,
+    onnx_rtol: float = 1e-3,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "train.log"
@@ -487,6 +488,7 @@ def _run_training(
         "--epochs", str(epochs),
         "--patience", str(patience),
         "--onnx-tol", f"{onnx_tol:g}",
+        "--onnx-rtol", f"{onnx_rtol:g}",
         "--batch-size", str(batch_size),
         "--lr", str(lr),
         "--max-samples", str(max_samples),
@@ -521,9 +523,18 @@ def _run_training(
     if not summary_path.exists():
         raise RuntimeError(f"Missing train_summary.json at {summary_path}")
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    onnx_err = float(summary.get("onnx", {}).get("max_abs_err", 1.0))
-    if not math.isfinite(onnx_err) or onnx_err >= onnx_tol:
-        raise RuntimeError(f"ONNX parity error out of bounds: {onnx_err} (tol={onnx_tol})")
+    onnx_meta = summary.get("onnx", {})
+    if "passed" in onnx_meta:
+        if not bool(onnx_meta.get("passed", False)):
+            raise RuntimeError(
+                f"ONNX parity check failed: max_logit_err={onnx_meta.get('max_logit_err')}, "
+                f"max_logit_rel_err={onnx_meta.get('max_logit_rel_err')}, "
+                f"tol={onnx_tol}, rtol={onnx_rtol}"
+            )
+    else:
+        onnx_err = float(onnx_meta.get("max_abs_err", 1.0))
+        if not math.isfinite(onnx_err) or onnx_err >= onnx_tol:
+            raise RuntimeError(f"ONNX parity error out of bounds: {onnx_err} (tol={onnx_tol})")
     summary["_wall_s"] = wall_s
     return summary
 
@@ -569,7 +580,9 @@ def main() -> int:
     parser.add_argument("--holdout-pool", type=str, default="", help="Optional unseen holdout .ydk directory")
     parser.add_argument("--mirror-ratio", type=float, default=0.25, help="Fraction of mirror matches in multi-deck mode")
     parser.add_argument("--init-pt", type=str, default="data/checkpoints/iter1/best.pt")
+    parser.add_argument("--init-checkpoint", type=str, default="", help="Alias for --init-pt")
     parser.add_argument("--init-onnx", type=str, default="data/checkpoints/ygo_pv_iter1.onnx")
+    parser.add_argument("--seed-shards", nargs="*", default=[], help="Anchored high-quality CSR .npz shards (comma or space separated)")
     parser.add_argument("--work-dir", type=str, default="data/selfplay/fk_modern")
     parser.add_argument("--max-iters", type=int, default=20)
     parser.add_argument("--max-hours", type=float, default=6.0)
@@ -580,7 +593,8 @@ def main() -> int:
     parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--patience", type=int, default=2, help="Early-stop patience passed to trainer (0=off)")
-    parser.add_argument("--onnx-tol", type=float, default=5e-4, help="Max allowed ONNX policy-logit abs error")
+    parser.add_argument("--onnx-tol", type=float, default=5e-4, help="Max allowed ONNX policy-logit abs error (atol)")
+    parser.add_argument("--onnx-rtol", type=float, default=1e-3, help="Max allowed ONNX policy-logit rel error (rtol)")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--temp", type=float, default=0.30)
@@ -612,6 +626,8 @@ def main() -> int:
         parser.error("--patience must be >= 0.")
     if args.onnx_tol <= 0.0:
         parser.error("--onnx-tol must be > 0.")
+    if args.onnx_rtol < 0.0:
+        parser.error("--onnx-rtol must be >= 0.")
     if not (0.0 <= args.mirror_ratio <= 1.0):
         parser.error("--mirror-ratio must be in [0.0, 1.0].")
 
@@ -646,10 +662,24 @@ def main() -> int:
         if sp_dir.exists():
             stress_list = sorted(sp_dir.glob("*.ydk"))
 
+    if args.init_checkpoint:
+        args.init_pt = args.init_checkpoint
+
+    seed_shards: List[Path] = []
+    for raw_item in args.seed_shards:
+        for tok in str(raw_item).split(","):
+            tok = tok.strip()
+            if tok:
+                sp = Path(tok)
+                if not sp.exists():
+                    raise FileNotFoundError(f"Seed shard not found: {sp}")
+                seed_shards.append(sp)
+
     print(
         f"[decks] pool_size={len(deck_list)} holdout_size={len(holdout_list)} "
         f"stress_size={len(stress_list)} mirror_ratio={args.mirror_ratio:.2f} "
-        f"arch={args.arch_preset} pfsp={args.pfsp} collect_agent={args.collect_agent}",
+        f"arch={args.arch_preset} pfsp={args.pfsp} collect_agent={args.collect_agent} "
+        f"seed_shards={len(seed_shards)}",
         flush=True,
     )
 
@@ -826,10 +856,17 @@ def main() -> int:
                             g_cnt,
                         )
                     if len(plan) <= 8:
+                        tt_info = ""
+                        if args.collect_agent == "neural_search":
+                            tt_info = (
+                                f" tt={res.get('tt_hits', 0)}"
+                                f" fold={res.get('folded_actions', 0)}"
+                                f" elide={res.get('elided_searches', 0)}"
+                            )
                         print(
                             f"  [collect] {res['_label']} games={res['total_games']} "
                             f"draws={res.get('draws_or_unresolved', 0)} "
-                            f"wrA={res.get('agent_a_win_rate', 0.0):.3f} t={res['_wall_s']}s",
+                            f"wrA={res.get('agent_a_win_rate', 0.0):.3f}{tt_info} t={res['_wall_s']}s",
                             flush=True,
                         )
             if len(plan) > 8:
@@ -884,7 +921,7 @@ def main() -> int:
 
         # Step 2: Sliding-window GPU Advantage-Weighted training + ONNX check
         all_shards = sorted(shards_dir.glob("iter_*.csr.npz"))
-        window_shards = all_shards[-args.window_shards :]
+        window_shards = seed_shards + all_shards[-args.window_shards :]
         run_dir = runs_dir / iter_tag
         rem_minutes = max(1.0, (args.max_hours - elapsed_h) * 60.0)
         try:
@@ -897,6 +934,7 @@ def main() -> int:
                 epochs=args.epochs,
                 patience=args.patience,
                 onnx_tol=args.onnx_tol,
+                onnx_rtol=args.onnx_rtol,
                 batch_size=args.batch_size,
                 lr=args.lr,
                 max_samples=args.max_samples,

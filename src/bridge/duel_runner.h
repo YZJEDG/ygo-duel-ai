@@ -13,6 +13,7 @@ namespace ygo_ai {
 class CardIRDatabase;
 
 using DecisionCallback = std::function<void(const DecisionContext&, uint32_t)>;
+using ReplayDecisionCallback = std::function<void(size_t step_idx, const DecisionContext& ctx, const RecordedAction& chosen_rec)>;
 
 struct DeckData {
     std::vector<uint32_t> main;
@@ -30,6 +31,10 @@ struct DuelConfig {
     bool use_deck1_override = false;
     DeckData deck1_override;
     uint32_t seed = 42;
+    uint32_t start_lp = 8000;
+    uint32_t start_hand = 5;
+    uint32_t draw_count = 1;
+    uint32_t duel_opt = (5U << 16);
     uint32_t max_turns = 200;
     uint32_t max_decisions = 5000;
     bool record_actions = false;
@@ -40,6 +45,12 @@ struct DuelConfig {
 
 DeckData LoadYdkDeck(const std::string& path);
 bool IsExtraDeckCard(const std::string& cdb_path, uint32_t code);
+std::vector<LegalAction> BuildSelectPlaceActions(
+    uint8_t player,
+    uint32_t field_mask,
+    const FullDuelState& state,
+    bool link_summon_flow = false,
+    const CardIRDatabase* ir_db = nullptr);
 int ApplySideDeckSwap(
     const DeckData& base_deck,
     DeckData& out_deck,
@@ -74,6 +85,7 @@ struct DuelResult {
     uint32_t script_errors = 0;
     uint32_t fog_of_war_violations = 0;
     uint32_t chain_windows = 0;
+    int32_t replay_stopped_step = -1;
     std::string last_retry_msg;
     FullDuelState sample_state;
     bool has_sample_state = false;
@@ -100,6 +112,12 @@ public:
         const DuelConfig& cfg,
         const std::vector<RecordedAction>& prefix_actions,
         uint8_t perspective_player,
+        const CardIRDatabase* ir_db = nullptr);
+
+    static DuelResult ReplayRawResponses(
+        const DuelConfig& cfg,
+        const std::vector<std::vector<uint8_t>>& raw_responses,
+        const ReplayDecisionCallback& cb,
         const CardIRDatabase* ir_db = nullptr);
 
     static DuelResult SimulateFromReplay(

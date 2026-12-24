@@ -1,0 +1,69 @@
+# ygo-duel-ai 项目总进度与路线图（PROGRESS）
+
+> 最后更新：`2026-12-24` | 当前阶段：**M10 已完成**（准备 MDPro3 实机联机测试 / 进入 M11）
+
+## 核心原则与架构定位
+- **第一性原理**：在规则内必须赢。纯 `+1/-1` 终局胜率优化（`gamma = 0.995`），**零中间奖励塑形**；LP、卡组与手牌皆可作为燃料，允许“先亏后赚”与不可康 Cost 启动。
+- **引擎解耦**：无头 C++ `ygopro-core` 直读内存负责高频仿真、录像解析与自博弈；`MDPro3` 仅作为人机联机前端与卡库/脚本同步源。
+- **五层神经符号架构**：
+  - `L1 YGO-Bridge`：FoW 公平视野遮罩、时点捕获、重放与确定化沙盒
+  - `L2 Card-IR v2`：卡号与效果语义解耦（支持新卡/DIY 卡零样本泛化）
+  - `L3 Belief-Engine`：明牌账本 + 多轴手坑概率 + 6 轴对手原型推断
+  - `L4 State-Encoder`：48 维全局特征 + 实体张量 + 16 步公开动作 History
+  - `L5 Decision-Core`：Policy-Value 网络 + 对称动作折叠 + FoW 安全置换表 + 静止点 PUCT + 反事实手坑反思
+- **沉默内核 + LLM 外交官（顶层接口共识）**：
+  - 本项目死磕**沉默计算/决策内核**，只输出客观结构化数值（Top-K 动作、预测胜率 $Q/V$、手坑信念概率、录像伏笔点、构筑胜率差）；
+  - 外部 LLM 仅作为**外交官**，通过极薄的 JSON / MCP 协议向内核发指令、将内核数值翻译为自然语言复盘与构筑建议，不将重型 UI 或对话逻辑耦合进内核。
+
+---
+
+## 里程碑总览
+
+| 阶段 | 状态 | 关键提交 | 核心定位与产出 |
+| :--- | :---: | :---: | :--- |
+| **M1** | ✅ 已完成 | `5fc491a` | 编译 `ygopro-core`，打通无头 C++ 对局壳与 `ExportFullState` FoW 遮罩 |
+| **M2** | ✅ 已完成 | `b556a30` | 修复 `MSG_SELECT_CARD` 协议，实现 `L2 Card-IR` 离线编译与加载 |
+| **M3** | ✅ 已完成 | `67d46c7` / `2529e5b` | `TimingWindowEvent`、L3 `BeliefEngine`、L4 `SemanticEncoder`、`fire_king` 0 重试与 L5 启发式决策 |
+| **M4** | ✅ 已完成 | `a80274c` | `Card-IR v2`、语义信念引擎、确定性重放沙盒、`RolloutSearchAgent` 与 CTest 硬不变量 |
+| **M5** | ✅ 已完成 | `bb8c672` | L4 `TensorEncoder`、纯胜率数据集导出、轻量 Policy-Value 冒烟训练与 ONNX 闭环 |
+| **M6** | ✅ 已完成 | `ae27c58` | 原生 C++20 `OnnxPolicyValueAgent`（含循环抑制）、`NeuralSearchAgent`、优势加权训练与 Iter-1 自博弈 |
+| **M7 / M7.5** | ✅ 已完成 | `90732f1` / `cb995f8` / `86807b9` | OCG `2026.10` 多卡组自博弈管线（95+8 卡组）、`0.839M` 冠军 `iter_0023`、镜像换座去重与晋升底线修复 |
+| **M8** | ✅ 已完成 | `8eddc12` | OCG 官方 BO3 + 15 张副卡组 FoW 安全换备、瑞士轮（Konami OMW%/OOMW%/GW%）+ Top Cut 世界赛框架与 8 套 `m8_stress` OTK/FTK 考场 |
+| **M9** | ✅ 已完成 | `ba1dece` | `teacher_4m`（4.53M）+ 16 步 History + 6 轴原型推断 + ONNX v1/v2 自动双兼容 + 静止点 PUCT（反事实手坑反思）+ PFSP 联赛 + `.yrp` 解析管线 |
+| **M9.5** | ✅ 已完成 | *本次提交* | 洁净室对称动作折叠 + 空间敏感守卫（Link/灵摆/泡影列）+ FoW 安全置换表（TT 命中率 `33.86%`–`75.8%`）+ 展开教科书合成器 + `teacher_4m` 6 代 PFSP 训练与 16 席位世界赛验兵 |
+| **M10** | ✅ 已完成 | *本次提交* | 修复 ONNX `atol/rtol` 混合容差门控 + C++ 沉默内核 `MoveAdvice`/`.yrp` 复盘分析 + `YGOPro`/`MDPro3` TCP 联机桥（`auto` 全自动 + `copilot` 只读参谋）+ 薄 JSON/MCP 外交官服务端（4 原子工具） |
+| **M11** | ⬜ 待开始 | — | `teacher_4m` 长程 PFSP+PUCT 训练与蒸馏至高速 `0.3M–0.8M` 实战模型，并驱动 `scripts/deck_builder.py evolve` 自动构筑进化 |
+
+---
+
+## M9.5 vs M9 世界赛验收对照（同 seed `20261280`）
+来源：`data/eval/m9_verify/REPORT.md` vs `data/eval/m95_verify/REPORT.md`（16 席位 OCG 世界赛，39 场 BO3，`script_errors=0`, `retry_count=0`, `fog_of_war_violations=0`, `draws=0`）
+
+| 指标 | M9 基线 | M9.5 实测 | 变化 |
+| :--- | ---: | ---: | ---: |
+| 总耗时 | `130.59 s` | `174.09 s` | `+43.50 s`（`SelectPlace` 入搜） |
+| `loop_breaks` / `anomalies` | `204 / 33` | **`146 / 24`** | **-28.4% / -27.3%** |
+| `tt_hits`（命中率） / `folded_actions` | N/A | **`1,454 (33.86%)` / `1,481`** | 新遥测上线 |
+| `Teacher4M_PV` Match WR | `42.11%` (8/19) | **`50.00%`** (10/20) | **+7.89%** |
+| `onnx_pv` 先手小局胜率 | `16.22%` | **`23.91%`** | **+7.69%** |
+| `Teacher4M_PUCT` Match WR | `50.00%` (10/20) | `44.44%` (8/18) | -5.56%（先手小局 `37.50% -> 40.91%`） |
+| `ir_heuristic` Match WR | `68.18%` (15/22) | `61.90%` (13/21) | -6.28%（差距收窄） |
+| `otk` 平均回合 / 后手小局胜率 | `8.69 / 65.71%` | **`7.50 / 81.08%`** | `-1.19` / **+15.37%** |
+| T1 / T2 终结率 | `0.00% / 0.00%` | `0.00% / 0.00%` | 待 M11 长程训练突破 |
+
+---
+
+## M10 验收清单（全部通过）
+- [x] **Part A（ONNX 门控修复与 `.gitignore`）**：`train_pv_smoke.py` / `run_selfplay_loop.py` 升级为 `atol + rtol` 混合容差门控；`.gitignore` 补充 `data/eval/` 与 `data/runs/`。
+- [x] **Part B（C++ 沉默内核参谋与复盘分析）**：新增 `MoveAdvice` / `EvaluateAdvice(...)` 与 `headless_harness.exe --advise-json`、`--analyze-yrp-json`。
+- [x] **Part C（YGOPro / MDPro3 TCP 联机桥）**：新建 `scripts/ygo_tcp_bridge.py`（纯标准库 CTOS/STOC 客户端，支持 `auto` 全自动实战与 `copilot` 只读参谋模式 + `--self-test` 本地回环自检通过）。
+- [x] **Part D（外部 LLM 薄 JSON / MCP 外交官服务端）**：新建 `scripts/mcp_diplomat_server.py`（`ygo-duel-ai-kernel v0.10.0`），暴露 `advise_move`、`analyze_replay`、`evolve_deck`、`run_duel_session` 4 个原子工具 + `--self-test` 通过。
+- [x] **Part E（单元测试与双模型兼容）**：`TestMoveAdviceInvariants` 与全部 C++ 核心不变量测试通过，兼容 `teacher_4m` 与旧 `0.839M` 模型。
+
+---
+
+## 后续路线图（M11）
+- [ ] **MDPro3 实机联机测试**：连接本地 MDPro3 / YGOPro 房间实测 `auto` 对战与 `copilot` 参谋体验。
+- [ ] **长程 PFSP+PUCT 训练**：用修复后的 `atol/rtol` 门控跑满 `teacher_4m` 长程迭代（冲击反超 `ir_heuristic` 与提升 T1/T2 终结率）。
+- [ ] **模型蒸馏**：以满血 `teacher_4m` 蒸馏出高速 `0.3M–0.8M` 学生模型（兼顾低延迟联机与大规模环境仿真）。
+- [ ] **构筑进化飞轮**：用高速模型驱动 `scripts/deck_builder.py evolve`，形成「自博弈变强 → 构筑自动进化 → 反哺新环境自博弈」的完整闭环。

@@ -23,6 +23,8 @@ data/datasets/
 data/checkpoints/
 data/selfplay/
 data/deck_stats/
+data/eval/
+data/runs/
 
 # Python environment
 .venv/

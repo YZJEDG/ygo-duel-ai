@@ -5,12 +5,73 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <numeric>
+#include <string>
+#include <tuple>
 #include <vector>
 
 namespace ygo_ai {
 
 namespace {
+
+constexpr uint8_t kLocDeck = 0x01U;
+constexpr uint8_t kLocHand = 0x02U;
+constexpr uint8_t kLocMZone = 0x04U;
+constexpr uint8_t kLocSZone = 0x08U;
+constexpr uint8_t kLocGrave = 0x10U;
+constexpr uint8_t kLocRemoved = 0x20U;
+constexpr uint8_t kLocExtra = 0x40U;
+
+bool IsUnorderedZoneLocation(uint8_t loc) {
+    return loc == kLocDeck || loc == kLocHand || loc == kLocGrave ||
+           loc == kLocRemoved || loc == kLocExtra;
+}
+
+uint64_t SplitMix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+void HashMixU64(uint64_t& h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    h = SplitMix64(h);
+}
+
+void HashMixString(uint64_t& h, const std::string& s) {
+    HashMixU64(h, static_cast<uint64_t>(s.size()));
+    for (unsigned char ch : s) {
+        h ^= static_cast<uint64_t>(ch);
+        h *= 1099511628211ULL;
+    }
+    h = SplitMix64(h);
+}
+
+int64_t QuantizeProb05(double p) {
+    const double clamped = std::clamp(p, 0.0, 1.0);
+    return static_cast<int64_t>(std::llround(clamped / 0.05));
+}
+
+struct ActionFoldKey {
+    bool foldable = false;
+    std::string category;
+    uint32_t card_code = 0;
+    uint32_t desc_id = 0;
+    uint8_t location = 0;
+    uint32_t unique_idx = 0;
+
+    bool operator<(const ActionFoldKey& o) const {
+        if (foldable != o.foldable) return foldable < o.foldable;
+        if (category != o.category) return category < o.category;
+        if (card_code != o.card_code) return card_code < o.card_code;
+        if (desc_id != o.desc_id) return desc_id < o.desc_id;
+        if (location != o.location) return location < o.location;
+        return unique_idx < o.unique_idx;
+    }
+};
 
 uint32_t HandtrapTagToCode(const std::string& tag) {
     if (tag == "ASH_BLOSSOM_TYPE") return 14558127U;
@@ -67,6 +128,143 @@ NeuralSearchAgent::NeuralSearchAgent(
       cfg_(cfg),
       fallback_(model_, ir_db, 0.0f, cfg.seed, true) {}
 
+uint64_t NeuralSearchAgent::ComputeCanonicalStateHash(const DecisionContext& ctx,
+                                                      const BeliefSnapshot* belief) {
+    uint64_t h = 14695981039346656037ULL;
+    const FullDuelState& st = ctx.state;
+
+    HashMixU64(h, static_cast<uint64_t>(ctx.type));
+    HashMixU64(h, static_cast<uint64_t>(ctx.player));
+    HashMixU64(h, static_cast<uint64_t>(ctx.turn_summon_count));
+    HashMixU64(h, static_cast<uint64_t>(ctx.legal_actions.size()));
+
+    HashMixU64(h, static_cast<uint64_t>(st.perspective_player));
+    HashMixU64(h, static_cast<uint64_t>(st.turn_player));
+    HashMixU64(h, static_cast<uint64_t>(st.turn_count));
+    HashMixU64(h, static_cast<uint64_t>(st.phase));
+    HashMixU64(h, static_cast<uint64_t>(static_cast<uint32_t>(st.lp[0])));
+    HashMixU64(h, static_cast<uint64_t>(static_cast<uint32_t>(st.lp[1])));
+    HashMixU64(h, static_cast<uint64_t>(st.opp_deck_count));
+
+    HashMixU64(h, static_cast<uint64_t>(st.current_chain.size()));
+    for (const auto& ch : st.current_chain) {
+        HashMixU64(h, static_cast<uint64_t>(ch.chain_index));
+        HashMixU64(h, static_cast<uint64_t>(ch.triggering_player));
+        HashMixU64(h, static_cast<uint64_t>(ch.code));
+        HashMixU64(h, static_cast<uint64_t>(ch.triggering_location));
+    }
+
+    std::vector<std::string> locks = st.active_locks;
+    std::sort(locks.begin(), locks.end());
+    HashMixU64(h, static_cast<uint64_t>(locks.size()));
+    for (const auto& lk : locks) {
+        HashMixString(h, lk);
+    }
+
+    // Separate ordered on-field zones from unordered zones.
+    // Enforce FoW safety: if is_masked is true, ignore code/atk/def/negated/flags.
+    using OnFieldKey = std::tuple<uint8_t, uint8_t, uint8_t, uint32_t, uint8_t,
+                                  int32_t, int32_t, uint8_t, uint8_t, std::vector<uint32_t>>;
+    using UnorderedKey = std::tuple<uint8_t, uint8_t, uint32_t, uint8_t,
+                                    uint8_t, std::vector<uint32_t>>;
+    std::vector<OnFieldKey> on_field;
+    std::vector<UnorderedKey> unordered;
+    on_field.reserve(st.field_cards.size());
+    unordered.reserve(st.field_cards.size());
+
+    for (const auto& c : st.field_cards) {
+        const uint32_t safe_code = c.is_masked ? 0U : c.code;
+        const int32_t safe_atk = c.is_masked ? 0 : c.attack;
+        const int32_t safe_def = c.is_masked ? 0 : c.defense;
+        const uint8_t safe_neg = (c.is_masked || !c.is_negated) ? 0U : 1U;
+        std::vector<uint32_t> safe_flags;
+        if (!c.is_masked && !c.active_flags.empty()) {
+            safe_flags = c.active_flags;
+            std::sort(safe_flags.begin(), safe_flags.end());
+        }
+
+        if (c.location == kLocMZone || c.location == kLocSZone) {
+            on_field.emplace_back(
+                c.controller, c.location, c.sequence, safe_code, c.position,
+                safe_atk, safe_def, c.is_masked ? 1U : 0U, safe_neg, std::move(safe_flags));
+        } else {
+            unordered.emplace_back(
+                c.controller, c.location, safe_code, c.position,
+                c.is_masked ? 1U : 0U, std::move(safe_flags));
+        }
+    }
+
+    std::sort(on_field.begin(), on_field.end());
+    std::sort(unordered.begin(), unordered.end());
+
+    HashMixU64(h, 0xF1E1D00000000001ULL);
+    HashMixU64(h, static_cast<uint64_t>(on_field.size()));
+    for (const auto& e : on_field) {
+        HashMixU64(h, std::get<0>(e));
+        HashMixU64(h, std::get<1>(e));
+        HashMixU64(h, std::get<2>(e));
+        HashMixU64(h, std::get<3>(e));
+        HashMixU64(h, std::get<4>(e));
+        HashMixU64(h, static_cast<uint32_t>(std::get<5>(e)));
+        HashMixU64(h, static_cast<uint32_t>(std::get<6>(e)));
+        HashMixU64(h, std::get<7>(e));
+        HashMixU64(h, std::get<8>(e));
+        const auto& fl = std::get<9>(e);
+        HashMixU64(h, static_cast<uint64_t>(fl.size()));
+        for (uint32_t f : fl) {
+            HashMixU64(h, f);
+        }
+    }
+
+    HashMixU64(h, 0xA0B0C0D000000002ULL);
+    HashMixU64(h, static_cast<uint64_t>(unordered.size()));
+    for (const auto& e : unordered) {
+        HashMixU64(h, std::get<0>(e));
+        HashMixU64(h, std::get<1>(e));
+        HashMixU64(h, std::get<2>(e));
+        HashMixU64(h, std::get<3>(e));
+        HashMixU64(h, std::get<4>(e));
+        const auto& fl = std::get<5>(e);
+        HashMixU64(h, static_cast<uint64_t>(fl.size()));
+        for (uint32_t f : fl) {
+            HashMixU64(h, f);
+        }
+    }
+
+    HashMixU64(h, 0x4154534800000003ULL);
+    if (ctx.public_history && !ctx.public_history->empty()) {
+        const size_t n = ctx.public_history->size();
+        const size_t start = (n > 4) ? (n - 4) : 0;
+        HashMixU64(h, static_cast<uint64_t>(n - start));
+        for (size_t i = start; i < n; ++i) {
+            const auto& ev = (*ctx.public_history)[i];
+            HashMixU64(h, ev.actor);
+            HashMixU64(h, ev.event_kind);
+            HashMixU64(h, ev.card_code);
+            HashMixU64(h, ev.chain_depth);
+        }
+    } else {
+        HashMixU64(h, 0);
+    }
+
+    if (belief) {
+        HashMixU64(h, 0xB311EF0000000004ULL);
+        const auto& ap = belief->archetype_profile;
+        HashMixU64(h, static_cast<uint64_t>(QuantizeProb05(ap.reflect_threat)));
+        HashMixU64(h, static_cast<uint64_t>(QuantizeProb05(ap.otk_threat)));
+        HashMixU64(h, static_cast<uint64_t>(QuantizeProb05(ap.burn_ftk_threat)));
+        HashMixU64(h, static_cast<uint64_t>(QuantizeProb05(ap.heavy_trap_threat)));
+        HashMixU64(h, static_cast<uint64_t>(QuantizeProb05(ap.combo_meta_threat)));
+        HashMixU64(h, static_cast<uint64_t>(QuantizeProb05(ap.handtrap_density)));
+        double max_ht = 0.0;
+        for (const auto& hb : belief->handtrap_beliefs) {
+            max_ht = std::max(max_ht, hb.probability);
+        }
+        HashMixU64(h, static_cast<uint64_t>(QuantizeProb05(max_ht)));
+    }
+    return h;
+}
+
 void NeuralSearchAgent::BindReplayContext(const DuelConfig* cfg,
                                           const std::vector<RecordedAction>* prefix) {
     bound_cfg_ = cfg;
@@ -84,7 +282,8 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
     const bool searchable =
         (ctx.type == DecisionType::IdleCmd ||
          ctx.type == DecisionType::BattleCmd ||
-         ctx.type == DecisionType::SelectChain);
+         ctx.type == DecisionType::SelectChain ||
+         ctx.type == DecisionType::SelectPlace);
 
     if (!searchable || ctx.legal_actions.size() <= 1 || !bound_cfg_ || !bound_prefix_) {
         const uint32_t chosen = fallback_.ChooseActionIndex(ctx);
@@ -112,24 +311,112 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
     }
     const bool penalized = loop_.ApplyPenalties(ctx, root_eval.logits);
 
-    std::vector<uint32_t> order(ctx.legal_actions.size());
-    std::iota(order.begin(), order.end(), 0U);
-    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-        return root_eval.logits[a] > root_eval.logits[b];
+    // Symmetry Action Folding over unordered zones (HAND/GRAVE/REMOVED/EXTRA/DECK)
+    const bool allow_fold =
+        (ctx.type == DecisionType::IdleCmd ||
+         ctx.type == DecisionType::BattleCmd ||
+         ctx.type == DecisionType::SelectChain);
+
+    struct FoldGroup {
+        uint32_t rep_idx = 0;
+        float rep_logit = -1e30f;
+        std::vector<uint32_t> members;
+        double group_lse_logit = 0.0;
+    };
+
+    std::map<ActionFoldKey, size_t> key_to_group;
+    std::vector<FoldGroup> groups;
+    groups.reserve(ctx.legal_actions.size());
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(ctx.legal_actions.size()); ++i) {
+        const auto& act = ctx.legal_actions[i];
+        ActionFoldKey key;
+        if (allow_fold && act.card_code != 0 && IsUnorderedZoneLocation(act.location)) {
+            key.foldable = true;
+            key.category = act.category;
+            key.card_code = act.card_code;
+            key.desc_id = act.desc_id;
+            key.location = act.location;
+            key.unique_idx = 0;
+        } else {
+            key.foldable = false;
+            key.category = act.category;
+            key.card_code = act.card_code;
+            key.desc_id = act.desc_id;
+            key.location = act.location;
+            key.unique_idx = i;
+        }
+
+        const float logit = root_eval.logits[i];
+        auto it = key_to_group.find(key);
+        if (it == key_to_group.end()) {
+            FoldGroup g;
+            g.rep_idx = i;
+            g.rep_logit = logit;
+            g.members.push_back(i);
+            key_to_group.emplace(std::move(key), groups.size());
+            groups.push_back(std::move(g));
+        } else {
+            FoldGroup& g = groups[it->second];
+            g.members.push_back(i);
+            if (logit > g.rep_logit) {
+                g.rep_logit = logit;
+                g.rep_idx = i;
+            }
+        }
+    }
+
+    if (groups.size() < ctx.legal_actions.size()) {
+        folded_actions_ += static_cast<uint64_t>(ctx.legal_actions.size() - groups.size());
+    }
+
+    // Forced-Move Elision: only one equivalence class remains -> zero PUCT simulations.
+    if (groups.size() == 1) {
+        const uint32_t best_idx = groups[0].rep_idx;
+        ++elided_searches_;
+        if (penalized && best_idx != raw_top) {
+            ++loop_breaks_;
+        }
+        loop_.Record(ctx, ctx.legal_actions[best_idx]);
+        const auto t1 = std::chrono::steady_clock::now();
+        total_search_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return best_idx;
+    }
+
+    // Aggregate probability mass per equivalence class via log-sum-exp.
+    for (auto& g : groups) {
+        double sum_exp = 0.0;
+        for (uint32_t mi : g.members) {
+            sum_exp += std::exp(std::clamp(
+                static_cast<double>(root_eval.logits[mi] - g.rep_logit), -20.0, 20.0));
+        }
+        g.group_lse_logit = static_cast<double>(g.rep_logit) + std::log(std::max(sum_exp, 1e-12));
+    }
+
+    std::vector<size_t> group_order(groups.size());
+    std::iota(group_order.begin(), group_order.end(), 0U);
+    std::sort(group_order.begin(), group_order.end(), [&](size_t a, size_t b) {
+        return groups[a].group_lse_logit > groups[b].group_lse_logit;
     });
 
-    const size_t k_cands = std::min<size_t>(order.size(), std::max<uint32_t>(1, cfg_.max_candidates));
-    order.resize(k_cands);
+    const size_t k_cands = std::min<size_t>(group_order.size(), std::max<uint32_t>(1, cfg_.max_candidates));
+    group_order.resize(k_cands);
 
-    // Normalized softmax prior P(a) over Top-K candidates (post loop-suppression)
-    float max_logit = root_eval.logits[order[0]];
+    std::vector<uint32_t> order(k_cands, 0U);
+    for (size_t i = 0; i < k_cands; ++i) {
+        order[i] = groups[group_order[i]].rep_idx;
+    }
+
+    // Normalized softmax prior P(a) over Top-K equivalence-class aggregated logits.
+    double max_logit = groups[group_order[0]].group_lse_logit;
     for (size_t i = 1; i < k_cands; ++i) {
-        max_logit = std::max(max_logit, root_eval.logits[order[i]]);
+        max_logit = std::max(max_logit, groups[group_order[i]].group_lse_logit);
     }
     std::vector<double> priors(k_cands, 0.0);
     double prior_sum = 0.0;
     for (size_t i = 0; i < k_cands; ++i) {
-        const double v = std::exp(std::clamp(static_cast<double>(root_eval.logits[order[i]] - max_logit), -20.0, 20.0));
+        const double v = std::exp(std::clamp(
+            groups[group_order[i]].group_lse_logit - max_logit, -20.0, 20.0));
         priors[i] = v;
         prior_sum += v;
     }
@@ -235,9 +522,20 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
         } else if (r.has_sample_context) {
             DecisionContext leaf_ctx = r.sample_context;
             leaf_ctx.public_history = &r.sample_history;
-            const TensorObservation leaf_obs = encoder_.Encode(leaf_ctx, ctx.belief);
-            const OnnxEvalResult leaf_eval = model_->Evaluate(leaf_obs);
-            leaf_val = std::clamp(0.5 * (static_cast<double>(leaf_eval.value) + 1.0), 0.0, 1.0);
+            const uint64_t leaf_hash = ComputeCanonicalStateHash(leaf_ctx, ctx.belief);
+            auto tt_it = leaf_tt_.find(leaf_hash);
+            if (tt_it != leaf_tt_.end()) {
+                leaf_val = tt_it->second;
+                ++tt_hits_;
+            } else {
+                const TensorObservation leaf_obs = encoder_.Encode(leaf_ctx, ctx.belief);
+                const OnnxEvalResult leaf_eval = model_->Evaluate(leaf_obs);
+                leaf_val = std::clamp(0.5 * (static_cast<double>(leaf_eval.value) + 1.0), 0.0, 1.0);
+                if (leaf_tt_.size() >= kMaxLeafTTEntries) {
+                    leaf_tt_.clear();
+                }
+                leaf_tt_.emplace(leaf_hash, leaf_val);
+            }
         }
 
         ++visits[sel];
@@ -273,6 +571,299 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
     const auto t1 = std::chrono::steady_clock::now();
     total_search_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
     return best_idx;
+}
+
+MoveAdvice NeuralSearchAgent::EvaluateAdvice(const DecisionContext& ctx, uint32_t top_k) const {
+    MoveAdvice advice;
+    if (ctx.legal_actions.empty()) {
+        return advice;
+    }
+    if (!model_ || !model_->IsLoaded()) {
+        return fallback_.EvaluateAdvice(ctx, top_k);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t n = ctx.legal_actions.size();
+    const uint32_t req_k = std::max<uint32_t>(1U, top_k);
+
+    const TensorObservation root_obs = encoder_.Encode(ctx, ctx.belief);
+    OnnxEvalResult root_eval = model_->Evaluate(root_obs);
+    advice.root_value = std::isfinite(root_eval.value) ? std::clamp(root_eval.value, -1.0f, 1.0f) : 0.0f;
+    advice.root_win_prob = std::clamp(0.5 * (static_cast<double>(advice.root_value) + 1.0), 0.0, 1.0);
+
+    if (root_eval.logits.size() != n) {
+        return fallback_.EvaluateAdvice(ctx, req_k);
+    }
+
+    // Symmetry Action Folding over unordered zones (HAND/GRAVE/REMOVED/EXTRA/DECK)
+    const bool allow_fold =
+        (ctx.type == DecisionType::IdleCmd ||
+         ctx.type == DecisionType::BattleCmd ||
+         ctx.type == DecisionType::SelectChain);
+
+    struct FoldGroup {
+        uint32_t rep_idx = 0;
+        float rep_logit = -1e30f;
+        std::vector<uint32_t> members;
+        double group_lse_logit = 0.0;
+    };
+
+    std::map<ActionFoldKey, size_t> key_to_group;
+    std::vector<FoldGroup> groups;
+    groups.reserve(n);
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
+        const auto& act = ctx.legal_actions[i];
+        ActionFoldKey key;
+        if (allow_fold && act.card_code != 0 && IsUnorderedZoneLocation(act.location)) {
+            key.foldable = true;
+            key.category = act.category;
+            key.card_code = act.card_code;
+            key.desc_id = act.desc_id;
+            key.location = act.location;
+            key.unique_idx = 0;
+        } else {
+            key.foldable = false;
+            key.category = act.category;
+            key.card_code = act.card_code;
+            key.desc_id = act.desc_id;
+            key.location = act.location;
+            key.unique_idx = i;
+        }
+
+        const float logit = std::isfinite(root_eval.logits[i]) ? root_eval.logits[i] : -1e9f;
+        auto it = key_to_group.find(key);
+        if (it == key_to_group.end()) {
+            FoldGroup g;
+            g.rep_idx = i;
+            g.rep_logit = logit;
+            g.members.push_back(i);
+            key_to_group.emplace(std::move(key), groups.size());
+            groups.push_back(std::move(g));
+        } else {
+            FoldGroup& g = groups[it->second];
+            g.members.push_back(i);
+            if (logit > g.rep_logit) {
+                g.rep_logit = logit;
+                g.rep_idx = i;
+            }
+        }
+    }
+
+    if (groups.size() < n) {
+        advice.folded_actions = static_cast<uint64_t>(n - groups.size());
+    }
+
+    for (auto& g : groups) {
+        double sum_exp = 0.0;
+        for (uint32_t mi : g.members) {
+            const float lv = std::isfinite(root_eval.logits[mi]) ? root_eval.logits[mi] : -1e9f;
+            sum_exp += std::exp(std::clamp(
+                static_cast<double>(lv - g.rep_logit), -20.0, 20.0));
+        }
+        g.group_lse_logit = static_cast<double>(g.rep_logit) + std::log(std::max(sum_exp, 1e-12));
+    }
+
+    std::vector<size_t> group_order(groups.size());
+    std::iota(group_order.begin(), group_order.end(), 0U);
+    std::stable_sort(group_order.begin(), group_order.end(), [&](size_t a, size_t b) {
+        return groups[a].group_lse_logit > groups[b].group_lse_logit;
+    });
+
+    const size_t k_pool = std::min<size_t>(
+        group_order.size(),
+        std::max<size_t>(req_k, std::max<uint32_t>(1U, cfg_.max_candidates)));
+    group_order.resize(k_pool);
+
+    std::vector<uint32_t> order(k_pool, 0U);
+    for (size_t i = 0; i < k_pool; ++i) {
+        order[i] = groups[group_order[i]].rep_idx;
+    }
+
+    double max_logit = groups[group_order[0]].group_lse_logit;
+    for (size_t i = 1; i < k_pool; ++i) {
+        max_logit = std::max(max_logit, groups[group_order[i]].group_lse_logit);
+    }
+    std::vector<double> priors(k_pool, 0.0);
+    double prior_sum = 0.0;
+    for (size_t i = 0; i < k_pool; ++i) {
+        const double v = std::exp(std::clamp(
+            groups[group_order[i]].group_lse_logit - max_logit, -20.0, 20.0));
+        priors[i] = v;
+        prior_sum += v;
+    }
+    for (size_t i = 0; i < k_pool; ++i) {
+        priors[i] = (prior_sum > 0.0) ? (priors[i] / prior_sum) : (1.0 / static_cast<double>(k_pool));
+    }
+
+    std::vector<uint32_t> visits(k_pool, 0);
+    std::vector<double> reg_sum(k_pool, 0.0);
+    std::vector<uint32_t> reg_cnt(k_pool, 0);
+    std::vector<double> cf_sum(k_pool, 0.0);
+    std::vector<uint32_t> cf_cnt(k_pool, 0);
+    const double cf_w = std::clamp(static_cast<double>(cfg_.counterfactual_weight), 0.0, 0.9);
+
+    auto compute_q = [&](size_t i) -> double {
+        if (visits[i] == 0) {
+            return advice.root_win_prob;
+        }
+        const double reg_q = (reg_cnt[i] > 0) ? (reg_sum[i] / static_cast<double>(reg_cnt[i])) : advice.root_win_prob;
+        if (cf_cnt[i] == 0) {
+            return reg_q;
+        }
+        const double cf_q = cf_sum[i] / static_cast<double>(cf_cnt[i]);
+        if (reg_cnt[i] == 0) {
+            return cf_q;
+        }
+        return (1.0 - cf_w) * reg_q + cf_w * cf_q;
+    };
+
+    const bool searchable =
+        (ctx.type == DecisionType::IdleCmd ||
+         ctx.type == DecisionType::BattleCmd ||
+         ctx.type == DecisionType::SelectChain ||
+         ctx.type == DecisionType::SelectPlace);
+
+    if (searchable && k_pool > 1 && bound_cfg_ && bound_prefix_) {
+        DuelConfig look_cfg = *bound_cfg_;
+        look_cfg.record_actions = false;
+        look_cfg.fast_rollout_mode = true;
+        look_cfg.eval_belief = false;
+        look_cfg.on_decision = nullptr;
+
+        const uint32_t budget = (cfg_.search_budget > 0)
+                                    ? cfg_.search_budget
+                                    : std::max<uint32_t>(1U, cfg_.determinizations * static_cast<uint32_t>(k_pool));
+        const uint32_t steps = 1U + cfg_.lookahead_steps;
+        const uint32_t cf_ht_code =
+            (ctx.type == DecisionType::IdleCmd) ? PickCounterfactualHandtrap(ctx.belief, 0.35) : 0U;
+
+        std::unordered_map<uint64_t, double> local_tt;
+        uint32_t total_visits = 0;
+        for (uint32_t sim = 0; sim < budget; ++sim) {
+            if (cfg_.max_search_ms > 0.0 && sim > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(now - t0).count();
+                if (elapsed_ms >= cfg_.max_search_ms) {
+                    break;
+                }
+            }
+
+            size_t sel = 0;
+            double best_ucb = -1e9;
+            const double sqrt_total = std::sqrt(static_cast<double>(total_visits) + 1.0);
+            for (size_t i = 0; i < k_pool; ++i) {
+                const double q = compute_q(i);
+                const double u = static_cast<double>(cfg_.c_puct) * priors[i] *
+                                 (sqrt_total / (1.0 + static_cast<double>(visits[i])));
+                const double ucb = q + u;
+                if (ucb > best_ucb) {
+                    best_ucb = ucb;
+                    sel = i;
+                }
+            }
+
+            const uint32_t cand = order[sel];
+            const bool use_cf = (cf_ht_code != 0U) &&
+                                (cf_w > 0.0) &&
+                                (visits[sel] > 0) &&
+                                ((visits[sel] % 2U) == 1U) &&
+                                IsHandtrapVulnerableAction(ctx.legal_actions[cand], ir_db_);
+
+            const uint32_t det_seed = cfg_.seed ^
+                                      (static_cast<uint32_t>(search_calls_ + 1) * 2654435761U) ^
+                                      (sim * 40503U) ^ (cand * 12289U) ^
+                                      (use_cf ? 0xC001FACEU : 0U);
+            OnnxPolicyValueAgent sim_p0(model_, ir_db_, 0.0f, det_seed ^ 0x11111111U, false);
+            OnnxPolicyValueAgent sim_p1(model_, ir_db_, 0.0f, det_seed ^ 0x22222222U, false);
+
+            const DuelResult r = DuelRunner::EvaluateAfterReplaySteps(
+                look_cfg,
+                *bound_prefix_,
+                ctx.player,
+                det_seed,
+                cand,
+                steps,
+                sim_p0,
+                sim_p1,
+                ir_db_,
+                ctx.belief,
+                cfg_.quiescent_extra_steps,
+                use_cf ? cf_ht_code : 0U);
+
+            double leaf_val = 0.5;
+            if (r.winner == static_cast<int>(ctx.player)) {
+                leaf_val = 1.0;
+            } else if (r.winner != -1) {
+                leaf_val = 0.0;
+            } else if (r.has_sample_context) {
+                DecisionContext leaf_ctx = r.sample_context;
+                leaf_ctx.public_history = &r.sample_history;
+                const uint64_t leaf_hash = ComputeCanonicalStateHash(leaf_ctx, ctx.belief);
+                auto shared_it = leaf_tt_.find(leaf_hash);
+                auto local_it = local_tt.find(leaf_hash);
+                if (shared_it != leaf_tt_.end()) {
+                    leaf_val = shared_it->second;
+                    ++advice.tt_hits;
+                } else if (local_it != local_tt.end()) {
+                    leaf_val = local_it->second;
+                    ++advice.tt_hits;
+                } else {
+                    const TensorObservation leaf_obs = encoder_.Encode(leaf_ctx, ctx.belief);
+                    const OnnxEvalResult leaf_eval = model_->Evaluate(leaf_obs);
+                    leaf_val = std::clamp(0.5 * (static_cast<double>(leaf_eval.value) + 1.0), 0.0, 1.0);
+                    if (local_tt.size() < kMaxLeafTTEntries) {
+                        local_tt.emplace(leaf_hash, leaf_val);
+                    }
+                }
+            }
+
+            ++visits[sel];
+            ++total_visits;
+            if (use_cf) {
+                cf_sum[sel] += leaf_val;
+                ++cf_cnt[sel];
+            } else {
+                reg_sum[sel] += leaf_val;
+                ++reg_cnt[sel];
+            }
+        }
+    }
+
+    std::vector<size_t> rank(k_pool);
+    std::iota(rank.begin(), rank.end(), 0U);
+    std::stable_sort(rank.begin(), rank.end(), [&](size_t a, size_t b) {
+        if (visits[a] != visits[b]) return visits[a] > visits[b];
+        const double qa = compute_q(a) + 1e-4 * priors[a];
+        const double qb = compute_q(b) + 1e-4 * priors[b];
+        if (qa != qb) return qa > qb;
+        return priors[a] > priors[b];
+    });
+
+    const size_t out_k = std::min<size_t>(k_pool, req_k);
+    advice.recommended_index = order[rank[0]];
+    advice.top_candidates.reserve(out_k);
+    for (size_t i = 0; i < out_k; ++i) {
+        const size_t slot = rank[i];
+        const uint32_t ai = order[slot];
+        const auto& act = ctx.legal_actions[ai];
+        ActionAdviceItem item;
+        item.action_id = act.action_id;
+        item.category = act.category;
+        item.card_code = act.card_code;
+        item.desc_id = act.desc_id;
+        item.location = act.location;
+        item.sequence = act.sequence;
+        item.logit = std::isfinite(root_eval.logits[ai]) ? root_eval.logits[ai] : -1e9f;
+        item.prior = priors[slot];
+        item.q_value = compute_q(slot);
+        item.visits = visits[slot];
+        advice.top_candidates.push_back(std::move(item));
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    advice.search_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return advice;
 }
 
 } // namespace ygo_ai

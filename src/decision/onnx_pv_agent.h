@@ -19,6 +19,29 @@ struct OnnxEvalResult {
     double infer_ms = 0.0;
 };
 
+struct ActionAdviceItem {
+    uint32_t action_id = 0;
+    std::string category;
+    uint32_t card_code = 0;
+    uint32_t desc_id = 0;
+    uint8_t location = 0;
+    uint8_t sequence = 0;
+    float logit = 0.0f;
+    double prior = 0.0;
+    double q_value = 0.5;   // [0, 1] predicted win rate (root_win_prob in pure network mode)
+    uint32_t visits = 0;    // PUCT visit count (0 in pure network mode)
+};
+
+struct MoveAdvice {
+    float root_value = 0.0f;       // [-1, 1]
+    double root_win_prob = 0.5;    // [0, 1]
+    uint32_t recommended_index = 0;
+    double search_ms = 0.0;
+    uint64_t tt_hits = 0;
+    uint64_t folded_actions = 0;
+    std::vector<ActionAdviceItem> top_candidates;
+};
+
 // Reusable reversible-loop suppressor shared by OnnxPolicyValueAgent and NeuralSearchAgent.
 class LoopSuppressor {
 public:
@@ -70,6 +93,7 @@ public:
         bool enable_loop_suppression = true);
 
     uint32_t ChooseActionIndex(const DecisionContext& ctx) override;
+    MoveAdvice EvaluateAdvice(const DecisionContext& ctx, uint32_t top_k = 3) const;
 
     uint64_t InferencesRun() const { return inferences_run_; }
     double TotalInferMs() const { return total_infer_ms_; }

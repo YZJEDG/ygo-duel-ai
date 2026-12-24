@@ -483,6 +483,12 @@ def _run_bo3_match(
         "retry_count": retries,
         "fog_of_war_violations": fow,
         "loop_breaks": int(data.get("loop_breaks", 0)),
+        "search_calls": int(data.get("search_calls", 0)),
+        "leaf_evals": int(data.get("leaf_evals", 0)),
+        "tt_hits": int(data.get("tt_hits", 0)),
+        "folded_actions": int(data.get("folded_actions", 0)),
+        "elided_searches": int(data.get("elided_searches", 0)),
+        "total_search_ms": float(data.get("total_search_ms", 0.0)),
         "stderr_lines": stderr_lines,
         "anomalies": anomalies,
     }
@@ -524,6 +530,13 @@ def _build_report_md(
     total_retry = sum(m["retry_count"] for m in all_matches)
     total_fow = sum(m["fog_of_war_violations"] for m in all_matches)
     total_loop_breaks = sum(m["loop_breaks"] for m in all_matches)
+    total_search_calls = sum(int(m.get("search_calls", 0)) for m in all_matches)
+    total_leaf_evals = sum(int(m.get("leaf_evals", 0)) for m in all_matches)
+    total_tt_hits = sum(int(m.get("tt_hits", 0)) for m in all_matches)
+    total_folded = sum(int(m.get("folded_actions", 0)) for m in all_matches)
+    total_elided = sum(int(m.get("elided_searches", 0)) for m in all_matches)
+    total_search_ms = sum(float(m.get("total_search_ms", 0.0)) for m in all_matches)
+    tt_rate = (100.0 * total_tt_hits / total_leaf_evals) if total_leaf_evals > 0 else 0.0
     total_g_draws = sum(m["game_draws"] for m in all_matches)
 
     lines: List[str] = [
@@ -544,6 +557,10 @@ def _build_report_md(
         f"| `fog_of_war_violations` | `{total_fow}` |",
         f"| 平局/未决小局 | `{total_g_draws}` |",
         f"| `loop_breaks` 总次数 | `{total_loop_breaks}` |",
+        f"| `search_calls` / `leaf_evals` | `{total_search_calls}` / `{total_leaf_evals}` |",
+        f"| `tt_hits` (命中率) | `{total_tt_hits}` (`{tt_rate:.2f}%`) |",
+        f"| `folded_actions` / `elided_searches` | `{total_folded}` / `{total_elided}` |",
+        f"| `total_search_ms` | `{total_search_ms:.1f} ms` |",
         f"| 记录异常条目数（`anomalies.json`） | `{len(anomalies)}` |",
         "",
         "## 2. 瑞士轮最终积分榜（Konami 官方小分）",

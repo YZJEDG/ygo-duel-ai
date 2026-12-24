@@ -530,4 +530,101 @@ uint32_t OnnxPolicyValueAgent::ChooseActionIndex(const DecisionContext& ctx) {
     return chosen;
 }
 
+MoveAdvice OnnxPolicyValueAgent::EvaluateAdvice(const DecisionContext& ctx, uint32_t top_k) const {
+    MoveAdvice advice;
+    if (ctx.legal_actions.empty()) {
+        return advice;
+    }
+
+    const size_t n = ctx.legal_actions.size();
+    const uint32_t k = static_cast<uint32_t>(std::min<size_t>(n, std::max<uint32_t>(1U, top_k)));
+
+    if (!model_ || !model_->IsLoaded()) {
+        advice.top_candidates.reserve(k);
+        const double uniform = 1.0 / static_cast<double>(n);
+        for (uint32_t i = 0; i < k; ++i) {
+            const auto& act = ctx.legal_actions[i];
+            ActionAdviceItem item;
+            item.action_id = act.action_id;
+            item.category = act.category;
+            item.card_code = act.card_code;
+            item.desc_id = act.desc_id;
+            item.location = act.location;
+            item.sequence = act.sequence;
+            item.logit = 0.0f;
+            item.prior = uniform;
+            item.q_value = 0.5;
+            item.visits = 0;
+            advice.top_candidates.push_back(std::move(item));
+        }
+        return advice;
+    }
+
+    const TensorObservation obs = encoder_.Encode(ctx, ctx.belief);
+    OnnxEvalResult eval = model_->Evaluate(obs);
+    advice.search_ms = eval.infer_ms;
+    advice.root_value = std::isfinite(eval.value) ? std::clamp(eval.value, -1.0f, 1.0f) : 0.0f;
+    advice.root_win_prob = std::clamp(0.5 * (static_cast<double>(advice.root_value) + 1.0), 0.0, 1.0);
+
+    if (eval.logits.size() != n) {
+        eval.logits.assign(n, 0.0f);
+    }
+
+    // Softmax priors over all legal actions (pure read-only; no loop mutation)
+    float max_l = eval.logits[0];
+    for (size_t i = 1; i < n; ++i) {
+        if (std::isfinite(eval.logits[i]) && eval.logits[i] > max_l) {
+            max_l = eval.logits[i];
+        }
+    }
+    if (!std::isfinite(max_l)) {
+        max_l = 0.0f;
+    }
+    std::vector<double> priors(n, 0.0);
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float lv = std::isfinite(eval.logits[i]) ? eval.logits[i] : -1e9f;
+        const double shifted = std::clamp(static_cast<double>(lv) - static_cast<double>(max_l), -60.0, 0.0);
+        const double e = std::exp(shifted);
+        priors[i] = e;
+        sum_exp += e;
+    }
+    if (sum_exp > 0.0 && std::isfinite(sum_exp)) {
+        for (double& p : priors) {
+            p /= sum_exp;
+        }
+    } else {
+        std::fill(priors.begin(), priors.end(), 1.0 / static_cast<double>(n));
+    }
+
+    std::vector<uint32_t> order(n);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
+        order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        if (priors[a] != priors[b]) return priors[a] > priors[b];
+        return eval.logits[a] > eval.logits[b];
+    });
+
+    advice.recommended_index = order[0];
+    advice.top_candidates.reserve(k);
+    for (uint32_t idx = 0; idx < k; ++idx) {
+        const uint32_t ai = order[idx];
+        const auto& act = ctx.legal_actions[ai];
+        ActionAdviceItem item;
+        item.action_id = act.action_id;
+        item.category = act.category;
+        item.card_code = act.card_code;
+        item.desc_id = act.desc_id;
+        item.location = act.location;
+        item.sequence = act.sequence;
+        item.logit = std::isfinite(eval.logits[ai]) ? eval.logits[ai] : -1e9f;
+        item.prior = priors[ai];
+        item.q_value = advice.root_win_prob;
+        item.visits = 0;
+        advice.top_candidates.push_back(std::move(item));
+    }
+    return advice;
+}
+
 } // namespace ygo_ai

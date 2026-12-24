@@ -13,17 +13,572 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
+
+constexpr const char* kDefaultAdviseModelPath = "data/selfplay/m95_teacher_4m/models/champion.onnx";
+
+uint8_t HexNibble(char c) {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + (c - 'a'));
+    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + (c - 'A'));
+    return 0;
+}
+
+std::vector<uint8_t> ParseHexBytes(const std::string& hex) {
+    std::vector<uint8_t> out;
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        out.push_back(static_cast<uint8_t>((HexNibble(hex[i]) << 4) | HexNibble(hex[i + 1])));
+    }
+    return out;
+}
+
+std::string FormatActionLabel(const ygo_ai::LegalAction& act) {
+    if (act.card_code != 0) {
+        return act.category + ":" + std::to_string(act.card_code);
+    }
+    return act.category.empty() ? ("action_" + std::to_string(act.action_id)) : act.category;
+}
+
+bool ResponseMatchesAction(const ygo_ai::RecordedAction& rec, const ygo_ai::LegalAction& act) {
+    if (act.is_bytes_response) {
+        if (rec.responseb.size() < act.raw_responseb.size()) {
+            return false;
+        }
+        return std::memcmp(rec.responseb.data(), act.raw_responseb.data(), act.raw_responseb.size()) == 0;
+    }
+    return rec.responsei == act.raw_responsei;
+}
+
+ygo_ai::DecisionType DecisionTypeFromString(const std::string& s) {
+    if (s == "IdleCmd" || s == "idle") return ygo_ai::DecisionType::IdleCmd;
+    if (s == "BattleCmd" || s == "battle") return ygo_ai::DecisionType::BattleCmd;
+    if (s == "SelectChain" || s == "chain") return ygo_ai::DecisionType::SelectChain;
+    if (s == "SelectEffectYN" || s == "effect_yn") return ygo_ai::DecisionType::SelectEffectYN;
+    if (s == "SelectYesNo" || s == "yes_no") return ygo_ai::DecisionType::SelectYesNo;
+    if (s == "SelectOption" || s == "option") return ygo_ai::DecisionType::SelectOption;
+    if (s == "SelectCard" || s == "card") return ygo_ai::DecisionType::SelectCard;
+    if (s == "SelectTribute" || s == "tribute") return ygo_ai::DecisionType::SelectTribute;
+    if (s == "SelectPosition" || s == "position") return ygo_ai::DecisionType::SelectPosition;
+    if (s == "SelectPlace" || s == "place") return ygo_ai::DecisionType::SelectPlace;
+    if (s == "SelectDisfield" || s == "disfield") return ygo_ai::DecisionType::SelectDisfield;
+    if (s == "SelectUnselectCard" || s == "unselect_card") return ygo_ai::DecisionType::SelectUnselectCard;
+    if (s == "SortCard" || s == "sort_card") return ygo_ai::DecisionType::SortCard;
+    if (s == "SelectSum" || s == "sum") return ygo_ai::DecisionType::SelectSum;
+    if (s == "SelectCounter" || s == "counter") return ygo_ai::DecisionType::SelectCounter;
+    return ygo_ai::DecisionType::IdleCmd;
+}
+
+bool CheckJsonStateFoW(const ygo_ai::FullDuelState& st, std::string* err_out) {
+    constexpr uint8_t kLocHand = 0x02U;
+    constexpr uint8_t kLocMZone = 0x04U;
+    constexpr uint8_t kLocSZone = 0x08U;
+    constexpr uint8_t kLocRemoved = 0x20U;
+    constexpr uint8_t kLocExtra = 0x40U;
+    constexpr uint8_t kPosFaceUp = 0x01U | 0x04U; // POS_FACEUP_ATTACK | POS_FACEUP_DEFENSE
+    constexpr uint8_t kPosFaceDown = 0x02U | 0x08U;
+
+    for (const auto& c : st.field_cards) {
+        if (c.controller == st.perspective_player) {
+            continue;
+        }
+        const bool hidden_hand = (c.location == kLocHand) && ((c.position & kPosFaceUp) == 0);
+        const bool hidden_zone =
+            (c.location == kLocMZone || c.location == kLocSZone ||
+             c.location == kLocRemoved || c.location == kLocExtra) &&
+            ((c.position & kPosFaceDown) != 0);
+        if ((hidden_hand || hidden_zone || c.is_masked) && c.code != 0) {
+            if (err_out) {
+                *err_out = "FoW violation: hidden opponent card leaked non-zero code " + std::to_string(c.code);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+ygo_ai::FullDuelState ParseFullStateJson(const nlohmann::json& j) {
+    ygo_ai::FullDuelState st;
+    st.perspective_player = static_cast<uint8_t>(j.value("perspective_player", 0));
+    st.turn_player = static_cast<uint8_t>(j.value("turn_player", 0));
+    st.turn_count = j.value("turn_count", 1U);
+    st.phase = static_cast<uint16_t>(j.value("phase", 0x0004U));
+    if (j.contains("lp") && j["lp"].is_array() && j["lp"].size() >= 2) {
+        st.lp[0] = j["lp"][0].get<int32_t>();
+        st.lp[1] = j["lp"][1].get<int32_t>();
+    }
+    st.opp_deck_count = j.value("opp_deck_count", 35U);
+    if (j.contains("my_deck_multiset") && j["my_deck_multiset"].is_array()) {
+        for (const auto& v : j["my_deck_multiset"]) {
+            st.my_deck_multiset.push_back(v.get<uint32_t>());
+        }
+    }
+    if (j.contains("field_cards") && j["field_cards"].is_array()) {
+        for (const auto& cj : j["field_cards"]) {
+            ygo_ai::CardInstanceState c;
+            c.code = cj.value("code", 0U);
+            c.controller = static_cast<uint8_t>(cj.value("controller", 0));
+            c.location = static_cast<uint8_t>(cj.value("location", 0));
+            c.sequence = static_cast<uint8_t>(cj.value("sequence", 0));
+            c.position = static_cast<uint8_t>(cj.value("position", 0));
+            c.attack = cj.value("attack", 0);
+            c.defense = cj.value("defense", 0);
+            c.is_masked = cj.value("is_masked", false);
+            c.is_negated = cj.value("is_negated", false);
+            if (cj.contains("active_flags") && cj["active_flags"].is_array()) {
+                for (const auto& fv : cj["active_flags"]) {
+                    c.active_flags.push_back(fv.get<uint32_t>());
+                }
+            }
+            st.field_cards.push_back(std::move(c));
+        }
+    }
+    if (j.contains("current_chain") && j["current_chain"].is_array()) {
+        for (const auto& chj : j["current_chain"]) {
+            ygo_ai::ChainLinkState ch;
+            ch.chain_index = static_cast<uint8_t>(chj.value("chain_index", 1));
+            ch.triggering_player = static_cast<uint8_t>(chj.value("triggering_player", 0));
+            ch.code = chj.value("code", 0U);
+            ch.triggering_location = static_cast<uint16_t>(chj.value("triggering_location", 0));
+            st.current_chain.push_back(ch);
+        }
+    }
+    if (j.contains("active_locks") && j["active_locks"].is_array()) {
+        for (const auto& lk : j["active_locks"]) {
+            st.active_locks.push_back(lk.get<std::string>());
+        }
+    }
+    return st;
+}
+
+std::vector<ygo_ai::LegalAction> ParseLegalActionsJson(const nlohmann::json& arr) {
+    std::vector<ygo_ai::LegalAction> out;
+    if (!arr.is_array()) {
+        return out;
+    }
+    out.reserve(arr.size());
+    for (size_t i = 0; i < arr.size(); ++i) {
+        const auto& aj = arr[i];
+        ygo_ai::LegalAction act;
+        act.action_id = aj.value("action_id", static_cast<uint32_t>(i));
+        act.category = aj.value("category", std::string("activate"));
+        act.card_code = aj.value("card_code", 0U);
+        act.desc_id = aj.value("desc_id", 0U);
+        act.location = static_cast<uint8_t>(aj.value("location", 0));
+        act.sequence = static_cast<uint8_t>(aj.value("sequence", 0));
+        act.raw_responsei = aj.value("raw_responsei", 0);
+        out.push_back(std::move(act));
+    }
+    return out;
+}
+
+std::vector<ygo_ai::PublicHistoryEvent> ParsePublicHistoryJson(const nlohmann::json& arr) {
+    std::vector<ygo_ai::PublicHistoryEvent> out;
+    if (!arr.is_array()) {
+        return out;
+    }
+    for (const auto& hj : arr) {
+        ygo_ai::PublicHistoryEvent ev;
+        ev.actor = static_cast<uint8_t>(hj.value("actor", 0));
+        ev.turn = hj.value("turn", 0U);
+        ev.phase = static_cast<uint16_t>(hj.value("phase", 0));
+        ev.event_kind = static_cast<uint8_t>(hj.value("event_kind", 6));
+        ev.card_code = (ev.event_kind == 4) ? 0U : hj.value("card_code", 0U);
+        ev.chain_depth = static_cast<uint8_t>(hj.value("chain_depth", 0));
+        out.push_back(ev);
+    }
+    return out;
+}
+
+ygo_ai::BeliefSnapshot ParseBeliefJson(const nlohmann::json& j, uint8_t default_p) {
+    ygo_ai::BeliefSnapshot snap;
+    snap.perspective_player = static_cast<uint8_t>(j.value("perspective_player", default_p));
+    snap.opp_unknown_hand_count = j.value("opp_unknown_hand_count", 0U);
+    snap.opp_facedown_field_count = j.value("opp_facedown_field_count", 0U);
+    snap.opp_deck_count = j.value("opp_deck_count", 0U);
+    snap.opp_revealed_unique_cards = j.value("opp_revealed_unique_cards", 0U);
+    if (j.contains("archetype_profile") && j["archetype_profile"].is_object()) {
+        const auto& ap = j["archetype_profile"];
+        snap.archetype_profile.reflect_threat = ap.value("reflect_threat", 0.0f);
+        snap.archetype_profile.otk_threat = ap.value("otk_threat", 0.0f);
+        snap.archetype_profile.burn_ftk_threat = ap.value("burn_ftk_threat", 0.0f);
+        snap.archetype_profile.heavy_trap_threat = ap.value("heavy_trap_threat", 0.0f);
+        snap.archetype_profile.combo_meta_threat = ap.value("combo_meta_threat", 0.0f);
+        snap.archetype_profile.handtrap_density = ap.value("handtrap_density", 0.0f);
+    }
+    if (j.contains("handtrap_beliefs") && j["handtrap_beliefs"].is_array()) {
+        for (const auto& hb : j["handtrap_beliefs"]) {
+            ygo_ai::HandtrapBelief item;
+            item.archetype_tag = hb.value("archetype_tag", std::string());
+            item.probability = hb.value("probability", 0.0);
+            item.pass_observations = hb.value("pass_observations", 0U);
+            item.no_window_observations = hb.value("no_window_observations", 0U);
+            snap.handtrap_beliefs.push_back(std::move(item));
+        }
+    }
+    return snap;
+}
+
+nlohmann::json BuildBeliefSummaryJson(const ygo_ai::BeliefSnapshot& snap) {
+    std::vector<ygo_ai::HandtrapBelief> sorted_ht = snap.handtrap_beliefs;
+    std::sort(sorted_ht.begin(), sorted_ht.end(), [](const auto& a, const auto& b) {
+        return a.probability > b.probability;
+    });
+    nlohmann::json top_ht = nlohmann::json::array();
+    for (size_t i = 0; i < sorted_ht.size() && i < 5; ++i) {
+        top_ht.push_back({
+            {"archetype_tag", sorted_ht[i].archetype_tag},
+            {"probability", std::round(sorted_ht[i].probability * 10000.0) / 10000.0}
+        });
+    }
+    return {
+        {"archetype_profile", {
+            {"reflect_threat", snap.archetype_profile.reflect_threat},
+            {"otk_threat", snap.archetype_profile.otk_threat},
+            {"burn_ftk_threat", snap.archetype_profile.burn_ftk_threat},
+            {"heavy_trap_threat", snap.archetype_profile.heavy_trap_threat},
+            {"combo_meta_threat", snap.archetype_profile.combo_meta_threat},
+            {"handtrap_density", snap.archetype_profile.handtrap_density}
+        }},
+        {"top_handtraps", std::move(top_ht)}
+    };
+}
+
+int RunAdviseJsonMode(
+    const std::string& input_spec,
+    const std::string& model_path_in,
+    const std::string& agent_mode,
+    uint32_t top_k,
+    uint32_t search_budget,
+    double search_max_ms,
+    const ygo_ai::CardIRDatabase* ir_db) {
+    std::string raw_text;
+    if (input_spec == "-") {
+        std::ostringstream oss;
+        oss << std::cin.rdbuf();
+        raw_text = oss.str();
+    } else {
+        std::ifstream ifs(input_spec);
+        if (!ifs.is_open()) {
+            std::cout << nlohmann::json({{"ok", false}, {"error", "Cannot open advise-json input: " + input_spec}}).dump(2) << "\n";
+            return 1;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        raw_text = oss.str();
+    }
+
+    nlohmann::json req;
+    try {
+        req = nlohmann::json::parse(raw_text);
+    } catch (const std::exception& e) {
+        std::cout << nlohmann::json({{"ok", false}, {"error", std::string("Invalid JSON: ") + e.what()}}).dump(2) << "\n";
+        return 1;
+    }
+
+    std::string model_path = model_path_in.empty() ? std::string(kDefaultAdviseModelPath) : model_path_in;
+    auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+    std::string oerr;
+    if (!model->Load(model_path, &oerr)) {
+        std::cout << nlohmann::json({{"ok", false}, {"error", "Failed to load ONNX model: " + oerr}}).dump(2) << "\n";
+        return 1;
+    }
+
+    const uint32_t eff_top_k = std::max<uint32_t>(1U, req.value("top_k", top_k));
+    ygo_ai::DecisionContext ctx;
+    std::vector<ygo_ai::PublicHistoryEvent> pub_hist;
+    ygo_ai::BeliefSnapshot belief_snap;
+    bool has_belief = false;
+
+    if (req.value("mode", "") == "sample_duel") {
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.deck0_path = req.value("deck0", std::string("assets/decks/fire_king_modern_ht.ydk"));
+        cfg.deck1_path = req.value("deck1", std::string("assets/decks/fire_king_modern_ht.ydk"));
+        cfg.seed = req.value("seed", 42U);
+        cfg.max_decisions = req.value("target_decision", 5U) + 32U;
+        cfg.max_turns = 20;
+        const uint32_t target_dec = req.value("target_decision", 5U);
+        uint32_t seen = 0;
+        bool captured = false;
+
+        cfg.on_decision = [&](const ygo_ai::DecisionContext& dctx, uint32_t) {
+            if (captured) return;
+            if (seen == target_dec || (dctx.legal_actions.size() > 1 && seen >= target_dec)) {
+                ctx = dctx;
+                if (dctx.public_history) pub_hist = *dctx.public_history;
+                if (dctx.belief) {
+                    belief_snap = *dctx.belief;
+                    has_belief = true;
+                }
+                captured = true;
+            }
+            ++seen;
+        };
+
+        ygo_ai::IRHeuristicAgent a0(ir_db, cfg.seed ^ 0xA5A5A5A5U);
+        ygo_ai::IRHeuristicAgent a1(ir_db, cfg.seed ^ 0x5A5A5A5AU);
+        const ygo_ai::DuelResult r = ygo_ai::DuelRunner(cfg).RunMatch(a0, a1, ir_db);
+        if (!captured) {
+            if (!r.has_sample_context) {
+                std::cout << nlohmann::json({{"ok", false}, {"error", "Could not capture target decision in sample_duel"}}).dump(2) << "\n";
+                return 1;
+            }
+            ctx = r.sample_context;
+            pub_hist = r.sample_history;
+        }
+        ctx.public_history = &pub_hist;
+        if (!has_belief) {
+            ygo_ai::BeliefEngine be(ctx.player, ir_db);
+            be.ObserveState(ctx.state);
+            belief_snap = be.GetSnapshot();
+            has_belief = true;
+        }
+        ctx.belief = &belief_snap;
+    } else {
+        if (!req.contains("state") || !req.contains("legal_actions")) {
+            std::cout << nlohmann::json({{"ok", false}, {"error", "Missing required 'state' or 'legal_actions' fields"}}).dump(2) << "\n";
+            return 1;
+        }
+        ctx.type = DecisionTypeFromString(req.value("decision_type", std::string("IdleCmd")));
+        ctx.state = ParseFullStateJson(req["state"]);
+        ctx.player = static_cast<uint8_t>(req.value("player", static_cast<int>(ctx.state.perspective_player)));
+        ctx.cancelable = req.value("cancelable", false);
+        ctx.turn_summon_count = req.value("turn_summon_count", 0U);
+        ctx.legal_actions = ParseLegalActionsJson(req["legal_actions"]);
+
+        std::string fow_err;
+        if (!CheckJsonStateFoW(ctx.state, &fow_err)) {
+            std::cout << nlohmann::json({{"ok", false}, {"error", fow_err}}).dump(2) << "\n";
+            return 1;
+        }
+        if (req.contains("public_history")) {
+            pub_hist = ParsePublicHistoryJson(req["public_history"]);
+            ctx.public_history = &pub_hist;
+        }
+        if (req.contains("belief") && req["belief"].is_object()) {
+            belief_snap = ParseBeliefJson(req["belief"], ctx.player);
+            has_belief = true;
+        } else {
+            ygo_ai::BeliefEngine be(ctx.player, ir_db);
+            be.ObserveState(ctx.state);
+            belief_snap = be.GetSnapshot();
+            has_belief = true;
+        }
+        ctx.belief = &belief_snap;
+    }
+
+    if (ctx.legal_actions.empty()) {
+        std::cout << nlohmann::json({{"ok", false}, {"error", "No legal_actions provided"}}).dump(2) << "\n";
+        return 1;
+    }
+
+    const bool use_search = (agent_mode == "neural_search");
+    ygo_ai::MoveAdvice advice;
+    if (use_search) {
+        ygo_ai::NeuralSearchConfig ncfg;
+        ncfg.search_budget = search_budget;
+        ncfg.max_candidates = std::max<uint32_t>(5U, eff_top_k);
+        ncfg.max_search_ms = search_max_ms;
+        ygo_ai::NeuralSearchAgent agent(model, ir_db, ncfg);
+        advice = agent.EvaluateAdvice(ctx, eff_top_k);
+    } else {
+        ygo_ai::OnnxPolicyValueAgent agent(model, ir_db, 0.0f, 42, false);
+        advice = agent.EvaluateAdvice(ctx, eff_top_k);
+    }
+
+    nlohmann::json cands = nlohmann::json::array();
+    for (const auto& it : advice.top_candidates) {
+        cands.push_back({
+            {"action_id", it.action_id},
+            {"category", it.category},
+            {"card_code", it.card_code},
+            {"desc_id", it.desc_id},
+            {"location", it.location},
+            {"sequence", it.sequence},
+            {"logit", it.logit},
+            {"prior", std::round(it.prior * 1000000.0) / 1000000.0},
+            {"q_value", std::round(it.q_value * 1000000.0) / 1000000.0},
+            {"visits", it.visits}
+        });
+    }
+
+    const uint32_t rec_id =
+        advice.recommended_index < ctx.legal_actions.size()
+            ? ctx.legal_actions[advice.recommended_index].action_id
+            : 0U;
+
+    nlohmann::json out = {
+        {"ok", true},
+        {"model_mode", use_search ? "neural_search" : "onnx_pv"},
+        {"model_path", model_path},
+        {"player", ctx.player},
+        {"turn_count", ctx.state.turn_count},
+        {"phase", ctx.state.phase},
+        {"root_value", std::round(static_cast<double>(advice.root_value) * 1000000.0) / 1000000.0},
+        {"root_win_prob", std::round(advice.root_win_prob * 1000000.0) / 1000000.0},
+        {"recommended_action_id", rec_id},
+        {"candidates", std::move(cands)},
+        {"belief_summary", BuildBeliefSummaryJson(belief_snap)},
+        {"telemetry", {
+            {"search_ms", std::round(advice.search_ms * 1000.0) / 1000.0},
+            {"tt_hits", advice.tt_hits},
+            {"folded_actions", advice.folded_actions}
+        }}
+    };
+    std::cout << out.dump(2) << "\n";
+    return 0;
+}
+
+int RunAnalyzeYrpJsonMode(
+    const std::string& json_path,
+    const std::string& model_path_in,
+    double blunder_threshold_in,
+    const ygo_ai::CardIRDatabase* ir_db) {
+    std::ifstream ifs(json_path);
+    if (!ifs.is_open()) {
+        std::cout << nlohmann::json({{"ok", false}, {"error", "Cannot open yrp json: " + json_path}}).dump(2) << "\n";
+        return 1;
+    }
+    nlohmann::json doc;
+    try {
+        ifs >> doc;
+    } catch (const std::exception& e) {
+        std::cout << nlohmann::json({{"ok", false}, {"error", std::string("Invalid yrp JSON: ") + e.what()}}).dump(2) << "\n";
+        return 1;
+    }
+
+    std::string model_path = model_path_in.empty() ? std::string(kDefaultAdviseModelPath) : model_path_in;
+    auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+    std::string oerr;
+    if (!model->Load(model_path, &oerr)) {
+        std::cout << nlohmann::json({{"ok", false}, {"error", "Failed to load ONNX model: " + oerr}}).dump(2) << "\n";
+        return 1;
+    }
+
+    const double blunder_thresh = blunder_threshold_in > 0.0 ? -blunder_threshold_in : blunder_threshold_in;
+
+    ygo_ai::DuelConfig cfg;
+    cfg.cdb_path = "assets/cards.cdb";
+    cfg.script_dir = "third_party/ygopro-scripts";
+    cfg.seed = doc.value("seed", 42U);
+    cfg.start_lp = doc.value("start_lp", 8000U);
+    cfg.start_hand = doc.value("start_hand", 5U);
+    cfg.draw_count = doc.value("draw_count", 1U);
+    cfg.duel_opt = doc.value("opt", (5U << 16));
+    if (cfg.duel_opt == 0) cfg.duel_opt = (5U << 16);
+
+    if (!doc.contains("decks") || !doc["decks"].is_array() || doc["decks"].size() < 2) {
+        std::cout << nlohmann::json({{"ok", false}, {"error", "yrp JSON must contain decks[0] and decks[1]"}}).dump(2) << "\n";
+        return 1;
+    }
+    auto load_deck_json = [](const nlohmann::json& dj) -> ygo_ai::DeckData {
+        ygo_ai::DeckData dd;
+        if (dj.contains("main") && dj["main"].is_array()) {
+            for (const auto& c : dj["main"]) dd.main.push_back(c.get<uint32_t>());
+        }
+        if (dj.contains("extra") && dj["extra"].is_array()) {
+            for (const auto& c : dj["extra"]) dd.extra.push_back(c.get<uint32_t>());
+        }
+        return dd;
+    };
+    cfg.use_deck0_override = true;
+    cfg.deck0_override = load_deck_json(doc["decks"][0]);
+    cfg.use_deck1_override = true;
+    cfg.deck1_override = load_deck_json(doc["decks"][1]);
+
+    std::vector<std::vector<uint8_t>> raw_responses;
+    const std::string resp_key = doc.contains("responses_hex") ? "responses_hex" : "responses";
+    if (doc.contains(resp_key) && doc[resp_key].is_array()) {
+        for (const auto& rv : doc[resp_key]) {
+            if (rv.is_string()) {
+                raw_responses.push_back(ParseHexBytes(rv.get<std::string>()));
+            }
+        }
+    }
+
+    ygo_ai::OnnxPolicyValueAgent advisor(model, ir_db, 0.0f, 42, false);
+    double prev_wp[2] = {0.5, 0.5};
+    bool has_prev_wp[2] = {false, false};
+    nlohmann::json curve = nlohmann::json::array();
+    nlohmann::json blunders = nlohmann::json::array();
+
+    const ygo_ai::DuelResult r = ygo_ai::DuelRunner::ReplayRawResponses(
+        cfg,
+        raw_responses,
+        [&](size_t step_idx, const ygo_ai::DecisionContext& ctx, const ygo_ai::RecordedAction& chosen_rec) {
+            const uint8_t p = ctx.player & 1U;
+            const ygo_ai::MoveAdvice adv = advisor.EvaluateAdvice(ctx, 1);
+            const double wp = adv.root_win_prob;
+            const double delta = has_prev_wp[p] ? (wp - prev_wp[p]) : 0.0;
+
+            std::string chosen_label = "raw_response";
+            std::string top1_label = "none";
+            bool matched_top1 = false;
+            if (!ctx.legal_actions.empty()) {
+                const uint32_t top1_idx = adv.recommended_index < ctx.legal_actions.size() ? adv.recommended_index : 0U;
+                top1_label = FormatActionLabel(ctx.legal_actions[top1_idx]);
+                for (size_t ai = 0; ai < ctx.legal_actions.size(); ++ai) {
+                    if (ResponseMatchesAction(chosen_rec, ctx.legal_actions[ai])) {
+                        chosen_label = FormatActionLabel(ctx.legal_actions[ai]);
+                        if (ai == top1_idx) {
+                            matched_top1 = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            nlohmann::json entry = {
+                {"step", step_idx},
+                {"turn", ctx.state.turn_count},
+                {"phase", ctx.state.phase},
+                {"player", p},
+                {"win_prob", std::round(wp * 1000000.0) / 1000000.0},
+                {"chosen_action", chosen_label},
+                {"top1_action", top1_label},
+                {"delta_win_prob", std::round(delta * 1000000.0) / 1000000.0}
+            };
+            curve.push_back(entry);
+
+            if (has_prev_wp[p] && delta <= blunder_thresh && !matched_top1) {
+                blunders.push_back(entry);
+            }
+            prev_wp[p] = wp;
+            has_prev_wp[p] = true;
+        },
+        ir_db);
+
+    nlohmann::json out = {
+        {"ok", true},
+        {"model_path", model_path},
+        {"total_steps", curve.size()},
+        {"input_responses", raw_responses.size()},
+        {"turns", r.turns},
+        {"winner", r.winner},
+        {"replay_stopped_step", r.replay_stopped_step},
+        {"fog_of_war_violations", r.fog_of_war_violations},
+        {"blunder_threshold", blunder_thresh},
+        {"win_prob_curve", std::move(curve)},
+        {"blunders", std::move(blunders)}
+    };
+    std::cout << out.dump(2) << "\n";
+    return (r.fog_of_war_violations == 0) ? 0 : 1;
+}
 
 std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
     const std::string& kind,
@@ -100,6 +655,10 @@ int main(int argc, char* argv[]) {
     bool p0_prefer_second = false;
     bool p1_prefer_second = false;
     bool enable_side = false;
+    std::string advise_json_path;
+    std::string analyze_yrp_json_path;
+    uint32_t top_k = 3;
+    double blunder_threshold = -0.15;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -157,12 +716,45 @@ int main(int argc, char* argv[]) {
             p1_prefer_second = true;
         } else if (arg == "--enable-side") {
             enable_side = true;
+        } else if (arg == "--advise-json" && i + 1 < argc) {
+            advise_json_path = argv[++i];
+        } else if (arg == "--analyze-yrp-json" && i + 1 < argc) {
+            analyze_yrp_json_path = argv[++i];
+        } else if (arg == "--top-k" && i + 1 < argc) {
+            top_k = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--blunder-threshold" && i + 1 < argc) {
+            blunder_threshold = std::stod(argv[++i]);
         }
     }
 
     if (match_format != "bo1" && match_format != "bo3") {
         std::cerr << "[ygo-duel-ai] Invalid --match-format: " << match_format << " (expected bo1 or bo3)\n";
         return 1;
+    }
+
+    if (!advise_json_path.empty() || !analyze_yrp_json_path.empty()) {
+        ygo_ai::CardIRDatabase ir_db_cmd;
+        bool ir_ok_cmd = false;
+        if (std::filesystem::exists(ir_path)) {
+            std::string ir_err;
+            ir_ok_cmd = ir_db_cmd.LoadFromFile(ir_path, &ir_err);
+        }
+        const std::string eff_model = !p0_onnx_model_path.empty() ? p0_onnx_model_path : onnx_model_path;
+        if (!advise_json_path.empty()) {
+            return RunAdviseJsonMode(
+                advise_json_path,
+                eff_model,
+                p0_kind,
+                top_k,
+                search_budget,
+                search_max_ms,
+                ir_ok_cmd ? &ir_db_cmd : nullptr);
+        }
+        return RunAnalyzeYrpJsonMode(
+            analyze_yrp_json_path,
+            eff_model,
+            blunder_threshold,
+            ir_ok_cmd ? &ir_db_cmd : nullptr);
     }
 
     const bool stdio_mode = (p0_kind == "stdio" || p1_kind == "stdio");
@@ -228,6 +820,9 @@ int main(int argc, char* argv[]) {
     uint64_t total_rollouts = 0;
     uint64_t total_leaf_evals = 0;
     double total_search_ms = 0.0;
+    uint64_t total_tt_hits = 0;
+    uint64_t total_folded_actions = 0;
+    uint64_t total_elided_searches = 0;
     uint64_t total_inferences = 0;
     double total_infer_ms = 0.0;
     uint64_t total_loop_breaks = 0;
@@ -338,6 +933,9 @@ int main(int argc, char* argv[]) {
                 total_leaf_evals += ns->LeafEvals();
                 total_search_ms += ns->TotalSearchMs();
                 total_loop_breaks += ns->LoopBreaks();
+                total_tt_hits += ns->TTHits();
+                total_folded_actions += ns->FoldedActions();
+                total_elided_searches += ns->ElidedSearches();
                 lb_dst += ns->LoopBreaks();
             }
             if (auto* oa = dynamic_cast<ygo_ai::OnnxPolicyValueAgent*>(agent)) {
@@ -576,6 +1174,9 @@ int main(int argc, char* argv[]) {
         out["rollouts_run"] = total_rollouts;
         out["leaf_evals"] = total_leaf_evals;
         out["total_search_ms"] = total_search_ms;
+        out["tt_hits"] = total_tt_hits;
+        out["folded_actions"] = total_folded_actions;
+        out["elided_searches"] = total_elided_searches;
     }
 
     if (need_p0_onnx || need_p1_onnx) {

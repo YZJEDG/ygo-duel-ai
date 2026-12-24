@@ -444,8 +444,8 @@ intptr_t CreateAndStartDuel(const DuelConfig& cfg) {
     if (pd == 0) {
         return 0;
     }
-    set_player_info(pd, 0, 8000, 5, 1);
-    set_player_info(pd, 1, 8000, 5, 1);
+    set_player_info(pd, 0, cfg.start_lp, cfg.start_hand, cfg.draw_count);
+    set_player_info(pd, 1, cfg.start_lp, cfg.start_hand, cfg.draw_count);
 
     for (auto it = d0.main.rbegin(); it != d0.main.rend(); ++it) {
         new_card(pd, *it, 0, 0, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
@@ -459,7 +459,7 @@ intptr_t CreateAndStartDuel(const DuelConfig& cfg) {
     for (auto it = d1.extra.rbegin(); it != d1.extra.rend(); ++it) {
         new_card(pd, *it, 1, 1, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
     }
-    start_duel(pd, 5 << 16);
+    start_duel(pd, cfg.duel_opt);
     return pd;
 }
 
@@ -478,15 +478,16 @@ DuelResult DriveDuelLoop(
     bool stop_after_prefix,
     uint32_t stop_after_post_prefix_steps = 0,
     uint32_t quiescent_extra_steps = 0,
-    uint32_t forced_opp_handtrap_code = 0) {
+    uint32_t forced_opp_handtrap_code = 0,
+    const ReplayDecisionCallback* replay_cb = nullptr) {
     DuelResult result;
     const uint32_t err_before = g_env.script_errors;
 
     BeliefEngine belief_p0(0, ir_db);
     BeliefEngine belief_p1(1, ir_db);
     if (!cfg.fast_rollout_mode) {
-        const DeckData& d0 = LoadYdkCached(cfg.deck0_path);
-        const DeckData& d1 = LoadYdkCached(cfg.deck1_path);
+        const DeckData& d0 = cfg.use_deck0_override ? cfg.deck0_override : LoadYdkCached(cfg.deck0_path);
+        const DeckData& d1 = cfg.use_deck1_override ? cfg.deck1_override : LoadYdkCached(cfg.deck1_path);
         belief_p0.LoadOpponentPriorDeck(d1.main);
         belief_p1.LoadOpponentPriorDeck(d0.main);
     }
@@ -542,7 +543,24 @@ DuelResult DriveDuelLoop(
             auto submit_decision = [&](DecisionContext& ctx, const std::string& diag) {
                 const bool in_replay = (replay_prefix != nullptr && replay_idx < prefix_len);
                 if (in_replay) {
+                    const size_t cur_step = replay_idx;
                     const RecordedAction& rec = (*replay_prefix)[replay_idx++];
+                    if (replay_cb && *replay_cb) {
+                        ctx.state = ExportFullState(pduel, ctx.player);
+                        ctx.turn_summon_count = turn_summon_count;
+                        ctx.public_history = &public_history;
+                        if (!cfg.fast_rollout_mode) {
+                            result.fog_of_war_violations += CheckFogOfWar(ctx.state);
+                            BeliefEngine& my_belief = (ctx.player == 0) ? belief_p0 : belief_p1;
+                            my_belief.ObserveState(ctx.state);
+                            BeliefSnapshot snap = my_belief.GetSnapshot();
+                            ctx.belief = &snap;
+                            (*replay_cb)(cur_step, ctx, rec);
+                            ctx.belief = nullptr;
+                        } else {
+                            (*replay_cb)(cur_step, ctx, rec);
+                        }
+                    }
                     if (rec.is_bytes) {
                         uint8_t resp_buf[512]{};
                         const size_t n = std::min(rec.responseb.size(), sizeof(resp_buf));
@@ -557,6 +575,12 @@ DuelResult DriveDuelLoop(
                         result.has_sample_state = true;
                         ended = true;
                     }
+                    return;
+                }
+                if (replay_cb && *replay_cb) {
+                    // Raw replay exhausted without MSG_WIN: stop cleanly instead of inventing moves.
+                    result.replay_stopped_step = static_cast<int32_t>(replay_idx);
+                    ended = true;
                     return;
                 }
 
@@ -707,9 +731,13 @@ DuelResult DriveDuelLoop(
             case MSG_RETRY:
                 ++result.retry_count;
                 result.last_retry_msg = last_msg_name;
-                std::cerr << "[retry] turn=" << result.turns << " dec=" << result.decisions
-                          << " last_msg=" << last_msg_name << " " << last_diag
-                          << " pkt_len=" << got << " rem=" << r.Remaining() << "\n";
+                if (replay_cb && *replay_cb) {
+                    result.replay_stopped_step = static_cast<int32_t>(replay_idx > 0 ? replay_idx - 1 : 0);
+                } else {
+                    std::cerr << "[retry] turn=" << result.turns << " dec=" << result.decisions
+                              << " last_msg=" << last_msg_name << " " << last_diag
+                              << " pkt_len=" << got << " rem=" << r.Remaining() << "\n";
+                }
                 ended = true;
                 break;
             case MSG_WIN: {
@@ -1147,48 +1175,53 @@ DuelResult DriveDuelLoop(
                 ctx.player = r.ReadU8();
                 const uint8_t count = r.ReadU8();
                 const uint32_t field_mask = r.ReadU32();
-                uint32_t selected = 0;
-                std::vector<uint8_t> resp;
-                uint8_t first_loc = LOCATION_MZONE;
-                uint8_t first_seq = 0;
-                if (count == 0) {
-                    resp = {0, 0, 0};
+                if (msg == MSG_SELECT_PLACE && count == 1) {
+                    const FullDuelState snap_state = ExportFullState(pduel, ctx.player);
+                    ctx.legal_actions = BuildSelectPlaceActions(ctx.player, field_mask, snap_state, false, ir_db);
                 } else {
-                    const uint32_t scan_bits[] = {
-                        0, 1, 2, 3, 4, 5, 6,
-                        8, 9, 10, 11, 12, 13,
-                        16, 17, 18, 19, 20, 21, 22,
-                        24, 25, 26, 27, 28, 29
-                    };
-                    uint8_t picked = 0;
-                    for (uint32_t bit : scan_bits) {
-                        if (picked >= count) break;
-                        const uint32_t mask = (1U << bit);
-                        if ((field_mask & mask) || (selected & mask)) continue;
-                        const uint8_t p = (bit < 16) ? ctx.player : static_cast<uint8_t>(1 - ctx.player);
-                        const uint32_t local = bit % 16;
-                        const uint8_t loc = (local < 8) ? LOCATION_MZONE : LOCATION_SZONE;
-                        const uint8_t seq = static_cast<uint8_t>(local % 8);
-                        resp.push_back(p);
-                        resp.push_back(loc);
-                        resp.push_back(seq);
-                        if (picked == 0) {
-                            first_loc = loc;
-                            first_seq = seq;
+                    uint32_t selected = 0;
+                    std::vector<uint8_t> resp;
+                    uint8_t first_loc = LOCATION_MZONE;
+                    uint8_t first_seq = 0;
+                    if (count == 0) {
+                        resp = {0, 0, 0};
+                    } else {
+                        const uint32_t scan_bits[] = {
+                            0, 1, 2, 3, 4, 5, 6,
+                            8, 9, 10, 11, 12, 13,
+                            16, 17, 18, 19, 20, 21, 22,
+                            24, 25, 26, 27, 28, 29
+                        };
+                        uint8_t picked = 0;
+                        for (uint32_t bit : scan_bits) {
+                            if (picked >= count) break;
+                            const uint32_t mask = (1U << bit);
+                            if ((field_mask & mask) || (selected & mask)) continue;
+                            const uint8_t p = (bit < 16) ? ctx.player : static_cast<uint8_t>(1 - ctx.player);
+                            const uint32_t local = bit % 16;
+                            const uint8_t loc = (local < 8) ? LOCATION_MZONE : LOCATION_SZONE;
+                            const uint8_t seq = static_cast<uint8_t>(local % 8);
+                            resp.push_back(p);
+                            resp.push_back(loc);
+                            resp.push_back(seq);
+                            if (picked == 0) {
+                                first_loc = loc;
+                                first_seq = seq;
+                            }
+                            selected |= mask;
+                            if (bit == 5) selected |= (1U << (16 + 6));
+                            else if (bit == 6) selected |= (1U << (16 + 5));
+                            ++picked;
                         }
-                        selected |= mask;
-                        if (bit == 5) selected |= (1U << (16 + 6));
-                        else if (bit == 6) selected |= (1U << (16 + 5));
-                        ++picked;
+                        while (picked < count) {
+                            resp.push_back(ctx.player);
+                            resp.push_back(LOCATION_MZONE);
+                            resp.push_back(0);
+                            ++picked;
+                        }
                     }
-                    while (picked < count) {
-                        resp.push_back(ctx.player);
-                        resp.push_back(LOCATION_MZONE);
-                        resp.push_back(0);
-                        ++picked;
-                    }
+                    ctx.legal_actions.push_back({0, "place", 0, 0, first_loc, first_seq, 0, std::move(resp), true});
                 }
-                ctx.legal_actions.push_back({0, "place", 0, 0, first_loc, first_seq, 0, std::move(resp), true});
                 submit_decision(ctx, "count=" + std::to_string(count));
                 break;
             }
@@ -1664,8 +1697,214 @@ DuelResult DuelRunner::EvaluateAfterReplaySteps(
     return r;
 }
 
+DuelResult DuelRunner::ReplayRawResponses(
+    const DuelConfig& cfg,
+    const std::vector<std::vector<uint8_t>>& raw_responses,
+    const ReplayDecisionCallback& cb,
+    const CardIRDatabase* ir_db) {
+    intptr_t sandbox = CreateAndStartDuel(cfg);
+    if (sandbox == 0) {
+        DuelResult err;
+        err.script_errors = 1;
+        err.replay_stopped_step = 0;
+        return err;
+    }
+    std::vector<RecordedAction> prefix;
+    prefix.reserve(raw_responses.size());
+    for (const auto& raw : raw_responses) {
+        RecordedAction rec;
+        rec.is_bytes = true;
+        rec.responseb = raw;
+        if (raw.size() >= 4) {
+            int32_t iv = 0;
+            std::memcpy(&iv, raw.data(), 4);
+            rec.responsei = iv;
+        }
+        prefix.push_back(std::move(rec));
+    }
+    RandomHeuristicAgent dummy0(0);
+    RandomHeuristicAgent dummy1(1);
+    DuelConfig replay_cfg = cfg;
+    replay_cfg.record_actions = false;
+    DuelResult r = DriveDuelLoop(
+        sandbox, replay_cfg, dummy0, dummy1, ir_db,
+        &prefix, false, 0, 0, 0, false, false, 0, 0, 0, &cb);
+    end_duel(sandbox);
+    return r;
+}
+
 DeckData LoadYdkDeck(const std::string& path) {
     return LoadYdkCached(path);
+}
+
+namespace {
+bool CardHasTypeMaskForPlace(uint32_t code, uint32_t type_mask, const CardIRDatabase* ir_db) {
+    if (code == 0) {
+        return false;
+    }
+    if (ir_db) {
+        if (const CardIR* ir = ir_db->Find(code)) {
+            return (ir->type & type_mask) != 0;
+        }
+    }
+    auto it = g_env.cards.find(code);
+    if (it != g_env.cards.end()) {
+        return (it->second.type & type_mask) != 0;
+    }
+    return false;
+}
+} // namespace
+
+std::vector<LegalAction> BuildSelectPlaceActions(
+    uint8_t player,
+    uint32_t field_mask,
+    const FullDuelState& state,
+    bool link_summon_flow,
+    const CardIRDatabase* ir_db) {
+    bool has_link_risk = link_summon_flow;
+    bool has_pendulum_risk = false;
+    bool opp_backrow_risk_col[5] = {false, false, false, false, false};
+    const uint8_t opp = static_cast<uint8_t>(1 - player);
+
+    // Strictly FoW-safe scan: never inspect masked card codes.
+    for (const auto& c : state.field_cards) {
+        if (!c.is_masked && c.code != 0) {
+            if ((c.location == LOCATION_MZONE || c.location == LOCATION_SZONE) &&
+                (c.position & POS_FACEDOWN) == 0 &&
+                CardHasTypeMaskForPlace(c.code, TYPE_LINK, ir_db)) {
+                has_link_risk = true;
+            }
+            if (c.controller == player &&
+                (c.location == LOCATION_HAND || c.location == LOCATION_EXTRA ||
+                 c.location == LOCATION_MZONE || c.location == LOCATION_SZONE) &&
+                CardHasTypeMaskForPlace(c.code, TYPE_PENDULUM, ir_db)) {
+                has_pendulum_risk = true;
+            }
+        }
+        if (c.controller == opp && c.location == LOCATION_SZONE && c.sequence < 5 &&
+            (c.is_masked || (c.position & POS_FACEDOWN) != 0)) {
+            const uint8_t my_col = static_cast<uint8_t>(4 - c.sequence);
+            opp_backrow_risk_col[my_col] = true;
+        }
+    }
+
+    std::vector<LegalAction> actions;
+    uint32_t next_id = 0;
+    auto push_slot = [&](uint8_t p, uint8_t loc, uint8_t seq) {
+        actions.push_back({next_id++, "place", 0, 0, loc, seq, 0, {p, loc, seq}, true});
+    };
+
+    // 1. EMZ (LOCATION_MZONE seq 5, 6): always keep individually.
+    for (uint8_t seq : {uint8_t(5), uint8_t(6)}) {
+        if ((field_mask & (1U << seq)) == 0) {
+            push_slot(player, LOCATION_MZONE, seq);
+        }
+    }
+
+    // 2. MMZ (LOCATION_MZONE seq 0..4): center-first ordering.
+    constexpr uint8_t kCenterOrder[5] = {2, 1, 3, 0, 4};
+    if (has_link_risk) {
+        for (uint8_t seq : kCenterOrder) {
+            if ((field_mask & (1U << seq)) == 0) {
+                push_slot(player, LOCATION_MZONE, seq);
+            }
+        }
+    } else {
+        bool picked_safe = false;
+        bool picked_risk = false;
+        for (uint8_t seq : kCenterOrder) {
+            if ((field_mask & (1U << seq)) != 0) {
+                continue;
+            }
+            if (opp_backrow_risk_col[seq]) {
+                if (!picked_risk) {
+                    push_slot(player, LOCATION_MZONE, seq);
+                    picked_risk = true;
+                }
+            } else {
+                if (!picked_safe) {
+                    push_slot(player, LOCATION_MZONE, seq);
+                    picked_safe = true;
+                }
+            }
+        }
+    }
+
+    // 3. SZONE (LOCATION_SZONE seq 0..4): respect link & pendulum endpoints.
+    if (has_link_risk) {
+        for (uint8_t seq : kCenterOrder) {
+            if ((field_mask & (1U << (8U + seq))) == 0) {
+                push_slot(player, LOCATION_SZONE, seq);
+            }
+        }
+    } else if (has_pendulum_risk) {
+        for (uint8_t seq : {uint8_t(0), uint8_t(4)}) {
+            if ((field_mask & (1U << (8U + seq))) == 0) {
+                push_slot(player, LOCATION_SZONE, seq);
+            }
+        }
+        bool picked_safe = false;
+        bool picked_risk = false;
+        for (uint8_t seq : {uint8_t(2), uint8_t(1), uint8_t(3)}) {
+            if ((field_mask & (1U << (8U + seq))) != 0) {
+                continue;
+            }
+            if (opp_backrow_risk_col[seq]) {
+                if (!picked_risk) {
+                    push_slot(player, LOCATION_SZONE, seq);
+                    picked_risk = true;
+                }
+            } else {
+                if (!picked_safe) {
+                    push_slot(player, LOCATION_SZONE, seq);
+                    picked_safe = true;
+                }
+            }
+        }
+    } else {
+        bool picked_safe = false;
+        bool picked_risk = false;
+        for (uint8_t seq : kCenterOrder) {
+            if ((field_mask & (1U << (8U + seq))) != 0) {
+                continue;
+            }
+            if (opp_backrow_risk_col[seq]) {
+                if (!picked_risk) {
+                    push_slot(player, LOCATION_SZONE, seq);
+                    picked_risk = true;
+                }
+            } else {
+                if (!picked_safe) {
+                    push_slot(player, LOCATION_SZONE, seq);
+                    picked_safe = true;
+                }
+            }
+        }
+    }
+
+    // 4. Field Zone (LOCATION_SZONE seq 5).
+    if ((field_mask & (1U << 13U)) == 0) {
+        push_slot(player, LOCATION_SZONE, 5);
+    }
+
+    // 5. Opponent zones (if field_mask allows selecting opponent slots).
+    const uint32_t opp_bits[] = {
+        16, 17, 18, 19, 20, 21, 22,
+        24, 25, 26, 27, 28, 29
+    };
+    for (uint32_t bit : opp_bits) {
+        if ((field_mask & (1U << bit)) == 0) {
+            const uint32_t local = bit % 16;
+            const uint8_t loc = (local < 8) ? LOCATION_MZONE : LOCATION_SZONE;
+            const uint8_t seq = static_cast<uint8_t>(local % 8);
+            push_slot(opp, loc, seq);
+        }
+    }
+
+    if (actions.empty()) {
+        push_slot(player, LOCATION_MZONE, 0);
+    }
+    return actions;
 }
 
 bool IsExtraDeckCard(const std::string& cdb_path, uint32_t code) {
