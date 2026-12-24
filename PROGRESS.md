@@ -1,6 +1,6 @@
 # ygo-duel-ai 项目总进度与路线图（PROGRESS）
 
-> 最后更新：`2026-12-24` | 当前阶段：**M10 已完成**（准备 MDPro3 实机联机测试 / 进入 M11）
+> 最后更新：`2026-12-24` | 当前阶段：**M10.5 已完成**（已就绪直连 MDPro3 实机联机 / 待进入 M11）
 
 ## 核心原则与架构定位
 - **第一性原理**：在规则内必须赢。纯 `+1/-1` 终局胜率优化（`gamma = 0.995`），**零中间奖励塑形**；LP、卡组与手牌皆可作为燃料，允许“先亏后赚”与不可康 Cost 启动。
@@ -30,8 +30,9 @@
 | **M7 / M7.5** | ✅ 已完成 | `90732f1` / `cb995f8` / `86807b9` | OCG `2026.10` 多卡组自博弈管线（95+8 卡组）、`0.839M` 冠军 `iter_0023`、镜像换座去重与晋升底线修复 |
 | **M8** | ✅ 已完成 | `8eddc12` | OCG 官方 BO3 + 15 张副卡组 FoW 安全换备、瑞士轮（Konami OMW%/OOMW%/GW%）+ Top Cut 世界赛框架与 8 套 `m8_stress` OTK/FTK 考场 |
 | **M9** | ✅ 已完成 | `ba1dece` | `teacher_4m`（4.53M）+ 16 步 History + 6 轴原型推断 + ONNX v1/v2 自动双兼容 + 静止点 PUCT（反事实手坑反思）+ PFSP 联赛 + `.yrp` 解析管线 |
-| **M9.5** | ✅ 已完成 | *本次提交* | 洁净室对称动作折叠 + 空间敏感守卫（Link/灵摆/泡影列）+ FoW 安全置换表（TT 命中率 `33.86%`–`75.8%`）+ 展开教科书合成器 + `teacher_4m` 6 代 PFSP 训练与 16 席位世界赛验兵 |
-| **M10** | ✅ 已完成 | *本次提交* | 修复 ONNX `atol/rtol` 混合容差门控 + C++ 沉默内核 `MoveAdvice`/`.yrp` 复盘分析 + `YGOPro`/`MDPro3` TCP 联机桥（`auto` 全自动 + `copilot` 只读参谋）+ 薄 JSON/MCP 外交官服务端（4 原子工具） |
+| **M9.5** | ✅ 已完成 | `0aead22` | 洁净室对称动作折叠 + 空间敏感守卫（Link/灵摆/泡影列）+ FoW 安全置换表（TT 命中率 `33.86%`–`75.8%`）+ 展开教科书合成器 + `teacher_4m` 6 代 PFSP 训练与 16 席位世界赛验兵 |
+| **M10** | ✅ 已完成 | `0aead22` | 修复 ONNX `atol/rtol` 混合容差门控 + C++ 沉默内核 `MoveAdvice`/`.yrp` 复盘分析 + `YGOPro`/`MDPro3` TCP 联机桥（`auto` 全自动 + `copilot` 只读参谋）+ 薄 JSON/MCP 外交官服务端（4 原子工具） |
+| **M10.5** | ✅ 已完成 | *本次提交* | C++ 常驻 `--advise-stdio`（热态 `1.09 ms`，提速 `493.9×`）+ TCP 协议全量加固（`ERRMSG_VERERROR` 重连、`MSG_RETRY` 备选轮换、本地卡名注释、`MSG_SELECT_CHAIN` 14 字节对齐）+ 真实 `ygopro-core` `--tcp-host-port` 端到端压测 + 一键 MDPro3 启动脚本 |
 | **M11** | ⬜ 待开始 | — | `teacher_4m` 长程 PFSP+PUCT 训练与蒸馏至高速 `0.3M–0.8M` 实战模型，并驱动 `scripts/deck_builder.py evolve` 自动构筑进化 |
 
 ---
@@ -62,8 +63,16 @@
 
 ---
 
+## M10.5 实机联机加固与端到端压测（全部通过）
+- [x] **Part A（C++ 常驻参谋 `--advise-stdio`）**：单次加载 IR/ONNX，热态查询均耗时 **`1.09 ms`**（最大 `1.40 ms`，较冷启动 `537.81 ms` 提速 **`493.9×`**），断管自动重启 1 次并保留安全回退。
+- [x] **Part B（TCP 实机协议全量加固）**：新增 `--version` 与 `ERRMSG_VERERROR(4)` 自动协商重连、`MSG_RETRY(1)` 合法备选轮换、只读 `assets/cards.cdb` 中文卡名注释；补全 `SELECT_SUM`/`UNSELECT_CARD`/`SORT_CARD`/`SELECT_COUNTER`/`ANNOUNCE_*`/LP 变动解析，并修复 `MSG_SELECT_CHAIN(16)` 14 字节步长对齐。
+- [x] **Part C（真实 `ygopro-core` TCP 宿主机端到端压测）**：新增 `src/bridge/tcp_host.h/.cpp`（Winsock2/POSIX，FoW 脱敏转发），`fire_king_modern_ht.ydk` 镜像实机压测全过：`auto`（9 回合、`226/226`、`0` retry、`5.884 ms`）、`copilot`（7 回合、`0` 回包、`166` 条带卡名建议、`5.362 ms`）、`ERRMSG_VERERROR` 重连（`0x1360 -> 0x1361`、8 回合、`0` 错包）。
+- [x] **Part D（一键 MDPro3 联机启动脚本）**：新增 `scripts/start_mdpro3_bridge.ps1`（PS 5.1 兼容，端口探活 + 实时格式化打印胜率与 Top-3 卡名动作）。
+
+---
+
 ## 后续路线图（M11）
-- [ ] **MDPro3 实机联机测试**：连接本地 MDPro3 / YGOPro 房间实测 `auto` 对战与 `copilot` 参谋体验。
+- [ ] **MDPro3 实机联机试打**：使用 `.\scripts\start_mdpro3_bridge.ps1` 连接本地 MDPro3 房间实测 `copilot` 参谋与 `auto` 托管体验。
 - [ ] **长程 PFSP+PUCT 训练**：用修复后的 `atol/rtol` 门控跑满 `teacher_4m` 长程迭代（冲击反超 `ir_heuristic` 与提升 T1/T2 终结率）。
 - [ ] **模型蒸馏**：以满血 `teacher_4m` 蒸馏出高速 `0.3M–0.8M` 学生模型（兼顾低延迟联机与大规模环境仿真）。
 - [ ] **构筑进化飞轮**：用高速模型驱动 `scripts/deck_builder.py evolve`，形成「自博弈变强 → 构筑自动进化 → 反哺新环境自博弈」的完整闭环。

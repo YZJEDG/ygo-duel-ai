@@ -101,8 +101,12 @@ endif()
 # Headless harness executable
 add_executable(headless_harness
     src/bridge/main.cpp
+    src/bridge/tcp_host.cpp
 )
 target_link_libraries(headless_harness PRIVATE ygo_ai_core)
+if (WIN32)
+    target_link_libraries(headless_harness PRIVATE ws2_32)
+endif()
 if (MSVC)
     target_compile_options(headless_harness PRIVATE /utf-8 /W4)
 else()

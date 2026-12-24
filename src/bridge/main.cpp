@@ -2,6 +2,7 @@
 #include "bridge/duel_runner.h"
 #include "bridge/random_agent.h"
 #include "bridge/state_exporter.h"
+#include "bridge/tcp_host.h"
 #include "decision/external_stdio_agent.h"
 #include "decision/ir_heuristic_agent.h"
 #include "decision/neural_search_agent.h"
@@ -79,6 +80,10 @@ ygo_ai::DecisionType DecisionTypeFromString(const std::string& s) {
     if (s == "SortCard" || s == "sort_card") return ygo_ai::DecisionType::SortCard;
     if (s == "SelectSum" || s == "sum") return ygo_ai::DecisionType::SelectSum;
     if (s == "SelectCounter" || s == "counter") return ygo_ai::DecisionType::SelectCounter;
+    if (s == "AnnounceRace" || s == "announce_race") return ygo_ai::DecisionType::AnnounceRace;
+    if (s == "AnnounceAttrib" || s == "announce_attrib") return ygo_ai::DecisionType::AnnounceAttrib;
+    if (s == "AnnounceCard" || s == "announce_card") return ygo_ai::DecisionType::AnnounceCard;
+    if (s == "AnnounceNumber" || s == "announce_number") return ygo_ai::DecisionType::AnnounceNumber;
     return ygo_ai::DecisionType::IdleCmd;
 }
 
@@ -257,6 +262,151 @@ nlohmann::json BuildBeliefSummaryJson(const ygo_ai::BeliefSnapshot& snap) {
     };
 }
 
+nlohmann::json EvaluateSingleAdviceJson(
+    const nlohmann::json& req,
+    const ygo_ai::OnnxPolicyValueAgent* pv_agent,
+    const ygo_ai::NeuralSearchAgent* ns_agent,
+    const std::string& model_path,
+    const std::string& agent_mode,
+    const ygo_ai::CardIRDatabase* ir_db,
+    uint32_t default_top_k) {
+    const uint32_t eff_top_k = std::max<uint32_t>(1U, req.value("top_k", default_top_k));
+    ygo_ai::DecisionContext ctx;
+    std::vector<ygo_ai::PublicHistoryEvent> pub_hist;
+    ygo_ai::BeliefSnapshot belief_snap;
+    bool has_belief = false;
+
+    if (req.value("mode", "") == "sample_duel") {
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.deck0_path = req.value("deck0", std::string("assets/decks/fire_king_modern_ht.ydk"));
+        cfg.deck1_path = req.value("deck1", std::string("assets/decks/fire_king_modern_ht.ydk"));
+        cfg.seed = req.value("seed", 42U);
+        cfg.max_decisions = req.value("target_decision", 5U) + 32U;
+        cfg.max_turns = 20;
+        const uint32_t target_dec = req.value("target_decision", 5U);
+        uint32_t seen = 0;
+        bool captured = false;
+
+        cfg.on_decision = [&](const ygo_ai::DecisionContext& dctx, uint32_t) {
+            if (captured) return;
+            if (seen == target_dec || (dctx.legal_actions.size() > 1 && seen >= target_dec)) {
+                ctx = dctx;
+                if (dctx.public_history) pub_hist = *dctx.public_history;
+                if (dctx.belief) {
+                    belief_snap = *dctx.belief;
+                    has_belief = true;
+                }
+                captured = true;
+            }
+            ++seen;
+        };
+
+        ygo_ai::IRHeuristicAgent a0(ir_db, cfg.seed ^ 0xA5A5A5A5U);
+        ygo_ai::IRHeuristicAgent a1(ir_db, cfg.seed ^ 0x5A5A5A5AU);
+        const ygo_ai::DuelResult r = ygo_ai::DuelRunner(cfg).RunMatch(a0, a1, ir_db);
+        if (!captured) {
+            if (!r.has_sample_context) {
+                return {{"ok", false}, {"error", "Could not capture target decision in sample_duel"}};
+            }
+            ctx = r.sample_context;
+            pub_hist = r.sample_history;
+        }
+        ctx.public_history = &pub_hist;
+        if (!has_belief) {
+            ygo_ai::BeliefEngine be(ctx.player, ir_db);
+            be.ObserveState(ctx.state);
+            belief_snap = be.GetSnapshot();
+            has_belief = true;
+        }
+        ctx.belief = &belief_snap;
+    } else {
+        if (!req.contains("state") || !req.contains("legal_actions")) {
+            return {{"ok", false}, {"error", "Missing required 'state' or 'legal_actions' fields"}};
+        }
+        ctx.type = DecisionTypeFromString(req.value("decision_type", std::string("IdleCmd")));
+        ctx.state = ParseFullStateJson(req["state"]);
+        ctx.player = static_cast<uint8_t>(req.value("player", static_cast<int>(ctx.state.perspective_player)));
+        ctx.cancelable = req.value("cancelable", false);
+        ctx.turn_summon_count = req.value("turn_summon_count", 0U);
+        ctx.legal_actions = ParseLegalActionsJson(req["legal_actions"]);
+
+        std::string fow_err;
+        if (!CheckJsonStateFoW(ctx.state, &fow_err)) {
+            return {{"ok", false}, {"error", fow_err}};
+        }
+        if (req.contains("public_history")) {
+            pub_hist = ParsePublicHistoryJson(req["public_history"]);
+            ctx.public_history = &pub_hist;
+        }
+        if (req.contains("belief") && req["belief"].is_object()) {
+            belief_snap = ParseBeliefJson(req["belief"], ctx.player);
+            has_belief = true;
+        } else {
+            ygo_ai::BeliefEngine be(ctx.player, ir_db);
+            be.ObserveState(ctx.state);
+            belief_snap = be.GetSnapshot();
+            has_belief = true;
+        }
+        ctx.belief = &belief_snap;
+    }
+
+    if (ctx.legal_actions.empty()) {
+        return {{"ok", false}, {"error", "No legal_actions provided"}};
+    }
+
+    const bool use_search = (agent_mode == "neural_search" && ns_agent != nullptr);
+    ygo_ai::MoveAdvice advice;
+    if (use_search) {
+        advice = ns_agent->EvaluateAdvice(ctx, eff_top_k);
+    } else if (pv_agent != nullptr) {
+        advice = pv_agent->EvaluateAdvice(ctx, eff_top_k);
+    } else {
+        return {{"ok", false}, {"error", "No advisor agent initialized"}};
+    }
+
+    nlohmann::json cands = nlohmann::json::array();
+    for (const auto& it : advice.top_candidates) {
+        cands.push_back({
+            {"action_id", it.action_id},
+            {"category", it.category},
+            {"card_code", it.card_code},
+            {"desc_id", it.desc_id},
+            {"location", it.location},
+            {"sequence", it.sequence},
+            {"logit", it.logit},
+            {"prior", std::round(it.prior * 1000000.0) / 1000000.0},
+            {"q_value", std::round(it.q_value * 1000000.0) / 1000000.0},
+            {"visits", it.visits}
+        });
+    }
+
+    const uint32_t rec_id =
+        advice.recommended_index < ctx.legal_actions.size()
+            ? ctx.legal_actions[advice.recommended_index].action_id
+            : 0U;
+
+    return {
+        {"ok", true},
+        {"model_mode", use_search ? "neural_search" : "onnx_pv"},
+        {"model_path", model_path},
+        {"player", ctx.player},
+        {"turn_count", ctx.state.turn_count},
+        {"phase", ctx.state.phase},
+        {"root_value", std::round(static_cast<double>(advice.root_value) * 1000000.0) / 1000000.0},
+        {"root_win_prob", std::round(advice.root_win_prob * 1000000.0) / 1000000.0},
+        {"recommended_action_id", rec_id},
+        {"candidates", std::move(cands)},
+        {"belief_summary", BuildBeliefSummaryJson(belief_snap)},
+        {"telemetry", {
+            {"search_ms", std::round(advice.search_ms * 1000.0) / 1000.0},
+            {"tt_hits", advice.tt_hits},
+            {"folded_actions", advice.folded_actions}
+        }}
+    };
+}
+
 int RunAdviseJsonMode(
     const std::string& input_spec,
     const std::string& model_path_in,
@@ -297,150 +447,69 @@ int RunAdviseJsonMode(
         return 1;
     }
 
-    const uint32_t eff_top_k = std::max<uint32_t>(1U, req.value("top_k", top_k));
-    ygo_ai::DecisionContext ctx;
-    std::vector<ygo_ai::PublicHistoryEvent> pub_hist;
-    ygo_ai::BeliefSnapshot belief_snap;
-    bool has_belief = false;
-
-    if (req.value("mode", "") == "sample_duel") {
-        ygo_ai::DuelConfig cfg;
-        cfg.cdb_path = "assets/cards.cdb";
-        cfg.script_dir = "third_party/ygopro-scripts";
-        cfg.deck0_path = req.value("deck0", std::string("assets/decks/fire_king_modern_ht.ydk"));
-        cfg.deck1_path = req.value("deck1", std::string("assets/decks/fire_king_modern_ht.ydk"));
-        cfg.seed = req.value("seed", 42U);
-        cfg.max_decisions = req.value("target_decision", 5U) + 32U;
-        cfg.max_turns = 20;
-        const uint32_t target_dec = req.value("target_decision", 5U);
-        uint32_t seen = 0;
-        bool captured = false;
-
-        cfg.on_decision = [&](const ygo_ai::DecisionContext& dctx, uint32_t) {
-            if (captured) return;
-            if (seen == target_dec || (dctx.legal_actions.size() > 1 && seen >= target_dec)) {
-                ctx = dctx;
-                if (dctx.public_history) pub_hist = *dctx.public_history;
-                if (dctx.belief) {
-                    belief_snap = *dctx.belief;
-                    has_belief = true;
-                }
-                captured = true;
-            }
-            ++seen;
-        };
-
-        ygo_ai::IRHeuristicAgent a0(ir_db, cfg.seed ^ 0xA5A5A5A5U);
-        ygo_ai::IRHeuristicAgent a1(ir_db, cfg.seed ^ 0x5A5A5A5AU);
-        const ygo_ai::DuelResult r = ygo_ai::DuelRunner(cfg).RunMatch(a0, a1, ir_db);
-        if (!captured) {
-            if (!r.has_sample_context) {
-                std::cout << nlohmann::json({{"ok", false}, {"error", "Could not capture target decision in sample_duel"}}).dump(2) << "\n";
-                return 1;
-            }
-            ctx = r.sample_context;
-            pub_hist = r.sample_history;
-        }
-        ctx.public_history = &pub_hist;
-        if (!has_belief) {
-            ygo_ai::BeliefEngine be(ctx.player, ir_db);
-            be.ObserveState(ctx.state);
-            belief_snap = be.GetSnapshot();
-            has_belief = true;
-        }
-        ctx.belief = &belief_snap;
-    } else {
-        if (!req.contains("state") || !req.contains("legal_actions")) {
-            std::cout << nlohmann::json({{"ok", false}, {"error", "Missing required 'state' or 'legal_actions' fields"}}).dump(2) << "\n";
-            return 1;
-        }
-        ctx.type = DecisionTypeFromString(req.value("decision_type", std::string("IdleCmd")));
-        ctx.state = ParseFullStateJson(req["state"]);
-        ctx.player = static_cast<uint8_t>(req.value("player", static_cast<int>(ctx.state.perspective_player)));
-        ctx.cancelable = req.value("cancelable", false);
-        ctx.turn_summon_count = req.value("turn_summon_count", 0U);
-        ctx.legal_actions = ParseLegalActionsJson(req["legal_actions"]);
-
-        std::string fow_err;
-        if (!CheckJsonStateFoW(ctx.state, &fow_err)) {
-            std::cout << nlohmann::json({{"ok", false}, {"error", fow_err}}).dump(2) << "\n";
-            return 1;
-        }
-        if (req.contains("public_history")) {
-            pub_hist = ParsePublicHistoryJson(req["public_history"]);
-            ctx.public_history = &pub_hist;
-        }
-        if (req.contains("belief") && req["belief"].is_object()) {
-            belief_snap = ParseBeliefJson(req["belief"], ctx.player);
-            has_belief = true;
-        } else {
-            ygo_ai::BeliefEngine be(ctx.player, ir_db);
-            be.ObserveState(ctx.state);
-            belief_snap = be.GetSnapshot();
-            has_belief = true;
-        }
-        ctx.belief = &belief_snap;
+    ygo_ai::OnnxPolicyValueAgent pv_agent(model, ir_db, 0.0f, 42, false);
+    std::unique_ptr<ygo_ai::NeuralSearchAgent> ns_agent;
+    if (agent_mode == "neural_search") {
+        ygo_ai::NeuralSearchConfig ncfg;
+        ncfg.search_budget = search_budget;
+        ncfg.max_candidates = std::max<uint32_t>(5U, top_k);
+        ncfg.max_search_ms = search_max_ms;
+        ns_agent = std::make_unique<ygo_ai::NeuralSearchAgent>(model, ir_db, ncfg);
     }
 
-    if (ctx.legal_actions.empty()) {
-        std::cout << nlohmann::json({{"ok", false}, {"error", "No legal_actions provided"}}).dump(2) << "\n";
+    const nlohmann::json out = EvaluateSingleAdviceJson(
+        req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k);
+    std::cout << out.dump(2) << "\n";
+    return out.value("ok", false) ? 0 : 1;
+}
+
+int RunAdviseStdioMode(
+    const std::string& model_path_in,
+    const std::string& agent_mode,
+    uint32_t top_k,
+    uint32_t search_budget,
+    double search_max_ms,
+    const ygo_ai::CardIRDatabase* ir_db) {
+    const std::string model_path = model_path_in.empty() ? std::string(kDefaultAdviseModelPath) : model_path_in;
+    auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+    std::string oerr;
+    if (!model->Load(model_path, &oerr)) {
+        std::cout << nlohmann::json({{"ok", false}, {"error", "Failed to load ONNX model: " + oerr}}).dump() << "\n" << std::flush;
         return 1;
     }
 
-    const bool use_search = (agent_mode == "neural_search");
-    ygo_ai::MoveAdvice advice;
-    if (use_search) {
+    ygo_ai::OnnxPolicyValueAgent pv_agent(model, ir_db, 0.0f, 42, false);
+    std::unique_ptr<ygo_ai::NeuralSearchAgent> ns_agent;
+    if (agent_mode == "neural_search") {
         ygo_ai::NeuralSearchConfig ncfg;
         ncfg.search_budget = search_budget;
-        ncfg.max_candidates = std::max<uint32_t>(5U, eff_top_k);
+        ncfg.max_candidates = std::max<uint32_t>(5U, top_k);
         ncfg.max_search_ms = search_max_ms;
-        ygo_ai::NeuralSearchAgent agent(model, ir_db, ncfg);
-        advice = agent.EvaluateAdvice(ctx, eff_top_k);
-    } else {
-        ygo_ai::OnnxPolicyValueAgent agent(model, ir_db, 0.0f, 42, false);
-        advice = agent.EvaluateAdvice(ctx, eff_top_k);
+        ns_agent = std::make_unique<ygo_ai::NeuralSearchAgent>(model, ir_db, ncfg);
     }
 
-    nlohmann::json cands = nlohmann::json::array();
-    for (const auto& it : advice.top_candidates) {
-        cands.push_back({
-            {"action_id", it.action_id},
-            {"category", it.category},
-            {"card_code", it.card_code},
-            {"desc_id", it.desc_id},
-            {"location", it.location},
-            {"sequence", it.sequence},
-            {"logit", it.logit},
-            {"prior", std::round(it.prior * 1000000.0) / 1000000.0},
-            {"q_value", std::round(it.q_value * 1000000.0) / 1000000.0},
-            {"visits", it.visits}
-        });
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const auto first_non_ws = line.find_first_not_of(" \t");
+        if (first_non_ws == std::string::npos) {
+            continue;
+        }
+        try {
+            const nlohmann::json req = nlohmann::json::parse(line);
+            if (req.is_object() && req.value("cmd", std::string()) == "quit") {
+                break;
+            }
+            const nlohmann::json out = EvaluateSingleAdviceJson(
+                req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k);
+            std::cout << out.dump() << "\n" << std::flush;
+        } catch (const std::exception& e) {
+            std::cout << nlohmann::json({{"ok", false}, {"error", std::string("advise-stdio error: ") + e.what()}}).dump()
+                      << "\n" << std::flush;
+        }
     }
-
-    const uint32_t rec_id =
-        advice.recommended_index < ctx.legal_actions.size()
-            ? ctx.legal_actions[advice.recommended_index].action_id
-            : 0U;
-
-    nlohmann::json out = {
-        {"ok", true},
-        {"model_mode", use_search ? "neural_search" : "onnx_pv"},
-        {"model_path", model_path},
-        {"player", ctx.player},
-        {"turn_count", ctx.state.turn_count},
-        {"phase", ctx.state.phase},
-        {"root_value", std::round(static_cast<double>(advice.root_value) * 1000000.0) / 1000000.0},
-        {"root_win_prob", std::round(advice.root_win_prob * 1000000.0) / 1000000.0},
-        {"recommended_action_id", rec_id},
-        {"candidates", std::move(cands)},
-        {"belief_summary", BuildBeliefSummaryJson(belief_snap)},
-        {"telemetry", {
-            {"search_ms", std::round(advice.search_ms * 1000.0) / 1000.0},
-            {"tt_hits", advice.tt_hits},
-            {"folded_actions", advice.folded_actions}
-        }}
-    };
-    std::cout << out.dump(2) << "\n";
     return 0;
 }
 
@@ -656,9 +725,15 @@ int main(int argc, char* argv[]) {
     bool p1_prefer_second = false;
     bool enable_side = false;
     std::string advise_json_path;
+    bool advise_stdio = false;
     std::string analyze_yrp_json_path;
     uint32_t top_k = 3;
     double blunder_threshold = -0.15;
+    int tcp_host_port = 0;
+    std::string tcp_host_bind = "127.0.0.1";
+    bool host_copilot_driver = false;
+    uint32_t tcp_host_version = 0x1360;
+    bool tcp_host_enforce_version = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -718,12 +793,23 @@ int main(int argc, char* argv[]) {
             enable_side = true;
         } else if (arg == "--advise-json" && i + 1 < argc) {
             advise_json_path = argv[++i];
+        } else if (arg == "--advise-stdio") {
+            advise_stdio = true;
         } else if (arg == "--analyze-yrp-json" && i + 1 < argc) {
             analyze_yrp_json_path = argv[++i];
         } else if (arg == "--top-k" && i + 1 < argc) {
             top_k = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--blunder-threshold" && i + 1 < argc) {
             blunder_threshold = std::stod(argv[++i]);
+        } else if (arg == "--tcp-host-port" && i + 1 < argc) {
+            tcp_host_port = std::stoi(argv[++i]);
+        } else if (arg == "--tcp-host-bind" && i + 1 < argc) {
+            tcp_host_bind = argv[++i];
+        } else if (arg == "--host-copilot-driver") {
+            host_copilot_driver = true;
+        } else if (arg == "--tcp-host-version" && i + 1 < argc) {
+            tcp_host_version = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+            tcp_host_enforce_version = true;
         }
     }
 
@@ -732,7 +818,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (!advise_json_path.empty() || !analyze_yrp_json_path.empty()) {
+    if (!advise_json_path.empty() || advise_stdio || !analyze_yrp_json_path.empty() || tcp_host_port > 0) {
         ygo_ai::CardIRDatabase ir_db_cmd;
         bool ir_ok_cmd = false;
         if (std::filesystem::exists(ir_path)) {
@@ -740,6 +826,31 @@ int main(int argc, char* argv[]) {
             ir_ok_cmd = ir_db_cmd.LoadFromFile(ir_path, &ir_err);
         }
         const std::string eff_model = !p0_onnx_model_path.empty() ? p0_onnx_model_path : onnx_model_path;
+        if (advise_stdio) {
+            return RunAdviseStdioMode(
+                eff_model,
+                p0_kind,
+                top_k,
+                search_budget,
+                search_max_ms,
+                ir_ok_cmd ? &ir_db_cmd : nullptr);
+        }
+        if (tcp_host_port > 0) {
+            ygo_ai::TcpHostConfig hcfg;
+            hcfg.bind_addr = tcp_host_bind;
+            hcfg.port = static_cast<uint16_t>(tcp_host_port);
+            hcfg.deck0_path = deck0;
+            hcfg.deck1_path = deck1;
+            hcfg.p1_agent_kind = (p1_kind == "random" || p1_kind == "onnx_pv" || p1_kind == "ir_heuristic")
+                                     ? p1_kind
+                                     : std::string("ir_heuristic");
+            hcfg.p1_onnx_model_path = !p1_onnx_model_path.empty() ? p1_onnx_model_path : onnx_model_path;
+            hcfg.seed = base_seed;
+            hcfg.server_version = tcp_host_version;
+            hcfg.enforce_version = tcp_host_enforce_version;
+            hcfg.host_copilot_driver = host_copilot_driver;
+            return ygo_ai::RunTcpHostMode(hcfg, ir_ok_cmd ? &ir_db_cmd : nullptr);
+        }
         if (!advise_json_path.empty()) {
             return RunAdviseJsonMode(
                 advise_json_path,
