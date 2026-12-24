@@ -1,9 +1,9 @@
 param(
-    [string]$WorkDir = "data/selfplay/ocg_meta_m75",
+    [string]$WorkDir = "data/selfplay/m11_local",
     [double]$MaxHours = 7.0,
     [int]$MaxIters = 80,
-    [int]$Workers = 4,
-    [int]$GamesPerIter = 300,
+    [int]$Workers = 6,
+    [int]$GamesPerIter = 200,
     [int]$WindowShards = 4,
     [int]$KeepShards = 8,
     [int]$MaxSamples = 350000,
@@ -18,8 +18,17 @@ param(
     [double]$PromoteThreshold = 0.55,
     [string]$DeckPool = "assets/decks/pool",
     [string]$HoldoutPool = "assets/decks/holdout",
-    [string]$InitPt = "data/checkpoints/iter1/best.pt",
-    [string]$InitOnnx = "data/checkpoints/ygo_pv_iter1.onnx",
+    [string]$InitPt = "data/selfplay/m95_teacher_4m/models/champion.pt",
+    [string]$InitOnnx = "data/selfplay/m95_teacher_4m/models/champion.onnx",
+    [string]$ArchPreset = "teacher_4m",
+    [string]$CollectAgent = "neural_search",
+    [int]$SearchBudget = 8,
+    [double]$SearchMaxMs = 40.0,
+    [bool]$Amp = $true,
+    [bool]$Pfsp = $true,
+    [string]$RelayImport = "",
+    [string]$RelayExportPath = "data/runs/relay_from_local.zip",
+    [switch]$ExportRelayOnExit,
     [switch]$DryRun
 )
 
@@ -64,6 +73,7 @@ $PythonExe = Resolve-RepoPath ".venv\Scripts\python.exe"
 $HarnessExe = Resolve-RepoPath "build\headless_harness.exe"
 $LoopScript = Resolve-RepoPath "scripts\run_selfplay_loop.py"
 $SummaryScript = Resolve-RepoPath "scripts\summarize_selfplay.py"
+$RelayScript = Resolve-RepoPath "scripts\relay_sync.py"
 $DeckPoolAbs = Resolve-RepoPath $DeckPool
 $HoldoutPoolAbs = Resolve-RepoPath $HoldoutPool
 $InitPtAbs = Resolve-RepoPath $InitPt
@@ -72,19 +82,23 @@ $WorkDirAbs = Resolve-RepoPath $WorkDir
 $StateFile = Join-Path $WorkDirAbs "state.json"
 $LogsDir = Join-Path $WorkDirAbs "logs"
 $ReportFile = Join-Path $WorkDirAbs "LATEST_REPORT.md"
+$RelayExportAbs = Resolve-RepoPath $RelayExportPath
 
 $HarnessArg = To-ArgPath "build/headless_harness.exe"
 $LoopScriptArg = To-ArgPath "scripts/run_selfplay_loop.py"
 $SummaryScriptArg = To-ArgPath "scripts/summarize_selfplay.py"
+$RelayScriptArg = To-ArgPath "scripts/relay_sync.py"
 $DeckPoolArg = To-ArgPath $DeckPool
 $HoldoutPoolArg = To-ArgPath $HoldoutPool
 $InitPtArg = To-ArgPath $InitPt
 $InitOnnxArg = To-ArgPath $InitOnnx
 $WorkDirArg = To-ArgPath $WorkDir
+$RelayExportArg = To-ArgPath $RelayExportPath
 
-Write-Host "=== ygo-duel-ai Offline Overnight Trainer ===" -ForegroundColor Cyan
+Write-Host "=== ygo-duel-ai M11 Offline Relay Trainer ===" -ForegroundColor Cyan
 Write-Host "RepoRoot : $RepoRoot"
 Write-Host "WorkDir  : $WorkDirAbs"
+Write-Host "Recipe   : arch=$ArchPreset collect=$CollectAgent(budget=$SearchBudget,max_ms=$SearchMaxMs) amp=$Amp pfsp=$Pfsp gamma=0.995"
 
 # 1. Offline pre-flight checks
 $RequiredFiles = @(
@@ -92,9 +106,24 @@ $RequiredFiles = @(
     @{ Name = "C++ harness"; Path = $HarnessExe },
     @{ Name = "Loop script"; Path = $LoopScript },
     @{ Name = "Summary script"; Path = $SummaryScript },
-    @{ Name = "Init PT checkpoint"; Path = $InitPtAbs },
-    @{ Name = "Init ONNX model"; Path = $InitOnnxAbs }
+    @{ Name = "Relay sync script"; Path = $RelayScript }
 )
+
+$HasRelayImport = -not [string]::IsNullOrWhiteSpace($RelayImport)
+$RelayImportAbs = ""
+$RelayImportArg = ""
+if ($HasRelayImport) {
+    $RelayImportAbs = Resolve-RepoPath $RelayImport
+    $RelayImportArg = To-ArgPath $RelayImport
+    $RequiredFiles += @{ Name = "Relay import bundle"; Path = $RelayImportAbs }
+}
+
+$HasExistingState = Test-Path -LiteralPath $StateFile -PathType Leaf
+if (-not $HasExistingState -and -not $HasRelayImport) {
+    $RequiredFiles += @{ Name = "Init PT checkpoint"; Path = $InitPtAbs }
+    $RequiredFiles += @{ Name = "Init ONNX model"; Path = $InitOnnxAbs }
+}
+
 foreach ($item in $RequiredFiles) {
     if (-not (Test-Path -LiteralPath $item.Path -PathType Leaf)) {
         throw "Pre-flight check failed: missing $($item.Name) at '$($item.Path)'"
@@ -120,6 +149,24 @@ if (Test-Path -LiteralPath $HoldoutPoolAbs -PathType Container) {
 
 Write-Host "Checks   : OK (pool=$PoolCount decks, holdout=$HoldoutCount decks)" -ForegroundColor Green
 
+# 1b. Optional relay import from Colab before auto-resume detection
+if ($HasRelayImport) {
+    $ImportArgs = @($RelayScriptArg, "import", "--bundle", $RelayImportArg, "--work-dir", $WorkDirArg)
+    if ($DryRun) {
+        Write-Host "RelayIn  : [DryRun] would run: `"$PythonExe`" $($ImportArgs -join ' ')" -ForegroundColor Cyan
+    } else {
+        Write-Host "RelayIn  : importing $RelayImportArg -> $WorkDirArg" -ForegroundColor Cyan
+        $PrevEapImp = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & $PythonExe @ImportArgs
+        $ImpRc = $LASTEXITCODE
+        $ErrorActionPreference = $PrevEapImp
+        if ($ImpRc -ne 0) {
+            throw "Relay import failed with exit code $ImpRc (bundle=$RelayImportArg)"
+        }
+    }
+}
+
 # 2. Smart auto-resume detection
 $AutoResume = Test-Path -LiteralPath $StateFile -PathType Leaf
 $PyArgs = @(
@@ -142,17 +189,35 @@ $PyArgs = @(
     "--lr", "$Lr",
     "--temp", "$Temp",
     "--eval-pairs", "$EvalPairs",
-    "--promote-threshold", "$PromoteThreshold"
+    "--promote-threshold", "$PromoteThreshold",
+    "--gamma", "0.995",
+    "--arch-preset", $ArchPreset,
+    "--collect-agent", $CollectAgent,
+    "--search-budget", "$SearchBudget",
+    "--search-max-ms", "$SearchMaxMs"
 )
+if ($Amp) {
+    $PyArgs += "--amp"
+}
+if ($Pfsp) {
+    $PyArgs += "--pfsp"
+}
 if ($HasHoldout) {
     $PyArgs += @("--holdout-pool", $HoldoutPoolArg)
 }
 if ($AutoResume) {
     $PyArgs += "--resume"
     Write-Host "Mode     : RESUME (found existing $StateFile)" -ForegroundColor Yellow
+} elseif ($HasRelayImport -and $DryRun) {
+    $PyArgs += "--resume"
+    Write-Host "Mode     : RESUME after RelayImport (dry-run preview)" -ForegroundColor Yellow
 } else {
     $PyArgs += @("--init-pt", $InitPtArg, "--init-onnx", $InitOnnxArg)
     Write-Host "Mode     : FRESH START (will initialize from $InitPtArg)" -ForegroundColor Green
+}
+
+if ($ExportRelayOnExit) {
+    Write-Host "RelayOut : will export $RelayExportArg on exit" -ForegroundColor Cyan
 }
 
 # 3. Load Windows anti-sleep API (ES_CONTINUOUS | ES_SYSTEM_REQUIRED; screen can still sleep)
@@ -187,6 +252,9 @@ if ($DryRun) {
     } else {
         Write-Host "PowerGuard: UNAVAILABLE" -ForegroundColor Yellow
     }
+    if ($ExportRelayOnExit) {
+        Write-Host "RelayOut : [DryRun] would run: `"$PythonExe`" $RelayScriptArg export --work-dir $WorkDirArg --out $RelayExportArg --source local" -ForegroundColor Cyan
+    }
     Write-Host "[DryRun] All offline checks passed. Exiting with code 0." -ForegroundColor Cyan
     exit 0
 }
@@ -211,7 +279,7 @@ try {
         }
     }
 
-    $LogWriter.WriteLine("=== START $(Get-Date -Format o) | Mode=$(if ($AutoResume) { 'RESUME' } else { 'FRESH' }) ===")
+    $LogWriter.WriteLine("=== START $(Get-Date -Format o) | Mode=$(if ($AutoResume) { 'RESUME' } else { 'FRESH' }) | Arch=$ArchPreset | Agent=$CollectAgent | Workers=$Workers ===")
     # Avoid PS 5.1 turning native stderr warnings into terminating RemoteException
     $ErrorActionPreference = "Continue"
     & $PythonExe @PyArgs 2>&1 | ForEach-Object {
@@ -238,6 +306,29 @@ try {
             Write-Host "Report   : $ReportFile" -ForegroundColor Cyan
         } catch {
             Write-Warning "Failed to refresh LATEST_REPORT.md: $_"
+        }
+    }
+
+    if ($ExportRelayOnExit) {
+        $ChampPt = Join-Path $WorkDirAbs "models\champion.pt"
+        $ChampOnnx = Join-Path $WorkDirAbs "models\champion.onnx"
+        if ((Test-Path -LiteralPath $ChampPt -PathType Leaf) -and (Test-Path -LiteralPath $ChampOnnx -PathType Leaf)) {
+            try {
+                $ErrorActionPreference = "Continue"
+                & $PythonExe $RelayScriptArg export --work-dir $WorkDirArg --out $RelayExportArg --source local
+                $ExpRc = $LASTEXITCODE
+                $ErrorActionPreference = $PrevEap
+                if ($ExpRc -ne 0) {
+                    Write-Warning "Relay export failed with exit code $ExpRc"
+                } else {
+                    Write-Host "RelayOut : exported $RelayExportAbs" -ForegroundColor Green
+                }
+            } catch {
+                $ErrorActionPreference = $PrevEap
+                Write-Warning "Relay export exception: $_"
+            }
+        } else {
+            Write-Warning "Relay export skipped: champion.pt or champion.onnx missing under '$WorkDirAbs\models'"
         }
     }
 }

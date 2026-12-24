@@ -1,6 +1,6 @@
 # ygo-duel-ai 项目总进度与路线图（PROGRESS）
 
-> 最后更新：`2026-12-24` | 当前阶段：**M10.9 已验收**（本地 WebUI + Antigravity/dsh MCP 外交官 + DIY 扩展卡库实时热加载底座全部就绪；下一步 M11 预训练与长程自博弈）
+> 最后更新：`2026-12-24` | 当前阶段：**M11 双端接力管线已就绪**（Local ⇄ Colab 接力同步与本机 RTX 5060 实机测速闭环打通；下一步启动长程自博弈与蒸馏）
 
 ## 核心原则与架构定位
 - **第一性原理**：在规则内必须赢。纯 `+1/-1` 终局胜率优化（`gamma = 0.995`），**零中间奖励塑形**；LP、卡组与手牌皆可作为燃料，允许“先亏后赚”与不可康 Cost 启动。
@@ -36,7 +36,7 @@
 | **M10.6 / M10.7** | ✅ 已完成 | `90f1534` | 真实 MDPro3 1.4.9 完整完赛（2,601 帧、141/141 回包、0 重试、热态 `2.479 ms`）+ `MSG_UPDATE_DATA(6)`/`MSG_UPDATE_CARD(7)` 数据眼全量同步（`attack`/`defense`/`is_negated`/`my_deck_multiset`/`extra`/`current_chain`）+ Train-Serve 0 偏差对拍 + 猜拳随机/先后攻偏好/空连锁短路 |
 | **M10.8** | ✅ 已完成 | *待提交* | 纯标准库 CMD 可视化 TUI 控制台（`scripts/ygo_tui.py` + `start_ai_tui.bat`）：自动守候连接 + 共用只读 MDPro3 卡组池/禁卡表体检 + 大厅不断线热切卡组/席位 + 双轨录制（`.yrp` + `.advice.jsonl` + `.summary.json`）与局后 Top-3 伏笔复盘 + MCP 配置查看 |
 | **M10.9** | ✅ 已完成 | *待提交* | 零依赖本地 WebUI（`scripts/ygo_webui.py` + `start_ai_webui.bat`，`127.0.0.1:18765`）+ Antigravity & `dsh` MCP 外交官挂载 + DIY/扩展卡库增量热加载底座（`scripts/expansion_sync.py` + C++ `--cdb`/`--extra-script-dir`/`--card-ir`） |
-| **M11** | ⬜ 待开始 | — | `teacher_4m` 长程 PFSP+PUCT 训练与蒸馏至高速 `0.3M–0.8M` 实战模型，并驱动 `scripts/deck_builder.py evolve` 自动构筑进化 |
+| **M11** | 🔄 进行中 | *待提交* | Local ⇄ Colab 双端接力管线（`scripts/relay_sync.py`、`start_local_m11_train.bat`、升级版 `start_overnight_train.ps1` 与 `colab_m11_train.ipynb`）与 RTX 5060 2 轮实测晋级；待长程 PFSP+PUCT 训练、蒸馏至 `0.3M–0.8M` 及构筑进化 |
 
 ---
 
@@ -85,6 +85,16 @@
 - [x] **Part A（`scripts/ygo_tcp_bridge.py` 大厅热控制与双轨录制）**：新增非阻塞 `--control-stdin` 通道支持大厅不断线热切卡组（`swap_deck`：`CTOS_HS_NOTREADY` → `CTOS_UPDATE_DECK` → `CTOS_HS_READY`）、热切席位（`switch_seat`：`observer` 强制锁死只读 `copilot` 零 `CTOS_RESPONSE`，`duelist`/`toggle_seat` 切回玩家席并重传卡组）、手动开局（`start_duel`）与优雅退出；新增 `--record-dir` 双轨自动落盘（`STOC_REPLAY(0x16)` `.yrp` + `.advice.jsonl` + `.summary.json`）。
 - [x] **Part B（`scripts/ygo_tui.py` + `start_ai_tui.bat` 零依赖可视化控制台）**：纯标准库实现 Windows VT100 彩色界面与 `msvcrt` 按键交互；只读扫描本机 `D:\game\MDPro3\deck\` 与仓库卡组池并自动执行禁卡表体检与中文违禁卡明细查询（验收阶段补齐外部路径 `PermissionError`/`OSError` 安全回退）；支持配置持久化（`data/tui_last_config.json`）、1 秒端口探活自动守候进房、实战实时 HUD、局后 Top-3 胜率转折复盘、历史录像回看（联动 `--analyze-yrp-json`）与 MCP JSON 一键查看。
 - [x] **Part C（全量回归验收）**：`test_core_invariants.exe`（13/13 PASS）、`start_ai_tui.bat --self-test`（`BAT_RC=0`）、`start_mdpro3_bridge.ps1 -Port 17999`（PASS），3 个代码文件均为 UTF-8 无 BOM，未触碰 `external/`、`third_party/`、`assets/` 与 `D:\game\MDPro3\`。
+
+---
+
+## M11 Local ⇄ Colab 双端接力管线 + 本机实机测速
+- [x] **新增接力同步与离线启动脚本**：新增 `scripts/relay_sync.py`（支持 `export`/`import`/去重/防回退/`--force`/备份/SHA-256 校验/Zip-Slip 防护/`status` 优先读 `relay_history.csv`）与 `start_local_m11_train.bat`（一键离线续跑并在退出时导出接力包，含 `--self-test`）。
+- [x] **升级训练脚本与 Colab Notebook**：升级 `scripts/start_overnight_train.ps1` 与 `notebooks/colab_m11_train.ipynb`（修复 `models/pool` 同步路径，统一接力包导出/导入协议，6 个代码 Cell 全部通过 `ast.parse`）。
+- [x] **本机 RTX 5060 2 轮实机测速与闭环**：
+  - 2 轮实测耗时 **`14m49s`**，`iter_0002` 成功晋级（`vs_champ=0.5833`、`vs_heur=0.4792`、`vs_rand=0.75`、`holdout=0.3125`）；
+  - 按当前稳态吞吐，8 小时夜跑预估约 **~44 轮 / ~5,280 局**；
+  - `relay_from_local.zip`（**`69.36 MB`**）导出/接力闭环已打通。
 
 ---
 
