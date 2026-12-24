@@ -26,11 +26,6 @@ namespace ygo_ai {
 
 namespace {
 
-struct DeckData {
-    std::vector<uint32_t> main;
-    std::vector<uint32_t> extra;
-};
-
 struct CoreEnv {
     std::unordered_map<uint32_t, card_data> cards;
     std::unordered_map<std::string, DeckData> deck_cache;
@@ -177,9 +172,52 @@ const DeckData& LoadYdkCached(const std::string& path) {
             }
             if (section == 1) d.main.push_back(code);
             else if (section == 2) d.extra.push_back(code);
+            else if (section == 3 && d.side.size() < 15) d.side.push_back(code);
         }
     }
     return g_env.deck_cache.emplace(path, std::move(d)).first->second;
+}
+
+int ScoreSideCardForTurn(uint32_t code, bool going_first, bool is_extra, const CardIRDatabase* ir_db) {
+    if (is_extra) {
+        // Keep extra-deck swaps conservative unless IR strongly differentiates
+        return 0;
+    }
+    const auto it = g_env.cards.find(code);
+    const uint32_t ctype = (it != g_env.cards.end()) ? it->second.type : 0;
+    const CardIR* ir = ir_db ? ir_db->Find(code) : nullptr;
+    const bool is_trap = (ctype & TYPE_TRAP) != 0;
+    const bool is_counter_trap = is_trap && ((ctype & TYPE_COUNTER) != 0);
+    const bool is_quick_spell = ((ctype & TYPE_SPELL) != 0) && ((ctype & TYPE_QUICKPLAY) != 0);
+    const bool is_normal_spell = ((ctype & TYPE_SPELL) != 0) && ((ctype & TYPE_NORMAL) != 0);
+    const bool is_handtrap = ir && ir->is_handtrap;
+    const bool has_negate = ir && (ir->HasCategory("NEGATE") || ir->HasCategory("DISABLE") ||
+                                   ir->HasOpAction("NEGATE") || ir->HasOpAction("NEGATE_EFFECT"));
+    const bool has_board_break = ir && (ir->HasCategory("DESTROY") || ir->HasCategory("REMOVE") ||
+                                        ir->HasCategory("TOHAND") || ir->HasCategory("TODECK") ||
+                                        ir->HasOpAction("DESTROY") || ir->HasOpAction("REMOVE"));
+    const bool has_search = ir && (ir->HasCategory("SEARCH") || ir->HasCategory("DRAW") ||
+                                   ir->HasOpAction("SEARCH") || ir->HasOpAction("DRAW"));
+
+    if (going_first) {
+        int s = 0;
+        if (is_counter_trap) s += 5;
+        else if (is_trap) s += 4;
+        if (has_negate) s += 3;
+        if (is_quick_spell && (has_negate || has_board_break)) s += 2;
+        if (has_search) s += 1;
+        if (is_handtrap && !is_trap) s += 1;
+        if (is_normal_spell && has_board_break && !has_search) s -= 2;
+        return s;
+    }
+    int s = 0;
+    if (is_handtrap) s += 5;
+    if (is_normal_spell && has_board_break) s += 4;
+    if (is_quick_spell && has_board_break) s += 3;
+    if (has_negate && !is_trap) s += 2;
+    if (has_search) s += 1;
+    if (is_trap && !is_handtrap) s -= 3;
+    return s;
 }
 
 class BufReader {
@@ -380,8 +418,8 @@ intptr_t CreateAndStartDuel(const DuelConfig& cfg) {
     set_script_reader(ScriptReaderCallback);
     set_message_handler(MessageHandlerCallback);
 
-    const DeckData& d0 = LoadYdkCached(cfg.deck0_path);
-    const DeckData& d1 = LoadYdkCached(cfg.deck1_path);
+    const DeckData& d0 = cfg.use_deck0_override ? cfg.deck0_override : LoadYdkCached(cfg.deck0_path);
+    const DeckData& d1 = cfg.use_deck1_override ? cfg.deck1_override : LoadYdkCached(cfg.deck1_path);
     if (d0.main.empty() || d1.main.empty()) {
         return 0;
     }
@@ -1533,6 +1571,84 @@ DuelResult DuelRunner::EvaluateAfterReplaySteps(
         forced_first_action_index, true, false, std::max<uint32_t>(1, max_post_prefix_steps));
     end_duel(sandbox);
     return r;
+}
+
+DeckData LoadYdkDeck(const std::string& path) {
+    return LoadYdkCached(path);
+}
+
+bool IsExtraDeckCard(const std::string& cdb_path, uint32_t code) {
+    if (!EnsureEnvLoaded(cdb_path, g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir)) {
+        return false;
+    }
+    auto it = g_env.cards.find(code);
+    if (it == g_env.cards.end()) {
+        return false;
+    }
+    constexpr uint32_t kExtraMask = TYPE_FUSION | TYPE_SYNCHRO | TYPE_XYZ | TYPE_LINK;
+    return (it->second.type & kExtraMask) != 0;
+}
+
+int ApplySideDeckSwap(
+    const DeckData& base_deck,
+    DeckData& out_deck,
+    bool going_first,
+    const std::string& cdb_path,
+    const CardIRDatabase* ir_db,
+    int max_swaps) {
+    out_deck = base_deck;
+    if (out_deck.side.empty() || max_swaps <= 0) {
+        return 0;
+    }
+    EnsureEnvLoaded(cdb_path, g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir);
+
+    auto swap_zone = [&](std::vector<uint32_t>& zone, bool is_extra, int budget) -> int {
+        int swaps = 0;
+        while (swaps < budget) {
+            int best_side_idx = -1;
+            int best_side_score = -1000;
+            for (size_t i = 0; i < out_deck.side.size(); ++i) {
+                const uint32_t scode = out_deck.side[i];
+                if (IsExtraDeckCard(cdb_path, scode) != is_extra) {
+                    continue;
+                }
+                const int sc = ScoreSideCardForTurn(scode, going_first, is_extra, ir_db);
+                if (sc > best_side_score) {
+                    best_side_score = sc;
+                    best_side_idx = static_cast<int>(i);
+                }
+            }
+            if (best_side_idx < 0) {
+                break;
+            }
+            int worst_zone_idx = -1;
+            int worst_zone_score = 1000;
+            for (size_t j = 0; j < zone.size(); ++j) {
+                const uint32_t zcode = zone[j];
+                if (zcode == out_deck.side[static_cast<size_t>(best_side_idx)]) {
+                    continue;
+                }
+                if (IsExtraDeckCard(cdb_path, zcode) != is_extra) {
+                    continue;
+                }
+                const int zc = ScoreSideCardForTurn(zcode, going_first, is_extra, ir_db);
+                if (zc < worst_zone_score) {
+                    worst_zone_score = zc;
+                    worst_zone_idx = static_cast<int>(j);
+                }
+            }
+            if (worst_zone_idx < 0 || best_side_score <= worst_zone_score) {
+                break;
+            }
+            std::swap(zone[static_cast<size_t>(worst_zone_idx)], out_deck.side[static_cast<size_t>(best_side_idx)]);
+            ++swaps;
+        }
+        return swaps;
+    };
+
+    const int main_swaps = swap_zone(out_deck.main, false, max_swaps);
+    const int extra_swaps = swap_zone(out_deck.extra, true, max_swaps - main_swaps);
+    return main_swaps + extra_swaps;
 }
 
 } // namespace ygo_ai

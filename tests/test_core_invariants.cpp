@@ -7,9 +7,11 @@
 #include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -362,6 +364,101 @@ void TestNeuralSearchFairView(const ygo_ai::CardIRDatabase& ir_db) {
 #endif
 }
 
+void TestSideDeckAndBo3Invariants(const ygo_ai::CardIRDatabase& ir_db) {
+    std::cout << "[TEST] test_side_deck_and_bo3_invariants\n";
+    // Build a temporary YDK with a valid 15-card !side (including extra & main staples)
+    const std::string base_path = "assets/decks/fire_king_modern_ht.ydk";
+    ygo_ai::DeckData base = ygo_ai::LoadYdkDeck(base_path);
+    Expect(!base.main.empty(), "base main deck non-empty");
+
+    // Populate a synthetic 15-card side deck with known main & extra cards from cards.cdb
+    const std::string cdb = "assets/cards.cdb";
+    std::vector<uint32_t> side_cards = {
+        41420027, // 神之宣告 (Counter Trap, going-first)
+        10045474, // 无限泡影 (Trap/handtrap)
+        14558127, // 灰流丽 (handtrap)
+        23434538, // 增殖的G (handtrap)
+        18144507, // 羽毛扫 (normal spell board break)
+        53129443, // 黑洞 (normal spell board break)
+        19613556, // 大风暴 (check if extra? No, spell)
+        27204311, // 原始生命态 尼比鲁 (handtrap)
+        94145021, // 锁鸟 (handtrap)
+        59438930, // 幽鬼兔 (handtrap)
+        73642296, // 屋敷童 (handtrap)
+        65681983, // 抹杀之指名者 (quick spell)
+        24224830, // 墓穴的指名者 (quick spell)
+        97268402, // 效遮 (handtrap)
+        48130397  // 超融合 (quick spell)
+    };
+    const std::filesystem::path tmp_ydk = std::filesystem::temp_directory_path() / "ygo_m8_side_test.ydk";
+    {
+        std::ofstream ofs(tmp_ydk);
+        ofs << "#main\n";
+        for (uint32_t c : base.main) ofs << c << "\n";
+        ofs << "#extra\n";
+        for (uint32_t c : base.extra) ofs << c << "\n";
+        ofs << "!side\n";
+        for (uint32_t c : side_cards) ofs << c << "\n";
+    }
+    const ygo_ai::DeckData parsed = ygo_ai::LoadYdkDeck(tmp_ydk.string());
+    std::error_code ec;
+    std::filesystem::remove(tmp_ydk, ec);
+
+    Expect(parsed.main.size() == base.main.size(), "parsed !side keeps main size");
+    Expect(parsed.extra.size() == base.extra.size(), "parsed !side keeps extra size");
+    Expect(parsed.side.size() == 15, "parsed !side has 15 cards");
+    Expect(ygo_ai::IsExtraDeckCard(cdb, 41420027) == false, "Solemn Judgment is not extra");
+    Expect(ygo_ai::IsExtraDeckCard(cdb, 86066372) == true, "Accesscode Talker is extra");
+
+    // Verify 1:1 zone-preserving swap invariant for both going first and going second
+    auto multiset_of = [](const ygo_ai::DeckData& d) {
+        std::vector<uint32_t> all;
+        all.insert(all.end(), d.main.begin(), d.main.end());
+        all.insert(all.end(), d.extra.begin(), d.extra.end());
+        all.insert(all.end(), d.side.begin(), d.side.end());
+        std::sort(all.begin(), all.end());
+        return all;
+    };
+    const auto base_all = multiset_of(parsed);
+
+    for (bool going_first : {true, false}) {
+        ygo_ai::DeckData swapped_deck;
+        const int swaps = ygo_ai::ApplySideDeckSwap(parsed, swapped_deck, going_first, cdb, &ir_db, 6);
+        Expect(swaps >= 0 && swaps <= 6, "side swaps within budget");
+        Expect(swapped_deck.main.size() == parsed.main.size(), "swap preserves main count");
+        Expect(swapped_deck.extra.size() == parsed.extra.size() && swapped_deck.extra.size() <= 15,
+               "swap preserves extra count <= 15");
+        Expect(swapped_deck.side.size() == parsed.side.size() && swapped_deck.side.size() <= 15,
+               "swap preserves side count <= 15");
+        Expect(multiset_of(swapped_deck) == base_all, "swap preserves exact card multiset");
+        for (uint32_t c : swapped_deck.main) {
+            Expect(!ygo_ai::IsExtraDeckCard(cdb, c), "no extra card leaked into main");
+        }
+        for (uint32_t c : swapped_deck.extra) {
+            Expect(ygo_ai::IsExtraDeckCard(cdb, c), "no main card leaked into extra");
+        }
+    }
+
+    // Verify memory deck override runs cleanly with FoW/retry/script invariants
+    ygo_ai::DeckData ovr0, ovr1;
+    ygo_ai::ApplySideDeckSwap(parsed, ovr0, true, cdb, &ir_db, 6);
+    ygo_ai::ApplySideDeckSwap(parsed, ovr1, false, cdb, &ir_db, 6);
+    ygo_ai::DuelConfig cfg;
+    cfg.cdb_path = cdb;
+    cfg.script_dir = "third_party/ygopro-scripts";
+    cfg.deck0_path = base_path;
+    cfg.deck1_path = base_path;
+    cfg.use_deck0_override = true;
+    cfg.deck0_override = ovr0;
+    cfg.use_deck1_override = true;
+    cfg.deck1_override = ovr1;
+    cfg.seed = 20261288;
+    const auto r = ygo_ai::DuelRunner(cfg).RunRandomMatch(&ir_db);
+    Expect(r.retry_count == 0, "override match retry_count == 0");
+    Expect(r.script_errors == 0, "override match script_errors == 0");
+    Expect(r.fog_of_war_violations == 0, "override match fog_of_war_violations == 0");
+}
+
 } // namespace
 
 int main() {
@@ -379,6 +476,7 @@ int main() {
     TestTensorEncoderInvariants(ir_db);
     TestOnnxAgentAndLoopBreak(ir_db);
     TestNeuralSearchFairView(ir_db);
+    TestSideDeckAndBo3Invariants(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";

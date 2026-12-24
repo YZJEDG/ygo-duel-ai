@@ -14,11 +14,21 @@ class CardIRDatabase;
 
 using DecisionCallback = std::function<void(const DecisionContext&, uint32_t)>;
 
+struct DeckData {
+    std::vector<uint32_t> main;
+    std::vector<uint32_t> extra;
+    std::vector<uint32_t> side;
+};
+
 struct DuelConfig {
     std::string cdb_path;
     std::string script_dir;
     std::string deck0_path;
     std::string deck1_path;
+    bool use_deck0_override = false;
+    DeckData deck0_override;
+    bool use_deck1_override = false;
+    DeckData deck1_override;
     uint32_t seed = 42;
     uint32_t max_turns = 200;
     uint32_t max_decisions = 5000;
@@ -27,6 +37,16 @@ struct DuelConfig {
     bool eval_belief = false;
     DecisionCallback on_decision;
 };
+
+DeckData LoadYdkDeck(const std::string& path);
+bool IsExtraDeckCard(const std::string& cdb_path, uint32_t code);
+int ApplySideDeckSwap(
+    const DeckData& base_deck,
+    DeckData& out_deck,
+    bool going_first,
+    const std::string& cdb_path,
+    const CardIRDatabase* ir_db,
+    int max_swaps = 6);
 
 struct BeliefEvalStats {
     double brier_sum = 0.0;

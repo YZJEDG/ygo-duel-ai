@@ -89,6 +89,10 @@ int main(int argc, char* argv[]) {
     std::string p1_onnx_model_path;
     float nn_temp = 0.0f;
     uint32_t search_dets = 4;
+    std::string match_format = "bo1";
+    bool p0_prefer_second = false;
+    bool p1_prefer_second = false;
+    bool enable_side = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -134,7 +138,20 @@ int main(int argc, char* argv[]) {
             nn_temp = std::stof(argv[++i]);
         } else if (arg == "--search-dets" && i + 1 < argc) {
             search_dets = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--match-format" && i + 1 < argc) {
+            match_format = argv[++i];
+        } else if (arg == "--p0-prefer-second") {
+            p0_prefer_second = true;
+        } else if (arg == "--p1-prefer-second") {
+            p1_prefer_second = true;
+        } else if (arg == "--enable-side") {
+            enable_side = true;
         }
+    }
+
+    if (match_format != "bo1" && match_format != "bo3") {
+        std::cerr << "[ygo-duel-ai] Invalid --match-format: " << match_format << " (expected bo1 or bo3)\n";
+        return 1;
     }
 
     const bool stdio_mode = (p0_kind == "stdio" || p1_kind == "stdio");
@@ -185,7 +202,11 @@ int main(int argc, char* argv[]) {
     int wins_seat[3] = {0, 0, 0}; // p0_seat, p1_seat, draw
     int agent_a_wins = 0;
     int agent_b_wins = 0;
+    int agent_a_match_wins = 0;
+    int agent_b_match_wins = 0;
+    int match_draws = 0;
     int total_games = 0;
+    nlohmann::json game_records = nlohmann::json::array();
     uint64_t total_turns = 0;
     uint64_t total_decisions = 0;
     uint64_t total_retries = 0;
@@ -231,13 +252,35 @@ int main(int argc, char* argv[]) {
         nlohmann::json tensor_json;
     };
 
-    auto run_one = [&](uint32_t seed, bool swapped) {
-        const bool is_identical_mirror = (deck0 == deck1) && (p0_kind == p1_kind) && (p0_model == p1_model);
+    const std::string cdb_path = "assets/cards.cdb";
+    const ygo_ai::DeckData base_deck_a = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck0) : ygo_ai::DeckData{};
+    const ygo_ai::DeckData base_deck_b = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck1) : ygo_ai::DeckData{};
+
+    auto run_one = [&](uint32_t seed,
+                       bool swapped,
+                       const ygo_ai::DeckData* deck_a_ovr,
+                       const ygo_ai::DeckData* deck_b_ovr,
+                       int match_idx,
+                       int game_idx,
+                       int side_swaps_a,
+                       int side_swaps_b) -> int {
+        const bool is_identical_mirror = (deck0 == deck1) && (p0_kind == p1_kind) && (p0_model == p1_model) &&
+                                         (!deck_a_ovr && !deck_b_ovr);
         ygo_ai::DuelConfig cfg;
-        cfg.cdb_path = "assets/cards.cdb";
+        cfg.cdb_path = cdb_path;
         cfg.script_dir = "third_party/ygopro-scripts";
         cfg.deck0_path = swapped ? deck1 : deck0;
         cfg.deck1_path = swapped ? deck0 : deck1;
+        const ygo_ai::DeckData* seat0_ovr = swapped ? deck_b_ovr : deck_a_ovr;
+        const ygo_ai::DeckData* seat1_ovr = swapped ? deck_a_ovr : deck_b_ovr;
+        if (seat0_ovr && !seat0_ovr->main.empty()) {
+            cfg.use_deck0_override = true;
+            cfg.deck0_override = *seat0_ovr;
+        }
+        if (seat1_ovr && !seat1_ovr->main.empty()) {
+            cfg.use_deck1_override = true;
+            cfg.deck1_override = *seat1_ovr;
+        }
         // Perturb shuffle seed only for identical mirror self-play swap-seats to prevent 100% duplicate trajectories
         cfg.seed = (swapped && is_identical_mirror) ? (seed ^ 0x7F4A7C15U) : seed;
         cfg.record_actions = need_record;
@@ -270,7 +313,10 @@ int main(int argc, char* argv[]) {
         ygo_ai::DuelRunner runner(cfg);
         const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
 
-        auto accumulate_agent_stats = [&](ygo_ai::IDecisionAgent* agent) {
+        uint64_t game_loop_breaks_a = 0;
+        uint64_t game_loop_breaks_b = 0;
+        auto accumulate_agent_stats = [&](ygo_ai::IDecisionAgent* agent, bool is_agent_a) {
+            uint64_t& lb_dst = is_agent_a ? game_loop_breaks_a : game_loop_breaks_b;
             if (auto* rs = dynamic_cast<ygo_ai::RolloutSearchAgent*>(agent)) {
                 total_search_calls += rs->SearchCalls();
                 total_rollouts += rs->RolloutsRun();
@@ -281,15 +327,17 @@ int main(int argc, char* argv[]) {
                 total_leaf_evals += ns->LeafEvals();
                 total_search_ms += ns->TotalSearchMs();
                 total_loop_breaks += ns->LoopBreaks();
+                lb_dst += ns->LoopBreaks();
             }
             if (auto* oa = dynamic_cast<ygo_ai::OnnxPolicyValueAgent*>(agent)) {
                 total_inferences += oa->InferencesRun();
                 total_infer_ms += oa->TotalInferMs();
                 total_loop_breaks += oa->LoopBreaks();
+                lb_dst += oa->LoopBreaks();
             }
         };
-        accumulate_agent_stats(p0.get());
-        accumulate_agent_stats(p1.get());
+        accumulate_agent_stats(p0.get(), !swapped);
+        accumulate_agent_stats(p1.get(), swapped);
 
         if (dataset_ofs.is_open() && (r.winner == 0 || r.winner == 1) && !match_samples.empty()) {
             const std::string match_key = std::to_string(seed) + ":" + (swapped ? "1" : "0") + ":" +
@@ -321,29 +369,49 @@ int main(int argc, char* argv[]) {
             dataset_samples_written += static_cast<uint64_t>(total_steps);
         }
 
-        if (auto* rs = dynamic_cast<ygo_ai::RolloutSearchAgent*>(p0.get())) {
-            total_search_calls += rs->SearchCalls();
-            total_rollouts += rs->RolloutsRun();
-            total_search_ms += rs->TotalSearchMs();
-        }
-        if (auto* rs = dynamic_cast<ygo_ai::RolloutSearchAgent*>(p1.get())) {
-            total_search_calls += rs->SearchCalls();
-            total_rollouts += rs->RolloutsRun();
-            total_search_ms += rs->TotalSearchMs();
-        }
-
+        int winner_agent = -1;
         ++total_games;
         if (r.winner == 0) {
             ++wins_seat[0];
-            if (swapped) ++agent_b_wins;
-            else ++agent_a_wins;
+            if (swapped) {
+                ++agent_b_wins;
+                winner_agent = 1;
+            } else {
+                ++agent_a_wins;
+                winner_agent = 0;
+            }
         } else if (r.winner == 1) {
             ++wins_seat[1];
-            if (swapped) ++agent_a_wins;
-            else ++agent_b_wins;
+            if (swapped) {
+                ++agent_a_wins;
+                winner_agent = 0;
+            } else {
+                ++agent_b_wins;
+                winner_agent = 1;
+            }
         } else {
             ++wins_seat[2];
         }
+
+        game_records.push_back({
+            {"match_idx", match_idx},
+            {"game_idx", game_idx},
+            {"seed", cfg.seed},
+            {"first_agent", swapped ? 1 : 0},
+            {"winner_agent", winner_agent},
+            {"turns", r.turns},
+            {"decisions", r.decisions},
+            {"t1_finish", r.turns <= 1},
+            {"t2_finish", r.turns <= 2},
+            {"side_swaps_a", side_swaps_a},
+            {"side_swaps_b", side_swaps_b},
+            {"script_errors", r.script_errors},
+            {"retry_count", r.retry_count},
+            {"fog_of_war_violations", r.fog_of_war_violations},
+            {"loop_breaks", game_loop_breaks_a + game_loop_breaks_b},
+            {"loop_breaks_a", game_loop_breaks_a},
+            {"loop_breaks_b", game_loop_breaks_b}
+        });
 
         total_turns += r.turns;
         total_decisions += r.decisions;
@@ -387,20 +455,74 @@ int main(int argc, char* argv[]) {
             };
             std::cout << end_msg.dump() << "\n" << std::flush;
         }
+        return winner_agent;
     };
 
     const auto t0 = std::chrono::steady_clock::now();
-    for (int m = 0; m < matches; ++m) {
-        const uint32_t seed = base_seed + static_cast<uint32_t>(m);
-        run_one(seed, false);
-        if (swap_seats) {
-            run_one(seed, true);
+    if (match_format == "bo1") {
+        for (int m = 0; m < matches; ++m) {
+            const uint32_t seed = base_seed + static_cast<uint32_t>(m);
+            run_one(seed, false, nullptr, nullptr, m, 0, 0, 0);
+            if (swap_seats) {
+                run_one(seed, true, nullptr, nullptr, m, 1, 0, 0);
+            }
+        }
+        agent_a_match_wins = agent_a_wins;
+        agent_b_match_wins = agent_b_wins;
+        match_draws = wins_seat[2];
+    } else {
+        int match_counter = 0;
+        const int rps_loops = swap_seats ? 2 : 1;
+        for (int m = 0; m < matches; ++m) {
+            const uint32_t mseed = base_seed + static_cast<uint32_t>(m);
+            for (int rf = 0; rf < rps_loops; ++rf) {
+                int games_won_a = 0;
+                int games_won_b = 0;
+                bool a_wins_rps = (((mseed ^ 0x517CC1B7U) & 1U) == 0U);
+                if (rf == 1) a_wins_rps = !a_wins_rps;
+                bool a_first = a_wins_rps ? !p0_prefer_second : p1_prefer_second;
+                ygo_ai::DeckData cur_a;
+                ygo_ai::DeckData cur_b;
+                for (int g = 0; g < 5 && games_won_a < 2 && games_won_b < 2; ++g) {
+                    int swaps_a = 0;
+                    int swaps_b = 0;
+                    const ygo_ai::DeckData* ovr_a = nullptr;
+                    const ygo_ai::DeckData* ovr_b = nullptr;
+                    if (g >= 1 && enable_side) {
+                        swaps_a = ygo_ai::ApplySideDeckSwap(base_deck_a, cur_a, a_first, cdb_path, ir_loaded ? &ir_db : nullptr);
+                        swaps_b = ygo_ai::ApplySideDeckSwap(base_deck_b, cur_b, !a_first, cdb_path, ir_loaded ? &ir_db : nullptr);
+                        if (!cur_a.main.empty()) ovr_a = &cur_a;
+                        if (!cur_b.main.empty()) ovr_b = &cur_b;
+                    }
+                    const uint32_t game_seed = mseed ^ (0x9E3779B9U * static_cast<uint32_t>(g + 1));
+                    const int w = run_one(game_seed, !a_first, ovr_a, ovr_b, match_counter, g, swaps_a, swaps_b);
+                    if (w == 0) {
+                        ++games_won_a;
+                        // Loser (Agent B) chooses turn order for next game
+                        a_first = p1_prefer_second;
+                    } else if (w == 1) {
+                        ++games_won_b;
+                        // Loser (Agent A) chooses turn order for next game
+                        a_first = !p0_prefer_second;
+                    }
+                }
+                if (games_won_a >= 2 || games_won_a > games_won_b) {
+                    ++agent_a_match_wins;
+                } else if (games_won_b >= 2 || games_won_b > games_won_a) {
+                    ++agent_b_match_wins;
+                } else {
+                    ++match_draws;
+                }
+                ++match_counter;
+            }
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    const int total_matches = agent_a_match_wins + agent_b_match_wins + match_draws;
 
     nlohmann::json out = {
+        {"match_format", match_format},
         {"matches", matches},
         {"swap_seats", swap_seats},
         {"pairs", swap_seats ? matches : 0},
@@ -417,6 +539,11 @@ int main(int argc, char* argv[]) {
         {"agent_b_wins", agent_b_wins},
         {"agent_a_win_rate", total_games > 0 ? static_cast<double>(agent_a_wins) / total_games : 0.0},
         {"agent_b_win_rate", total_games > 0 ? static_cast<double>(agent_b_wins) / total_games : 0.0},
+        {"agent_a_match_wins", agent_a_match_wins},
+        {"agent_b_match_wins", agent_b_match_wins},
+        {"match_draws", match_draws},
+        {"agent_a_match_win_rate", total_matches > 0 ? static_cast<double>(agent_a_match_wins) / total_matches : 0.0},
+        {"game_records", std::move(game_records)},
         {"avg_turns", total_games > 0 ? static_cast<double>(total_turns) / total_games : 0.0},
         {"avg_decisions", total_games > 0 ? static_cast<double>(total_decisions) / total_games : 0.0},
         {"elapsed_ms", elapsed_ms},
