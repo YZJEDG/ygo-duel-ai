@@ -24,6 +24,7 @@ struct DeckData {
 struct DuelConfig {
     std::string cdb_path;
     std::string script_dir;
+    std::string extra_script_dir;
     std::string deck0_path;
     std::string deck1_path;
     bool use_deck0_override = false;

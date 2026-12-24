@@ -12,6 +12,7 @@ struct TcpHostConfig {
     uint16_t port = 0;
     std::string cdb_path = "assets/cards.cdb";
     std::string script_dir = "third_party/ygopro-scripts";
+    std::string extra_script_dir;
     std::string deck0_path;
     std::string deck1_path;
     std::string p1_agent_kind = "ir_heuristic";

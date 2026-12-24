@@ -31,6 +31,7 @@ struct CoreEnv {
     std::unordered_map<std::string, DeckData> deck_cache;
     std::unordered_map<std::string, std::vector<uint8_t>> script_cache;
     std::string script_dir;
+    std::string extra_script_dir;
     uint32_t script_errors = 0;
     std::string loaded_cdb;
 };
@@ -62,8 +63,7 @@ uint8_t* ScriptReaderCallback(const char* script_name, int* len) {
     } else if (rel.rfind("./", 0) == 0) {
         rel = rel.substr(2);
     }
-    std::string full_path = g_env.script_dir + "/" + rel;
-    auto it = g_env.script_cache.find(full_path);
+    auto it = g_env.script_cache.find(rel);
     if (it != g_env.script_cache.end()) {
         if (it->second.empty()) {
             *len = 0;
@@ -72,22 +72,31 @@ uint8_t* ScriptReaderCallback(const char* script_name, int* len) {
         *len = static_cast<int>(it->second.size());
         return it->second.data();
     }
-    std::ifstream ifs(full_path, std::ios::binary | std::ios::ate);
-    if (!ifs.is_open()) {
-        g_env.script_cache.emplace(full_path, std::vector<uint8_t>{});
+    auto try_read = [&](const std::string& base_dir, std::vector<uint8_t>& out_buf) -> bool {
+        if (base_dir.empty()) {
+            return false;
+        }
+        const std::string full_path = base_dir + "/" + rel;
+        std::ifstream ifs(full_path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            return false;
+        }
+        const auto size = ifs.tellg();
+        if (size <= 0) {
+            return false;
+        }
+        out_buf.resize(static_cast<size_t>(size));
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(out_buf.data()), size);
+        return true;
+    };
+    std::vector<uint8_t> buf;
+    if (!try_read(g_env.extra_script_dir, buf) && !try_read(g_env.script_dir, buf)) {
+        g_env.script_cache.emplace(rel, std::vector<uint8_t>{});
         *len = 0;
         return nullptr;
     }
-    auto size = ifs.tellg();
-    if (size <= 0) {
-        g_env.script_cache.emplace(full_path, std::vector<uint8_t>{});
-        *len = 0;
-        return nullptr;
-    }
-    std::vector<uint8_t> buf(static_cast<size_t>(size));
-    ifs.seekg(0, std::ios::beg);
-    ifs.read(reinterpret_cast<char*>(buf.data()), size);
-    auto [ins_it, _] = g_env.script_cache.emplace(full_path, std::move(buf));
+    auto [ins_it, _] = g_env.script_cache.emplace(rel, std::move(buf));
     *len = static_cast<int>(ins_it->second.size());
     return ins_it->second.data();
 }
@@ -101,8 +110,12 @@ uint32_t MessageHandlerCallback(intptr_t pduel, uint32_t msg_type) {
     return 0;
 }
 
-bool EnsureEnvLoaded(const std::string& cdb_path, const std::string& script_dir) {
-    g_env.script_dir = script_dir;
+bool EnsureEnvLoaded(const std::string& cdb_path, const std::string& script_dir, const std::string& extra_script_dir = "") {
+    if (g_env.script_dir != script_dir || g_env.extra_script_dir != extra_script_dir) {
+        g_env.script_cache.clear();
+        g_env.script_dir = script_dir;
+        g_env.extra_script_dir = extra_script_dir;
+    }
     if (g_env.loaded_cdb == cdb_path && !g_env.cards.empty()) {
         return true;
     }
@@ -427,7 +440,7 @@ void EvaluateBeliefSideChannel(intptr_t pduel,
 }
 
 intptr_t CreateAndStartDuel(const DuelConfig& cfg) {
-    if (!EnsureEnvLoaded(cfg.cdb_path, cfg.script_dir)) {
+    if (!EnsureEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir)) {
         return 0;
     }
     set_card_reader(CardReaderCallback);
@@ -1908,7 +1921,7 @@ std::vector<LegalAction> BuildSelectPlaceActions(
 }
 
 bool IsExtraDeckCard(const std::string& cdb_path, uint32_t code) {
-    if (!EnsureEnvLoaded(cdb_path, g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir)) {
+    if (!EnsureEnvLoaded(cdb_path, g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir, g_env.extra_script_dir)) {
         return false;
     }
     auto it = g_env.cards.find(code);
@@ -1930,7 +1943,7 @@ int ApplySideDeckSwap(
     if (out_deck.side.empty() || max_swaps <= 0) {
         return 0;
     }
-    EnsureEnvLoaded(cdb_path, g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir);
+    EnsureEnvLoaded(cdb_path, g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir, g_env.extra_script_dir);
 
     auto swap_zone = [&](std::vector<uint32_t>& zone, bool is_extra, int budget) -> int {
         int swaps = 0;

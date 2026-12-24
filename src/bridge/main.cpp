@@ -269,7 +269,9 @@ nlohmann::json EvaluateSingleAdviceJson(
     const std::string& model_path,
     const std::string& agent_mode,
     const ygo_ai::CardIRDatabase* ir_db,
-    uint32_t default_top_k) {
+    uint32_t default_top_k,
+    const std::string& cdb_path = "assets/cards.cdb",
+    const std::string& extra_script_dir = "") {
     const uint32_t eff_top_k = std::max<uint32_t>(1U, req.value("top_k", default_top_k));
     ygo_ai::DecisionContext ctx;
     std::vector<ygo_ai::PublicHistoryEvent> pub_hist;
@@ -278,8 +280,9 @@ nlohmann::json EvaluateSingleAdviceJson(
 
     if (req.value("mode", "") == "sample_duel") {
         ygo_ai::DuelConfig cfg;
-        cfg.cdb_path = "assets/cards.cdb";
+        cfg.cdb_path = cdb_path;
         cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.extra_script_dir = extra_script_dir;
         cfg.deck0_path = req.value("deck0", std::string("assets/decks/fire_king_modern_ht.ydk"));
         cfg.deck1_path = req.value("deck1", std::string("assets/decks/fire_king_modern_ht.ydk"));
         cfg.seed = req.value("seed", 42U);
@@ -414,7 +417,9 @@ int RunAdviseJsonMode(
     uint32_t top_k,
     uint32_t search_budget,
     double search_max_ms,
-    const ygo_ai::CardIRDatabase* ir_db) {
+    const ygo_ai::CardIRDatabase* ir_db,
+    const std::string& cdb_path = "assets/cards.cdb",
+    const std::string& extra_script_dir = "") {
     std::string raw_text;
     if (input_spec == "-") {
         std::ostringstream oss;
@@ -458,7 +463,7 @@ int RunAdviseJsonMode(
     }
 
     const nlohmann::json out = EvaluateSingleAdviceJson(
-        req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k);
+        req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k, cdb_path, extra_script_dir);
     std::cout << out.dump(2) << "\n";
     return out.value("ok", false) ? 0 : 1;
 }
@@ -469,7 +474,9 @@ int RunAdviseStdioMode(
     uint32_t top_k,
     uint32_t search_budget,
     double search_max_ms,
-    const ygo_ai::CardIRDatabase* ir_db) {
+    const ygo_ai::CardIRDatabase* ir_db,
+    const std::string& cdb_path = "assets/cards.cdb",
+    const std::string& extra_script_dir = "") {
     const std::string model_path = model_path_in.empty() ? std::string(kDefaultAdviseModelPath) : model_path_in;
     auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
     std::string oerr;
@@ -503,7 +510,7 @@ int RunAdviseStdioMode(
                 break;
             }
             const nlohmann::json out = EvaluateSingleAdviceJson(
-                req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k);
+                req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k, cdb_path, extra_script_dir);
             std::cout << out.dump() << "\n" << std::flush;
         } catch (const std::exception& e) {
             std::cout << nlohmann::json({{"ok", false}, {"error", std::string("advise-stdio error: ") + e.what()}}).dump()
@@ -517,7 +524,9 @@ int RunAnalyzeYrpJsonMode(
     const std::string& json_path,
     const std::string& model_path_in,
     double blunder_threshold_in,
-    const ygo_ai::CardIRDatabase* ir_db) {
+    const ygo_ai::CardIRDatabase* ir_db,
+    const std::string& cdb_path = "assets/cards.cdb",
+    const std::string& extra_script_dir = "") {
     std::ifstream ifs(json_path);
     if (!ifs.is_open()) {
         std::cout << nlohmann::json({{"ok", false}, {"error", "Cannot open yrp json: " + json_path}}).dump(2) << "\n";
@@ -542,8 +551,9 @@ int RunAnalyzeYrpJsonMode(
     const double blunder_thresh = blunder_threshold_in > 0.0 ? -blunder_threshold_in : blunder_threshold_in;
 
     ygo_ai::DuelConfig cfg;
-    cfg.cdb_path = "assets/cards.cdb";
+    cfg.cdb_path = cdb_path;
     cfg.script_dir = "third_party/ygopro-scripts";
+    cfg.extra_script_dir = extra_script_dir;
     cfg.seed = doc.value("seed", 42U);
     cfg.start_lp = doc.value("start_lp", 8000U);
     cfg.start_hand = doc.value("start_hand", 5U);
@@ -702,6 +712,8 @@ int main(int argc, char* argv[]) {
     std::string deck0 = "assets/decks/test_vanilla_p0.ydk";
     std::string deck1 = "assets/decks/test_vanilla_p1.ydk";
     std::string ir_path = "data/card_ir/cards_ir.json";
+    std::string cdb_path = "assets/cards.cdb";
+    std::string extra_script_dir;
     std::string p0_kind = "random";
     std::string p1_kind = "random";
     uint32_t rollout_k = 4;
@@ -745,8 +757,12 @@ int main(int argc, char* argv[]) {
             deck0 = argv[++i];
         } else if (arg == "--deck1" && i + 1 < argc) {
             deck1 = argv[++i];
-        } else if (arg == "--ir-path" && i + 1 < argc) {
+        } else if ((arg == "--ir-path" || arg == "--card-ir") && i + 1 < argc) {
             ir_path = argv[++i];
+        } else if (arg == "--cdb" && i + 1 < argc) {
+            cdb_path = argv[++i];
+        } else if (arg == "--extra-script-dir" && i + 1 < argc) {
+            extra_script_dir = argv[++i];
         } else if (arg == "--p0-agent" && i + 1 < argc) {
             p0_kind = argv[++i];
         } else if (arg == "--p1-agent" && i + 1 < argc) {
@@ -833,12 +849,16 @@ int main(int argc, char* argv[]) {
                 top_k,
                 search_budget,
                 search_max_ms,
-                ir_ok_cmd ? &ir_db_cmd : nullptr);
+                ir_ok_cmd ? &ir_db_cmd : nullptr,
+                cdb_path,
+                extra_script_dir);
         }
         if (tcp_host_port > 0) {
             ygo_ai::TcpHostConfig hcfg;
             hcfg.bind_addr = tcp_host_bind;
             hcfg.port = static_cast<uint16_t>(tcp_host_port);
+            hcfg.cdb_path = cdb_path;
+            hcfg.extra_script_dir = extra_script_dir;
             hcfg.deck0_path = deck0;
             hcfg.deck1_path = deck1;
             hcfg.p1_agent_kind = (p1_kind == "random" || p1_kind == "onnx_pv" || p1_kind == "ir_heuristic")
@@ -859,13 +879,17 @@ int main(int argc, char* argv[]) {
                 top_k,
                 search_budget,
                 search_max_ms,
-                ir_ok_cmd ? &ir_db_cmd : nullptr);
+                ir_ok_cmd ? &ir_db_cmd : nullptr,
+                cdb_path,
+                extra_script_dir);
         }
         return RunAnalyzeYrpJsonMode(
             analyze_yrp_json_path,
             eff_model,
             blunder_threshold,
-            ir_ok_cmd ? &ir_db_cmd : nullptr);
+            ir_ok_cmd ? &ir_db_cmd : nullptr,
+            cdb_path,
+            extra_script_dir);
     }
 
     const bool stdio_mode = (p0_kind == "stdio" || p1_kind == "stdio");
@@ -969,7 +993,6 @@ int main(int argc, char* argv[]) {
         nlohmann::json tensor_json;
     };
 
-    const std::string cdb_path = "assets/cards.cdb";
     const ygo_ai::DeckData base_deck_a = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck0) : ygo_ai::DeckData{};
     const ygo_ai::DeckData base_deck_b = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck1) : ygo_ai::DeckData{};
 
@@ -986,6 +1009,7 @@ int main(int argc, char* argv[]) {
         ygo_ai::DuelConfig cfg;
         cfg.cdb_path = cdb_path;
         cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.extra_script_dir = extra_script_dir;
         cfg.deck0_path = swapped ? deck1 : deck0;
         cfg.deck1_path = swapped ? deck0 : deck1;
         const ygo_ai::DeckData* seat0_ovr = swapped ? deck_b_ovr : deck_a_ovr;

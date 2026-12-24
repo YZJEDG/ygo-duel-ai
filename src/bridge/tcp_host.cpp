@@ -84,6 +84,7 @@ struct HostCoreEnv {
     std::unordered_map<uint32_t, card_data> cards;
     std::unordered_map<std::string, std::vector<uint8_t>> script_cache;
     std::string script_dir;
+    std::string extra_script_dir;
     uint32_t script_errors = 0;
     std::string loaded_cdb;
 };
@@ -115,8 +116,7 @@ uint8_t* HostScriptReader(const char* script_name, int* len) {
     } else if (rel.rfind("./", 0) == 0) {
         rel = rel.substr(2);
     }
-    const std::string full_path = g_host_env.script_dir + "/" + rel;
-    auto it = g_host_env.script_cache.find(full_path);
+    auto it = g_host_env.script_cache.find(rel);
     if (it != g_host_env.script_cache.end()) {
         if (it->second.empty()) {
             *len = 0;
@@ -125,22 +125,31 @@ uint8_t* HostScriptReader(const char* script_name, int* len) {
         *len = static_cast<int>(it->second.size());
         return it->second.data();
     }
-    std::ifstream ifs(full_path, std::ios::binary | std::ios::ate);
-    if (!ifs.is_open()) {
-        g_host_env.script_cache.emplace(full_path, std::vector<uint8_t>{});
+    auto try_read = [&](const std::string& base_dir, std::vector<uint8_t>& out_buf) -> bool {
+        if (base_dir.empty()) {
+            return false;
+        }
+        const std::string full_path = base_dir + "/" + rel;
+        std::ifstream ifs(full_path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            return false;
+        }
+        const auto size = ifs.tellg();
+        if (size <= 0) {
+            return false;
+        }
+        out_buf.resize(static_cast<size_t>(size));
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(out_buf.data()), size);
+        return true;
+    };
+    std::vector<uint8_t> buf;
+    if (!try_read(g_host_env.extra_script_dir, buf) && !try_read(g_host_env.script_dir, buf)) {
+        g_host_env.script_cache.emplace(rel, std::vector<uint8_t>{});
         *len = 0;
         return nullptr;
     }
-    const auto size = ifs.tellg();
-    if (size <= 0) {
-        g_host_env.script_cache.emplace(full_path, std::vector<uint8_t>{});
-        *len = 0;
-        return nullptr;
-    }
-    std::vector<uint8_t> buf(static_cast<size_t>(size));
-    ifs.seekg(0, std::ios::beg);
-    ifs.read(reinterpret_cast<char*>(buf.data()), size);
-    auto [ins_it, _] = g_host_env.script_cache.emplace(full_path, std::move(buf));
+    auto [ins_it, _] = g_host_env.script_cache.emplace(rel, std::move(buf));
     *len = static_cast<int>(ins_it->second.size());
     return ins_it->second.data();
 }
@@ -154,8 +163,12 @@ uint32_t HostMessageHandler(intptr_t pduel, uint32_t msg_type) {
     return 0;
 }
 
-bool EnsureHostEnvLoaded(const std::string& cdb_path, const std::string& script_dir) {
-    g_host_env.script_dir = script_dir;
+bool EnsureHostEnvLoaded(const std::string& cdb_path, const std::string& script_dir, const std::string& extra_script_dir = "") {
+    if (g_host_env.script_dir != script_dir || g_host_env.extra_script_dir != extra_script_dir) {
+        g_host_env.script_cache.clear();
+        g_host_env.script_dir = script_dir;
+        g_host_env.extra_script_dir = extra_script_dir;
+    }
     if (g_host_env.loaded_cdb == cdb_path && !g_host_env.cards.empty()) {
         return true;
     }
@@ -669,7 +682,7 @@ std::unique_ptr<IDecisionAgent> CreateHostAgent(
 
 int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (!EnsureHostEnvLoaded(cfg.cdb_path, cfg.script_dir)) {
+    if (!EnsureHostEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir)) {
         std::cout << nlohmann::json({{"ok", false}, {"error", "Failed to load CDB: " + cfg.cdb_path}}).dump() << "\n";
         return 1;
     }

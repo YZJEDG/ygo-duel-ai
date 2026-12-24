@@ -25,6 +25,10 @@ data/selfplay/
 data/deck_stats/
 data/eval/
 data/runs/
+data/replays/
+data/cache/
+data/diy_expansions/
+data/tui_last_config.json
 
 # Python environment
 .venv/

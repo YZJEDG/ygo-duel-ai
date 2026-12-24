@@ -19,6 +19,8 @@ import argparse
 import bisect
 import itertools
 import json
+import queue
+import re
 import secrets
 import socket
 import sqlite3
@@ -41,7 +43,9 @@ CTOS_PLAYER_INFO = 0x10
 CTOS_JOIN_GAME = 0x12
 CTOS_TIME_CONFIRM = 0x15
 CTOS_CHAT = 0x16
+CTOS_HS_TODUELIST = 0x20
 CTOS_HS_READY = 0x22
+CTOS_HS_NOTREADY = 0x23
 CTOS_HS_TOOBSERVER = 0x24
 CTOS_HS_START = 0x25
 
@@ -200,7 +204,24 @@ HAND_CHOICE_MAP = {"rock": 1, "scissors": 2, "paper": 3}
 DEFAULT_CLIENT_VERSION = 0x1360
 DEFAULT_MODEL_PATH = "data/selfplay/m95_teacher_4m/models/champion.onnx"
 DEFAULT_CDB_PATH = "assets/cards.cdb"
+EXPANSION_MANIFEST_PATH = Path("data/cache/expansions/manifest.json")
 STAPLE_ANNOUNCE_CODES = (14558127, 23434538, 10045474, 89631139, 46986414, 24224830, 65681983, 73642296)
+
+
+def resolve_expansion_defaults() -> Tuple[str, str, str]:
+    """Return (cdb_path, card_ir_path, extra_script_dir) from expansion cache manifest if valid."""
+    if EXPANSION_MANIFEST_PATH.is_file():
+        try:
+            m = json.loads(EXPANSION_MANIFEST_PATH.read_text(encoding="utf-8"))
+            if isinstance(m, dict) and m.get("has_expansions") is True:
+                cdb_s = str(m.get("active_cdb", "") or "")
+                ir_s = str(m.get("active_card_ir", "") or "")
+                scr_s = str(m.get("extra_script_dir", "") or "")
+                if cdb_s and ir_s and scr_s and Path(cdb_s).is_file() and Path(ir_s).is_file() and Path(scr_s).is_dir():
+                    return cdb_s, ir_s, scr_s
+        except Exception:
+            pass
+    return DEFAULT_CDB_PATH, "", ""
 
 
 def parse_version_int(value: str) -> int:
@@ -256,6 +277,53 @@ def recv_frame(sock: socket.socket) -> Tuple[int, bytes]:
         raise ValueError(f"Invalid frame length: {length}")
     body = _recv_exact(sock, length)
     return body[0], body[1:]
+
+
+def _recv_frame_poll(sock: socket.socket, poll_s: float = 0.2, read_timeout_s: float = 30.0) -> Optional[Tuple[int, bytes]]:
+    """Wait up to poll_s for the first header byte; once started, finish reading the full frame."""
+    sock.settimeout(poll_s)
+    try:
+        first = sock.recv(1)
+    except socket.timeout:
+        return None
+    if not first:
+        raise ConnectionError("Socket closed while reading frame")
+    sock.settimeout(max(5.0, read_timeout_s))
+    second = _recv_exact(sock, 1)
+    (length,) = struct.unpack("<H", first + second)
+    if length < 1:
+        raise ValueError(f"Invalid frame length: {length}")
+    body = _recv_exact(sock, length)
+    return body[0], body[1:]
+
+
+def _sanitize_filename_stem(text: str, fallback: str = "session") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", (text or "").strip()).strip("._")
+    return cleaned[:48] if cleaned else fallback
+
+
+def _start_stdin_control_reader(cmd_queue: "queue.Queue[Dict[str, Any]]") -> threading.Thread:
+    def _reader() -> None:
+        while True:
+            try:
+                line = sys.stdin.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    cmd_queue.put(obj)
+            except Exception:
+                continue
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    return t
 
 
 def _pack_utf16_fixed(text: str, byte_len: int = 40) -> bytes:
@@ -1019,18 +1087,27 @@ def parse_game_msg_decision(
         actions = []
         raw_responses = []
 
-        def _add_b(cat: str, code: int, desc: int, loc: int, seq: int, resp_i: int) -> None:
-            actions.append(
-                {
-                    "action_id": len(actions),
-                    "category": cat,
-                    "card_code": int(code),
-                    "desc_id": int(desc),
-                    "location": int(loc),
-                    "sequence": int(seq),
-                    "raw_responsei": int(resp_i),
-                }
-            )
+        def _add_b(
+            cat: str,
+            code: int,
+            desc: int,
+            loc: int,
+            seq: int,
+            resp_i: int,
+            can_direct: Optional[bool] = None,
+        ) -> None:
+            entry: Dict[str, Any] = {
+                "action_id": len(actions),
+                "category": cat,
+                "card_code": int(code),
+                "desc_id": int(desc),
+                "location": int(loc),
+                "sequence": int(seq),
+                "raw_responsei": int(resp_i),
+            }
+            if can_direct is not None:
+                entry["can_direct"] = bool(can_direct)
+            actions.append(entry)
             raw_responses.append(struct.pack("<I", resp_i & 0xFFFFFFFF))
 
         act_cnt = r.read_u8() if r.remaining() >= 1 else 0
@@ -1053,7 +1130,7 @@ def parse_game_msg_decision(
             loc = r.read_u8()
             seq = r.read_u8()
             _direct = r.read_u8()
-            _add_b("attack", code, 0, loc, seq, (i << 16) | 1)
+            _add_b("attack", code, 0, loc, seq, (i << 16) | 1, can_direct=bool(_direct))
 
         to_m2 = r.read_u8() if r.remaining() >= 1 else 0
         to_ep = r.read_u8() if r.remaining() >= 1 else 0
@@ -1618,10 +1695,16 @@ class HarnessAdvisor:
         harness_path: str = "build/headless_harness.exe",
         model_path: str = DEFAULT_MODEL_PATH,
         top_k: int = 3,
+        cdb_path: str = "",
+        extra_script_dir: str = "",
+        card_ir: str = "",
     ) -> None:
         self.harness_path = Path(harness_path)
         self.model_path = Path(model_path) if model_path else Path(DEFAULT_MODEL_PATH)
         self.top_k = max(1, int(top_k))
+        self.cdb_path = cdb_path
+        self.extra_script_dir = extra_script_dir
+        self.card_ir = card_ir
         self._proc: Optional[subprocess.Popen[str]] = None
         self.latencies_ms: List[float] = []
         self.restarts: int = 0
@@ -1631,13 +1714,20 @@ class HarnessAdvisor:
             return False
         if self._proc is not None and self._proc.poll() is None:
             return True
+        cmd = [
+            str(self.harness_path),
+            "--advise-stdio",
+            "--p0-onnx-model", str(self.model_path),
+            "--top-k", str(self.top_k),
+        ]
+        if self.cdb_path:
+            cmd += ["--cdb", self.cdb_path]
+        if self.extra_script_dir:
+            cmd += ["--extra-script-dir", self.extra_script_dir]
+        if self.card_ir:
+            cmd += ["--card-ir", self.card_ir]
         self._proc = subprocess.Popen(
-            [
-                str(self.harness_path),
-                "--advise-stdio",
-                "--p0-onnx-model", str(self.model_path),
-                "--top-k", str(self.top_k),
-            ],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -1783,6 +1873,141 @@ def _enrich_candidate_names(advice: Dict[str, Any], card_names: Dict[int, str]) 
             c["card_name"] = card_names.get(code, str(code))
 
 
+def _is_valid_stat(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0
+
+
+def apply_battle_guard(
+    board: FoWBoardState,
+    decision: Dict[str, Any],
+    advice: Dict[str, Any],
+    card_names: Optional[Dict[int, str]] = None,
+    enabled: bool = True,
+) -> Dict[str, Any]:
+    """Inference-side, strictly FoW-safe BattleCmd anti-suicide guard.
+
+    Never reads opponent face-down/hand/deck stats. Only intercepts when the model
+    recommends a non-direct attack that cannot destroy/crash any face-up opponent
+    monster and cannot meaningfully probe a face-down monster, while to_m2/to_ep is legal.
+    """
+    if not enabled or not isinstance(advice, dict):
+        return advice
+    if decision.get("decision_type") != "BattleCmd":
+        return advice
+
+    legal = decision.get("legal_actions", [])
+    if not isinstance(legal, list) or not legal:
+        return advice
+
+    exit_act: Optional[Dict[str, Any]] = None
+    for cat in ("to_m2", "to_ep"):
+        for act in legal:
+            if isinstance(act, dict) and act.get("category") == cat:
+                exit_act = act
+                break
+        if exit_act is not None:
+            break
+    if exit_act is None:
+        return advice
+
+    rec_id = int(advice.get("recommended_action_id", 0))
+    rec_act: Optional[Dict[str, Any]] = None
+    for act in legal:
+        if isinstance(act, dict) and int(act.get("action_id", -1)) == rec_id:
+            rec_act = act
+            break
+    if rec_act is None or rec_act.get("category") != "attack":
+        return advice
+
+    # Allow direct attacks (and defensively allow if can_direct metadata is absent)
+    if "can_direct" not in rec_act or bool(rec_act["can_direct"]):
+        return advice
+
+    player = int(decision.get("player", board.perspective_player)) & 1
+    opp = 1 - player
+    atk_loc = int(rec_act.get("location", LOCATION_MZONE))
+    atk_seq = int(rec_act.get("sequence", 0))
+    attacker = board.zones.get((player, atk_loc, atk_seq))
+    if not isinstance(attacker, dict) or bool(attacker.get("is_masked", False)):
+        return advice
+    raw_atk = attacker.get("attack")
+    if not _is_valid_stat(raw_atk):
+        return advice
+    attacker_atk = int(raw_atk)
+
+    # Strictly FoW-safe opponent board scan (only face-up public ATK/DEF + facedown count)
+    opp_faceup_atk: List[int] = []
+    opp_faceup_def: List[int] = []
+    opp_facedown_count = 0
+    for (con, loc, _seq), card in board.zones.items():
+        if con != opp or loc != LOCATION_MZONE or not isinstance(card, dict):
+            continue
+        pos = int(card.get("position", 0))
+        if bool(card.get("is_masked", False)) or (pos & POS_FACEDOWN) != 0:
+            opp_facedown_count += 1
+            continue
+        if (pos & POS_FACEUP_ATTACK) != 0:
+            v = card.get("attack")
+            if not _is_valid_stat(v):
+                return advice
+            opp_faceup_atk.append(int(v))
+        elif (pos & POS_FACEUP_DEFENSE) != 0:
+            v = card.get("defense")
+            if not _is_valid_stat(v):
+                return advice
+            opp_faceup_def.append(int(v))
+        else:
+            return advice
+
+    if not opp_faceup_atk and not opp_faceup_def:
+        return advice
+
+    # Allow conditions (never falsely veto)
+    if any(attacker_atk >= oa for oa in opp_faceup_atk):
+        return advice
+    if any(attacker_atk > od for od in opp_faceup_def):
+        return advice
+    if opp_facedown_count > 0 and attacker_atk > 0:
+        return advice
+
+    atk_code = int(rec_act.get("card_code", attacker.get("code", 0)) or 0)
+    atk_name = ""
+    if card_names and atk_code:
+        atk_name = card_names.get(atk_code, "")
+    atk_label = f"{atk_name}({atk_code})" if atk_name else (str(atk_code) if atk_code else f"slot{atk_seq}")
+    thresholds: List[str] = []
+    min_opp_atk: Optional[int] = min(opp_faceup_atk) if opp_faceup_atk else None
+    min_opp_def: Optional[int] = min(opp_faceup_def) if opp_faceup_def else None
+    if min_opp_atk is not None:
+        thresholds.append(f"opp_min_atk={min_opp_atk}")
+    if min_opp_def is not None:
+        thresholds.append(f"opp_min_def={min_opp_def}")
+    if opp_facedown_count > 0:
+        thresholds.append(f"opp_facedown={opp_facedown_count}")
+    exit_cat = str(exit_act.get("category", "to_m2"))
+    reason = (
+        f"veto attack {atk_label} ATK={attacker_atk} vs [{', '.join(thresholds)}] "
+        f"-> {exit_cat}"
+    )
+
+    patched = dict(advice)
+    patched["recommended_action_id"] = int(exit_act["action_id"])
+    patched["battle_guard_veto"] = reason
+    patched["battle_guard_meta"] = {
+        "original_action_id": rec_id,
+        "original_card_code": atk_code,
+        "original_card_name": atk_name,
+        "attacker_atk": attacker_atk,
+        "min_opp_atk": min_opp_atk,
+        "min_opp_def": min_opp_def,
+        "opp_faceup_count": len(opp_faceup_atk) + len(opp_faceup_def),
+        "opp_facedown_count": opp_facedown_count,
+        "redirected_action_id": int(exit_act["action_id"]),
+        "redirected_category": exit_cat,
+    }
+    return patched
+
+
 def _write_json_atomic(path: Path, obj: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -1852,19 +2077,68 @@ def run_bridge_client(
     trace_file: str = "",
     hand_choice: str = "random",
     turn_order: str = "auto",
+    record_dir: str = "",
+    control_stdin: bool = False,
+    control_queue: Optional["queue.Queue[Dict[str, Any]]"] = None,
+    extra_script_dir: str = "",
+    card_ir: str = "",
+    battle_guard: bool = True,
 ) -> Dict[str, Any]:
     if mode not in ("auto", "copilot"):
         raise ValueError(f"Unsupported mode: {mode}")
 
-    advisor = HarnessAdvisor(harness_path=harness_path, model_path=model_path, top_k=top_k)
-    card_names = load_card_names(cdb_path)
+    # Auto-detect expansion cache when caller uses defaults
+    eff_cdb = cdb_path
+    eff_ir = card_ir
+    eff_extra_scripts = extra_script_dir
+    if eff_cdb == DEFAULT_CDB_PATH and not eff_ir and not eff_extra_scripts:
+        det_cdb, det_ir, det_scr = resolve_expansion_defaults()
+        eff_cdb = det_cdb
+        eff_ir = det_ir
+        eff_extra_scripts = det_scr
+
+    active_mode = mode
+    advisor = HarnessAdvisor(
+        harness_path=harness_path,
+        model_path=model_path,
+        top_k=top_k,
+        cdb_path=eff_cdb if eff_cdb != DEFAULT_CDB_PATH else "",
+        extra_script_dir=eff_extra_scripts,
+        card_ir=eff_ir,
+    )
+    card_names = load_card_names(eff_cdb)
     board = FoWBoardState(0)
     main_codes, extra_codes, side = parse_ydk_split(deck_path)
     main_extra = main_codes + extra_codes
     board.set_deck_codes(main_codes, extra_codes)
+
+    rec_dir_path: Optional[Path] = None
+    rec_prefix = ""
+    replay_yrp_path: Optional[Path] = None
+    summary_json_path: Optional[Path] = None
+    effective_advice_out = advice_out
+    if record_dir:
+        rec_dir_path = Path(record_dir)
+        rec_dir_path.mkdir(parents=True, exist_ok=True)
+        deck_stem = _sanitize_filename_stem(Path(deck_path).stem if deck_path else active_mode, fallback="copilot")
+        base_prefix = f"{time.strftime('%Y%m%d_%H%M%S')}_{deck_stem}"
+        rec_prefix = base_prefix
+        seq_idx = 2
+        while (
+            (rec_dir_path / f"{rec_prefix}.yrp").exists()
+            or (rec_dir_path / f"{rec_prefix}.advice.jsonl").exists()
+            or (rec_dir_path / f"{rec_prefix}.summary.json").exists()
+        ):
+            rec_prefix = f"{base_prefix}_{seq_idx}"
+            seq_idx += 1
+        replay_yrp_path = rec_dir_path / f"{rec_prefix}.yrp"
+        summary_json_path = rec_dir_path / f"{rec_prefix}.summary.json"
+        if not effective_advice_out:
+            effective_advice_out = str(rec_dir_path / f"{rec_prefix}.advice.jsonl")
+
     advice_fp = None
-    if advice_out:
-        ap = Path(advice_out)
+    if effective_advice_out:
+        ap = Path(effective_advice_out)
         ap.parent.mkdir(parents=True, exist_ok=True)
         advice_fp = ap.open("a", encoding="utf-8")
     trace_fp = None
@@ -1872,6 +2146,11 @@ def run_bridge_client(
         tp = Path(trace_file)
         tp.parent.mkdir(parents=True, exist_ok=True)
         trace_fp = tp.open("a", encoding="utf-8")
+
+    cmd_queue: Optional["queue.Queue[Dict[str, Any]]"] = control_queue
+    if control_stdin and cmd_queue is None:
+        cmd_queue = queue.Queue()
+        _start_stdin_control_reader(cmd_queue)
 
     def _trace(direction: str, proto: int, payload: bytes, extra: str = "") -> None:
         if trace_fp is None:
@@ -1899,25 +2178,35 @@ def run_bridge_client(
     duel_started = False
     ready_sent = False
     start_sent = False
+    user_quit = False
+    control_events: List[str] = []
 
     status: Dict[str, Any] = {
-        "mode": mode,
+        "mode": active_mode,
         "host": host,
         "port": port,
         "name": name,
+        "deck": deck_path,
+        "model": model_path,
         "connected": False,
+        "duel_started": False,
+        "ready_sent": False,
         "negotiated_version": hex(current_version),
         "version_retried": False,
         "is_host": False,
-        "is_observer": bool(observer and mode == "copilot"),
+        "is_observer": bool(observer and active_mode == "copilot"),
         "seat": None,
         "watchers": 0,
+        "lobby_players": {},
+        "seat_ready": {},
         "auto_start_sent": False,
         "last_error": "",
         "responses_sent": 0,
         "retries_seen": 0,
         "retries_recovered": 0,
         "empty_chains_shortcircuited": 0,
+        "battle_guard": bool(battle_guard),
+        "battle_guard_vetoes": 0,
         "update_data_msgs": 0,
         "update_card_msgs": 0,
         "hand_choice": hand_choice,
@@ -1929,17 +2218,158 @@ def run_bridge_client(
         "max_advise_ms": 0.0,
         "winner": None,
         "turns": 0,
+        "lp": list(board.lp),
+        "perspective_player": board.perspective_player,
+        "replay_yrp": "",
+        "advice_jsonl": effective_advice_out if effective_advice_out else "",
+        "summary_json": "",
+        "control_events": control_events,
         "last_advice": None,
     }
     status_path = Path(status_file) if status_file else None
 
+    def _note_event(msg: str) -> None:
+        control_events.append(f"{time.strftime('%H:%M:%S')} {msg}")
+        if len(control_events) > 20:
+            del control_events[:-20]
+
     def _emit_status() -> None:
+        status["mode"] = active_mode
+        status["deck"] = deck_path
+        status["duel_started"] = duel_started
+        status["ready_sent"] = ready_sent
+        status["lp"] = list(board.lp)
+        status["perspective_player"] = board.perspective_player
+        status["turns"] = board.turn_count
+        status["lobby_players"] = {str(k): v for k, v in sorted(lobby_players.items())}
+        status["seat_ready"] = {str(k): bool(v) for k, v in sorted(seat_ready.items())}
         if advisor.latencies_ms:
             status["avg_advise_ms"] = round(sum(advisor.latencies_ms) / len(advisor.latencies_ms), 3)
             status["max_advise_ms"] = round(max(advisor.latencies_ms), 3)
         status["advisor_restarts"] = advisor.restarts
         if status_path:
             _write_json_atomic(status_path, status)
+
+    def _handle_control_cmd(cmd_obj: Dict[str, Any], sock: socket.socket) -> str:
+        nonlocal active_mode, deck_path, main_codes, extra_codes, side, main_extra
+        nonlocal ready_sent, start_sent, user_quit
+        cmd = str(cmd_obj.get("cmd", "")).strip().lower()
+        if cmd == "quit":
+            user_quit = True
+            _note_event("quit requested")
+            _emit_status()
+            return "quit"
+        if cmd == "start_duel":
+            if duel_started:
+                _note_event("ignored start_duel: duel already started")
+            elif not status["is_host"]:
+                _note_event("ignored start_duel: not host")
+            else:
+                send_frame(sock, CTOS_HS_START)
+                _trace("SEND", CTOS_HS_START, b"", extra="control:start_duel")
+                start_sent = True
+                status["auto_start_sent"] = True
+                _note_event("sent CTOS_HS_START")
+            _emit_status()
+            return "ok"
+        if cmd == "swap_deck":
+            if duel_started:
+                _note_event("ignored swap_deck: duel already started")
+                _emit_status()
+                return "ok"
+            new_deck = str(cmd_obj.get("deck", "")).strip()
+            p = Path(new_deck) if new_deck else None
+            if p is None or not p.is_file():
+                msg = f"swap_deck failed: file not found ({new_deck})"
+                status["last_error"] = msg
+                _note_event(msg)
+                _emit_status()
+                return "ok"
+            nm, ne, ns = parse_ydk_split(new_deck)
+            if not nm:
+                msg = f"swap_deck failed: empty main deck ({new_deck})"
+                status["last_error"] = msg
+                _note_event(msg)
+                _emit_status()
+                return "ok"
+            deck_path = new_deck
+            main_codes, extra_codes, side = nm, ne, ns
+            main_extra = main_codes + extra_codes
+            board.set_deck_codes(main_codes, extra_codes)
+            if active_mode == "auto" and not status["is_observer"]:
+                if ready_sent:
+                    send_frame(sock, CTOS_HS_NOTREADY)
+                    _trace("SEND", CTOS_HS_NOTREADY, b"", extra="control:swap_deck")
+                    ready_sent = False
+                    if isinstance(status["seat"], int) and status["seat"] < 2:
+                        seat_ready[status["seat"]] = False
+                    start_sent = False
+                deck_payload = build_update_deck_payload(main_extra, side)
+                send_frame(sock, CTOS_UPDATE_DECK, deck_payload)
+                _trace("SEND", CTOS_UPDATE_DECK, deck_payload, extra="control:swap_deck")
+                send_frame(sock, CTOS_HS_READY)
+                _trace("SEND", CTOS_HS_READY, b"", extra="control:swap_deck")
+                ready_sent = True
+                if isinstance(status["seat"], int) and status["seat"] < 2:
+                    seat_ready[status["seat"]] = True
+                _note_event(f"swapped deck & re-readied: {p.name}")
+            else:
+                _note_event(f"staged deck for duelist seat: {p.name}")
+            status["last_error"] = ""
+            _emit_status()
+            return "ok"
+        if cmd == "switch_seat":
+            if duel_started:
+                _note_event("ignored switch_seat: duel already started")
+                _emit_status()
+                return "ok"
+            target = str(cmd_obj.get("target", "")).strip().lower()
+            if target == "observer":
+                if ready_sent:
+                    send_frame(sock, CTOS_HS_NOTREADY)
+                    _trace("SEND", CTOS_HS_NOTREADY, b"", extra="control:to_observer")
+                    ready_sent = False
+                    if isinstance(status["seat"], int) and status["seat"] < 2:
+                        seat_ready[status["seat"]] = False
+                    start_sent = False
+                send_frame(sock, CTOS_HS_TOOBSERVER)
+                _trace("SEND", CTOS_HS_TOOBSERVER, b"", extra="control:to_observer")
+                active_mode = "copilot"
+                status["is_observer"] = True
+                _note_event("switched to observer (read-only copilot locked)")
+                _emit_status()
+                return "ok"
+            if target in ("duelist", "toggle_seat"):
+                if ready_sent:
+                    send_frame(sock, CTOS_HS_NOTREADY)
+                    _trace("SEND", CTOS_HS_NOTREADY, b"", extra="control:to_duelist")
+                    ready_sent = False
+                    if isinstance(status["seat"], int) and status["seat"] < 2:
+                        seat_ready[status["seat"]] = False
+                    start_sent = False
+                send_frame(sock, CTOS_HS_TODUELIST)
+                _trace("SEND", CTOS_HS_TODUELIST, b"", extra="control:to_duelist")
+                active_mode = "auto"
+                status["is_observer"] = False
+                if main_extra:
+                    deck_payload = build_update_deck_payload(main_extra, side)
+                    send_frame(sock, CTOS_UPDATE_DECK, deck_payload)
+                    _trace("SEND", CTOS_UPDATE_DECK, deck_payload, extra="control:to_duelist")
+                    send_frame(sock, CTOS_HS_READY)
+                    _trace("SEND", CTOS_HS_READY, b"", extra="control:to_duelist")
+                    ready_sent = True
+                    if isinstance(status["seat"], int) and status["seat"] < 2:
+                        seat_ready[status["seat"]] = True
+                _note_event(f"switched seat ({target}) -> auto duelist")
+                _emit_status()
+                return "ok"
+            _note_event(f"ignored unknown switch_seat target: {target}")
+            _emit_status()
+            return "ok"
+        if cmd:
+            _note_event(f"ignored unknown cmd: {cmd}")
+            _emit_status()
+        return "ok"
 
     try:
         for _conn_attempt in range(2):
@@ -1954,12 +2384,40 @@ def run_bridge_client(
                 send_frame(sock, CTOS_PLAYER_INFO, build_player_info_payload(name))
                 send_frame(sock, CTOS_JOIN_GAME, build_join_game_payload(room_pass, version=current_version))
 
-                while True:
-                    try:
-                        proto, payload = recv_frame(sock)
-                    except (ConnectionError, EOFError, OSError) as exc:
-                        _trace("ERR", 0xFF, b"", extra=repr(exc))
-                        break
+                idle_deadline = time.monotonic() + timeout_s
+                while not user_quit:
+                    if cmd_queue is not None:
+                        drained_quit = False
+                        while True:
+                            try:
+                                c_obj = cmd_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            res = _handle_control_cmd(c_obj, sock)
+                            idle_deadline = time.monotonic() + timeout_s
+                            if res == "quit":
+                                drained_quit = True
+                                break
+                        if drained_quit:
+                            break
+                        try:
+                            frame = _recv_frame_poll(sock, poll_s=0.2, read_timeout_s=timeout_s)
+                        except (ConnectionError, EOFError, OSError) as exc:
+                            _trace("ERR", 0xFF, b"", extra=repr(exc))
+                            break
+                        if frame is None:
+                            if time.monotonic() >= idle_deadline:
+                                _trace("ERR", 0xFF, b"", extra="idle_timeout")
+                                break
+                            continue
+                        proto, payload = frame
+                        idle_deadline = time.monotonic() + timeout_s
+                    else:
+                        try:
+                            proto, payload = recv_frame(sock)
+                        except (ConnectionError, EOFError, OSError) as exc:
+                            _trace("ERR", 0xFF, b"", extra=repr(exc))
+                            break
                     _trace("RECV", proto, payload)
 
                     if proto == STOC_ERROR_MSG:
@@ -1990,12 +2448,13 @@ def run_bridge_client(
                         print(f"[ygo_tcp_bridge] {status['last_error']}", file=sys.stderr, flush=True)
                         continue
                     if proto == STOC_JOIN_GAME:
-                        if mode == "auto":
+                        if active_mode == "auto" and not status["is_observer"]:
                             send_frame(sock, CTOS_UPDATE_DECK, build_update_deck_payload(main_extra, side))
                             send_frame(sock, CTOS_HS_READY)
                             ready_sent = True
                             if isinstance(status["seat"], int):
                                 seat_ready[status["seat"]] = True
+                            _emit_status()
                         elif observer:
                             send_frame(sock, CTOS_HS_TOOBSERVER)
                             status["is_observer"] = True
@@ -2008,6 +2467,7 @@ def run_bridge_client(
                             status["seat"] = seat
                             if seat == 0x07:
                                 status["is_observer"] = True
+                                active_mode = "copilot"
                             if ready_sent and seat < 2:
                                 seat_ready[seat] = True
                             _emit_status()
@@ -2017,6 +2477,7 @@ def run_bridge_client(
                             pos = payload[40] & 0x0F
                             lobby_players[pos] = pname
                             seat_ready.setdefault(pos, False)
+                            _emit_status()
                     elif proto == STOC_HS_PLAYER_CHANGE:
                         if payload:
                             val = payload[0]
@@ -2028,7 +2489,8 @@ def run_bridge_client(
                                 seat_ready[pos] = False
                                 start_sent = False
                             if (
-                                mode == "auto"
+                                active_mode == "auto"
+                                and not status["is_observer"]
                                 and auto_start
                                 and not duel_started
                                 and not start_sent
@@ -2043,7 +2505,7 @@ def run_bridge_client(
                                     send_frame(sock, CTOS_HS_START)
                                     start_sent = True
                                     status["auto_start_sent"] = True
-                                    _emit_status()
+                            _emit_status()
                     elif proto == STOC_HS_WATCH_CHANGE:
                         if len(payload) >= 2:
                             status["watchers"] = int(struct.unpack_from("<H", payload, 0)[0])
@@ -2054,22 +2516,33 @@ def run_bridge_client(
                             board.deck_counts = [m0, m1]
                             board.extra_counts = [e0, e1]
                     elif proto == STOC_TIME_LIMIT:
-                        if mode == "auto" and payload and (payload[0] & 1) == (board.perspective_player & 1):
+                        if (
+                            active_mode == "auto"
+                            and not status["is_observer"]
+                            and payload
+                            and (payload[0] & 1) == (board.perspective_player & 1)
+                        ):
                             send_frame(sock, CTOS_TIME_CONFIRM)
                             _trace("SEND", CTOS_TIME_CONFIRM, b"")
                     elif proto == STOC_REPLAY:
+                        if replay_yrp_path is not None and payload:
+                            replay_yrp_path.write_bytes(payload)
+                            status["replay_yrp"] = str(replay_yrp_path)
+                            _note_event(f"saved replay: {replay_yrp_path.name} ({len(payload)}B)")
+                            _emit_status()
                         continue
                     elif proto == STOC_CHAT:
                         continue
                     elif proto == STOC_DUEL_START:
                         duel_started = True
+                        _emit_status()
                     elif proto == STOC_SELECT_HAND:
-                        if mode == "auto":
+                        if active_mode == "auto" and not status["is_observer"]:
                             chosen_hand = choose_hand_result(hand_choice)
                             status["chosen_hand"] = chosen_hand
                             send_frame(sock, CTOS_HAND_RESULT, bytes([chosen_hand]))
                     elif proto == STOC_SELECT_TP:
-                        if mode == "auto":
+                        if active_mode == "auto" and not status["is_observer"]:
                             chosen_tp = choose_turn_order(turn_order, deck_path, main_codes)
                             status["chosen_turn_order"] = chosen_tp
                             send_frame(sock, CTOS_TP_RESULT, bytes([chosen_tp]))
@@ -2082,7 +2555,7 @@ def run_bridge_client(
                         msg_body = payload[1:]
                         if msg_id == MSG_RETRY:
                             status["retries_seen"] += 1
-                            if mode == "auto":
+                            if active_mode == "auto" and not status["is_observer"]:
                                 retry_cursor += 1
                                 if retry_cursor < len(last_decision_responses):
                                     send_frame(sock, CTOS_RESPONSE, last_decision_responses[retry_cursor])
@@ -2098,7 +2571,9 @@ def run_bridge_client(
                             status["update_card_msgs"] += 1
                         if msg_id == MSG_START and board.is_observer:
                             status["is_observer"] = True
+                            active_mode = "copilot"
                         status["turns"] = board.turn_count
+                        status["lp"] = list(board.lp)
                         if msg_id == MSG_WIN:
                             status["winner"] = board.winner
                             _emit_status()
@@ -2110,7 +2585,7 @@ def run_bridge_client(
                                 and bool(decision.get("cancelable", False))
                             ):
                                 status["empty_chains_shortcircuited"] += 1
-                                if mode == "auto":
+                                if active_mode == "auto" and not status["is_observer"]:
                                     cancel_resp = struct.pack("<i", -1)
                                     last_decision_responses = [cancel_resp]
                                     retry_cursor = 0
@@ -2122,6 +2597,16 @@ def run_bridge_client(
 
                             advice = advisor.advise(board, decision)
                             _enrich_candidate_names(advice, card_names)
+                            advice = apply_battle_guard(
+                                board,
+                                decision,
+                                advice,
+                                card_names=card_names,
+                                enabled=battle_guard,
+                            )
+                            if advice.get("battle_guard_veto"):
+                                status["battle_guard_vetoes"] += 1
+                                _note_event(f"battle_guard_veto: {advice['battle_guard_veto']}")
                             rec_id = int(advice.get("recommended_action_id", 0))
                             advice_record = {
                                 "ts": round(time.time(), 3),
@@ -2129,6 +2614,7 @@ def run_bridge_client(
                                 "phase": board.phase,
                                 "decision_type": decision.get("decision_type"),
                                 "player": decision.get("player"),
+                                "perspective_player": board.perspective_player,
                                 "lp": list(board.lp),
                                 "advice": advice,
                             }
@@ -2137,11 +2623,11 @@ def run_bridge_client(
                             if advice_fp:
                                 advice_fp.write(json.dumps(advice_record, ensure_ascii=False) + "\n")
                                 advice_fp.flush()
-                            elif mode == "copilot":
+                            elif active_mode == "copilot":
                                 print(json.dumps(advice_record, ensure_ascii=False), flush=True)
                             _emit_status()
 
-                            if mode == "auto":
+                            if active_mode == "auto" and not status["is_observer"]:
                                 raw_resps = decision.get("raw_responses", [])
                                 legal = decision.get("legal_actions", [])
                                 rec_idx = 0
@@ -2176,16 +2662,56 @@ def run_bridge_client(
                         else:
                             if msg_id in (10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 23, 24, 25, 26, 132, 140, 141, 142, 143):
                                 _trace("UNPARSED_DECISION", proto, payload)
-            if not reconnect_with_version:
+            if user_quit or not reconnect_with_version:
                 break
     finally:
         status["connected"] = False
-        _emit_status()
-        advisor.close()
         if advice_fp:
             advice_fp.close()
         if trace_fp:
             trace_fp.close()
+        if (
+            summary_json_path is not None
+            and (
+                duel_started
+                or status["advice_count"] > 0
+                or bool(status["replay_yrp"])
+                or status["winner"] is not None
+            )
+        ):
+            status["summary_json"] = str(summary_json_path)
+            if advisor.latencies_ms:
+                status["avg_advise_ms"] = round(sum(advisor.latencies_ms) / len(advisor.latencies_ms), 3)
+                status["max_advise_ms"] = round(max(advisor.latencies_ms), 3)
+            summary_obj = {
+                "ts": round(time.time(), 3),
+                "prefix": rec_prefix,
+                "mode": active_mode,
+                "host": host,
+                "port": port,
+                "name": name,
+                "deck": deck_path,
+                "model": model_path,
+                "perspective_player": board.perspective_player,
+                "is_observer": status["is_observer"],
+                "winner": status["winner"],
+                "turns": board.turn_count,
+                "lp": list(board.lp),
+                "advice_count": status["advice_count"],
+                "responses_sent": status["responses_sent"],
+                "avg_advise_ms": status["avg_advise_ms"],
+                "max_advise_ms": status["max_advise_ms"],
+                "retries_seen": status["retries_seen"],
+                "retries_recovered": status["retries_recovered"],
+                "empty_chains_shortcircuited": status["empty_chains_shortcircuited"],
+                "replay_yrp": status["replay_yrp"],
+                "advice_jsonl": status["advice_jsonl"],
+                "summary_json": str(summary_json_path),
+                "last_error": status["last_error"],
+            }
+            _write_json_atomic(summary_json_path, summary_obj)
+        _emit_status()
+        advisor.close()
     return status
 
 
@@ -2369,6 +2895,85 @@ def _unit_test_msg_parsers() -> Dict[str, Any]:
     assert choose_turn_order("second", "assets/decks/fire_king_p0.ydk", []) == 0
 
     return {"parsers_ok": True, "checked": 26}
+
+
+def _unit_test_battle_guard() -> Dict[str, Any]:
+    def _mk_battle_msg(atk_code: int, atk_seq: int, direct_flag: int, to_m2: int = 1, to_ep: int = 1) -> bytes:
+        return (
+            bytes([0, 0, 1])  # player=0, act_cnt=0, atk_cnt=1
+            + struct.pack("<IBBBB", atk_code, 0, LOCATION_MZONE, atk_seq, direct_flag)
+            + bytes([to_m2, to_ep])
+        )
+
+    # Scenario 1: 0-ATK monster vs 2500 ATK face-up ATK monster with to_m2 legal -> veto to to_m2
+    b1 = FoWBoardState(0)
+    b1.set_card(0, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 73642296, attack=0, defense=1800)  # 屋敷童
+    b1.set_card(1, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 89631139, attack=2500, defense=2000)
+    d1 = parse_game_msg_decision(MSG_SELECT_BATTLECMD, _mk_battle_msg(73642296, 0, 0, 1, 1), b1)
+    assert d1 is not None and d1["legal_actions"][0]["can_direct"] is False
+    a1_in = {"ok": True, "recommended_action_id": 0, "candidates": []}
+    a1_out = apply_battle_guard(b1, d1, a1_in, card_names={73642296: "屋敷童"}, enabled=True)
+    assert a1_out["recommended_action_id"] == 1
+    assert d1["legal_actions"][1]["category"] == "to_m2"
+    assert "battle_guard_veto" in a1_out and "屋敷童" in a1_out["battle_guard_veto"]
+
+    # Scenario 2: 3000 ATK monster vs 2500 ATK face-up ATK monster -> allow attack
+    b2 = FoWBoardState(0)
+    b2.set_card(0, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 89631139, attack=3000, defense=2500)
+    b2.set_card(1, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 46986414, attack=2500, defense=2100)
+    d2 = parse_game_msg_decision(MSG_SELECT_BATTLECMD, _mk_battle_msg(89631139, 0, 0, 1, 1), b2)
+    assert d2 is not None and d2["legal_actions"][0]["can_direct"] is False
+    a2_in = {"ok": True, "recommended_action_id": 0, "candidates": []}
+    a2_out = apply_battle_guard(b2, d2, a2_in, enabled=True)
+    assert a2_out["recommended_action_id"] == 0 and "battle_guard_veto" not in a2_out
+
+    # Scenario 3: can_direct=True (open board direct attack) -> allow attack
+    b3 = FoWBoardState(0)
+    b3.set_card(0, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 73642296, attack=0, defense=1800)
+    b3.set_card(1, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 89631139, attack=2500, defense=2000)
+    d3 = parse_game_msg_decision(MSG_SELECT_BATTLECMD, _mk_battle_msg(73642296, 0, 1, 1, 1), b3)
+    assert d3 is not None and d3["legal_actions"][0]["can_direct"] is True
+    a3_in = {"ok": True, "recommended_action_id": 0, "candidates": []}
+    a3_out = apply_battle_guard(b3, d3, a3_in, enabled=True)
+    assert a3_out["recommended_action_id"] == 0 and "battle_guard_veto" not in a3_out
+
+    # Scenario 4: battle_guard=False (--no-battle-guard) -> preserve original selection
+    a4_out = apply_battle_guard(b1, d1, a1_in, card_names={73642296: "屋敷童"}, enabled=False)
+    assert a4_out["recommended_action_id"] == 0 and "battle_guard_veto" not in a4_out
+
+    # Extra FoW / DEF / face-down safety checks
+    # 4a: 1500 ATK vs 2500 face-up ATK + 1 face-down -> allow probe
+    b_probe = FoWBoardState(0)
+    b_probe.set_card(0, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 1001, attack=1500, defense=1000)
+    b_probe.set_card(1, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 89631139, attack=2500, defense=2000)
+    b_probe.set_card(1, LOCATION_MZONE, 1, POS_FACEDOWN_DEFENSE, 0)
+    assert apply_battle_guard(b_probe, d1, a1_in, enabled=True)["recommended_action_id"] == 0
+
+    # 4b: 1800 ATK vs 2000 face-up DEF (no face-down) -> veto to to_ep when no to_m2
+    b_def = FoWBoardState(0)
+    b_def.set_card(0, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 73642296, attack=1800, defense=1000)
+    b_def.set_card(1, LOCATION_MZONE, 0, POS_FACEUP_DEFENSE, 1002, attack=0, defense=2000)
+    d_ep = parse_game_msg_decision(MSG_SELECT_BATTLECMD, _mk_battle_msg(73642296, 0, 0, 0, 1), b_def)
+    assert d_ep is not None
+    a_def = apply_battle_guard(b_def, d_ep, a1_in, enabled=True)
+    assert a_def["recommended_action_id"] == 1 and d_ep["legal_actions"][1]["category"] == "to_ep"
+
+    # 4c: 2100 ATK vs 2000 face-up DEF -> allow destroy
+    b_def_ok = FoWBoardState(0)
+    b_def_ok.set_card(0, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 73642296, attack=2100, defense=1000)
+    b_def_ok.set_card(1, LOCATION_MZONE, 0, POS_FACEUP_DEFENSE, 1002, attack=0, defense=2000)
+    assert apply_battle_guard(b_def_ok, d_ep, a1_in, enabled=True)["recommended_action_id"] == 0
+
+    return {
+        "battle_guard_ok": True,
+        "scenarios": {
+            "zero_atk_vs_2500_veto_to_m2": "PASS",
+            "atk_3000_vs_2500_allow": "PASS",
+            "direct_attack_allow": "PASS",
+            "guard_disabled_preserve_original": "PASS",
+            "fow_probe_and_def_checks": "PASS",
+        },
+    }
 
 
 def _run_mock_server_session(
@@ -2568,8 +3173,154 @@ def _run_mock_server_session(
     }
 
 
+def _run_mock_hot_control_and_recording(
+    harness_path: str,
+    model_path: str,
+    tmp_dir: Path,
+) -> Dict[str, Any]:
+    received_ctos: List[Tuple[int, bytes]] = []
+    ready_evt = threading.Event()
+    port_holder: List[int] = [0]
+    cmd_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+    mock_yrp = b"yrp1" + b"\x00\x13\x00\x00" + b"\x01\x02\x03\x04" + b"MOCK_REPLAY_PAYLOAD_DATA"
+
+    p0_main, p0_extra, p0_side = parse_ydk_split("assets/decks/fire_king_p0.ydk")
+    expected_p0_payload = build_update_deck_payload(p0_main + p0_extra, p0_side)
+
+    def _server() -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            srv.settimeout(15.0)
+            port_holder[0] = srv.getsockname()[1]
+            ready_evt.set()
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(10.0)
+                received_ctos.append(recv_frame(conn))  # CTOS_PLAYER_INFO
+                received_ctos.append(recv_frame(conn))  # CTOS_JOIN_GAME
+                send_frame(conn, STOC_JOIN_GAME, struct.pack("<IIBBBB", 0, 0x5 << 16, 0, 0, 0, 0))
+                send_frame(conn, STOC_TYPE_CHANGE, bytes([0x00]))  # guest at seat 0
+                received_ctos.append(recv_frame(conn))  # initial CTOS_UPDATE_DECK
+                received_ctos.append(recv_frame(conn))  # initial CTOS_HS_READY
+
+                # Trigger hot deck swap
+                cmd_q.put({"cmd": "swap_deck", "deck": "assets/decks/fire_king_p0.ydk"})
+                p_nr, _ = recv_frame(conn)
+                received_ctos.append((p_nr, b""))
+                assert p_nr == CTOS_HS_NOTREADY, f"expected CTOS_HS_NOTREADY on swap_deck, got {hex(p_nr)}"
+                p_ud, b_ud = recv_frame(conn)
+                received_ctos.append((p_ud, b_ud))
+                assert p_ud == CTOS_UPDATE_DECK and b_ud == expected_p0_payload, "swap_deck payload mismatch"
+                p_rd, _ = recv_frame(conn)
+                received_ctos.append((p_rd, b""))
+                assert p_rd == CTOS_HS_READY, f"expected CTOS_HS_READY on swap_deck, got {hex(p_rd)}"
+
+                # Trigger hot seat switch to observer (must NOT send any CTOS_RESPONSE thereafter)
+                cmd_q.put({"cmd": "switch_seat", "target": "observer"})
+                p_nr2, _ = recv_frame(conn)
+                received_ctos.append((p_nr2, b""))
+                assert p_nr2 == CTOS_HS_NOTREADY, f"expected CTOS_HS_NOTREADY before observer, got {hex(p_nr2)}"
+                p_obs, _ = recv_frame(conn)
+                received_ctos.append((p_obs, b""))
+                assert p_obs == CTOS_HS_TOOBSERVER, f"expected CTOS_HS_TOOBSERVER, got {hex(p_obs)}"
+                send_frame(conn, STOC_TYPE_CHANGE, bytes([0x07]))
+
+                # Also verify switching back to duelist and back to observer before duel starts
+                cmd_q.put({"cmd": "switch_seat", "target": "duelist"})
+                p_td, _ = recv_frame(conn)
+                received_ctos.append((p_td, b""))
+                assert p_td == CTOS_HS_TODUELIST, f"expected CTOS_HS_TODUELIST, got {hex(p_td)}"
+                p_ud2, b_ud2 = recv_frame(conn)
+                received_ctos.append((p_ud2, b_ud2))
+                assert p_ud2 == CTOS_UPDATE_DECK and b_ud2 == expected_p0_payload
+                p_rd2, _ = recv_frame(conn)
+                received_ctos.append((p_rd2, b""))
+                assert p_rd2 == CTOS_HS_READY
+                send_frame(conn, STOC_TYPE_CHANGE, bytes([0x01]))
+
+                cmd_q.put({"cmd": "switch_seat", "target": "observer"})
+                p_nr3, _ = recv_frame(conn)
+                received_ctos.append((p_nr3, b""))
+                assert p_nr3 == CTOS_HS_NOTREADY
+                p_obs2, _ = recv_frame(conn)
+                received_ctos.append((p_obs2, b""))
+                assert p_obs2 == CTOS_HS_TOOBSERVER
+                send_frame(conn, STOC_TYPE_CHANGE, bytes([0x07]))
+
+                # Start duel while in observer mode: MUST send 0 CTOS_RESPONSE
+                send_frame(conn, STOC_DUEL_START)
+                msg_start = bytes([MSG_START, 0x10, 5]) + struct.pack("<iiHHHH", 8000, 8000, 35, 15, 35, 15)
+                send_frame(conn, STOC_GAME_MSG, msg_start)
+                send_frame(conn, STOC_GAME_MSG, bytes([MSG_NEW_TURN, 0]))
+                send_frame(conn, STOC_GAME_MSG, bytes([MSG_NEW_PHASE]) + struct.pack("<H", 0x0004))
+
+                idle_payload = bytearray([MSG_SELECT_IDLECMD, 0])
+                idle_payload.append(1)
+                idle_payload += struct.pack("<IBBB", 14558127, 0, LOCATION_HAND, 0)
+                idle_payload += bytes([0, 0, 0, 0, 0])
+                idle_payload += bytes([0, 1, 0])
+                send_frame(conn, STOC_GAME_MSG, bytes(idle_payload))
+
+                field_mask = 0xFFFFFFFF & ~(1 << 0) & ~(1 << 2)
+                send_frame(conn, STOC_GAME_MSG, bytes([MSG_SELECT_PLACE, 0, 1]) + struct.pack("<I", field_mask))
+
+                send_frame(conn, STOC_REPLAY, mock_yrp)
+                send_frame(conn, STOC_GAME_MSG, bytes([MSG_WIN, 0, 1]))
+                send_frame(conn, STOC_DUEL_END)
+                time.sleep(0.05)
+
+    t = threading.Thread(target=_server, daemon=True)
+    t.start()
+    assert ready_evt.wait(5.0), "Hot-control mock server failed to start"
+
+    rec_dir = tmp_dir / "live_rec"
+    status_file = tmp_dir / "status_hot.json"
+    st = run_bridge_client(
+        host="127.0.0.1",
+        port=port_holder[0],
+        name="HotCtrlAI",
+        room_pass="",
+        deck_path="assets/decks/fire_king_modern_ht.ydk",
+        mode="auto",
+        harness_path=harness_path,
+        model_path=model_path,
+        status_file=str(status_file),
+        top_k=3,
+        timeout_s=10.0,
+        version=0x1360,
+        cdb_path=DEFAULT_CDB_PATH,
+        record_dir=str(rec_dir),
+        control_queue=cmd_q,
+    )
+    t.join(timeout=5.0)
+
+    resps = [b for p, b in received_ctos if p == CTOS_RESPONSE]
+    assert len(resps) == 0, f"observer hot-switch MUST send 0 CTOS_RESPONSE, sent {len(resps)}"
+    assert st["mode"] == "copilot" and st["is_observer"] is True
+    assert Path(st["deck"]).name == "fire_king_p0.ydk"
+    assert st["replay_yrp"] and Path(st["replay_yrp"]).read_bytes() == mock_yrp
+    assert st["advice_jsonl"] and Path(st["advice_jsonl"]).exists()
+    assert st["summary_json"] and Path(st["summary_json"]).exists()
+    advice_rows = [json.loads(ln) for ln in Path(st["advice_jsonl"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(advice_rows) == 2, f"expected 2 advice rows in dual-track recording, got {len(advice_rows)}"
+    summary = json.loads(Path(st["summary_json"]).read_text(encoding="utf-8"))
+    assert summary["winner"] == 0 and summary["advice_count"] == 2 and summary["is_observer"] is True
+    return {
+        "ctos_response_count": len(resps),
+        "swapped_deck": Path(st["deck"]).name,
+        "final_mode": st["mode"],
+        "is_observer": st["is_observer"],
+        "replay_yrp_bytes": Path(st["replay_yrp"]).stat().st_size,
+        "advice_rows": len(advice_rows),
+        "summary_ok": True,
+    }
+
+
 def run_self_test(harness_path: str, model_path: str) -> int:
     parser_rep = _unit_test_msg_parsers()
+    battle_guard_rep = _unit_test_battle_guard()
     with tempfile.TemporaryDirectory(prefix="ygo_tcp_selftest_") as td:
         td_path = Path(td)
         auto_rep = _run_mock_server_session("auto", harness_path, model_path, td_path)
@@ -2587,13 +3338,16 @@ def run_self_test(harness_path: str, model_path: str) -> int:
         obs_rep = _run_mock_server_session(
             "copilot", harness_path, model_path, td_path, observer=True
         )
+        hot_rep = _run_mock_hot_control_and_recording(harness_path, model_path, td_path)
     report = {
         "self_test": "PASS",
         "parsers": parser_rep,
+        "battle_guard": battle_guard_rep,
         "auto": auto_rep,
         "copilot": copilot_rep,
         "copilot_observer": obs_rep,
         "vererror_0x1362_lobby_and_retry": reconn_retry_rep,
+        "hot_control_and_recording": hot_rep,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
@@ -2609,6 +3363,8 @@ def main() -> int:
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL_PATH)
     parser.add_argument("--harness", type=str, default="build/headless_harness.exe")
     parser.add_argument("--cdb", type=str, default=DEFAULT_CDB_PATH)
+    parser.add_argument("--extra-script-dir", type=str, default="", help="Optional extra/DIY Lua script directory")
+    parser.add_argument("--card-ir", type=str, default="", help="Optional merged Card-IR JSON path")
     parser.add_argument("--version", type=parse_version_int, default=DEFAULT_CLIENT_VERSION)
     parser.add_argument("--mode", choices=["auto", "copilot"], default="copilot")
     parser.add_argument("--advice-out", type=str, default="")
@@ -2620,6 +3376,21 @@ def main() -> int:
     parser.add_argument("--hand-choice", choices=["random", "rock", "paper", "scissors"], default="random", help="RPS opening choice")
     parser.add_argument("--turn-order", choices=["auto", "first", "second"], default="auto", help="Turn order choice when winning RPS")
     parser.add_argument("--trace-file", type=str, default="", help="Optional JSONL wire trace log path")
+    parser.add_argument("--record-dir", type=str, default="", help="Optional directory for dual-track .yrp + .advice.jsonl + .summary.json recording")
+    parser.add_argument("--control-stdin", action="store_true", help="Enable non-blocking JSON line control commands on stdin")
+    parser.add_argument(
+        "--battle-guard",
+        dest="battle_guard",
+        action="store_true",
+        default=True,
+        help="Enable inference-side FoW-safe BattleCmd anti-suicide guard (default: on)",
+    )
+    parser.add_argument(
+        "--no-battle-guard",
+        dest="battle_guard",
+        action="store_false",
+        help="Disable inference-side BattleCmd anti-suicide guard",
+    )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
@@ -2646,6 +3417,11 @@ def main() -> int:
         trace_file=args.trace_file,
         hand_choice=args.hand_choice,
         turn_order=args.turn_order,
+        record_dir=args.record_dir,
+        control_stdin=bool(args.control_stdin),
+        extra_script_dir=args.extra_script_dir,
+        card_ir=args.card_ir,
+        battle_guard=bool(args.battle_guard),
     )
     print(json.dumps(st, ensure_ascii=False, indent=2))
     return 0
