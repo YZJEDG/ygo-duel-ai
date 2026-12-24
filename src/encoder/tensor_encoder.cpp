@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ygo_ai {
@@ -129,10 +130,15 @@ nlohmann::json TensorObservation::ToJson() const {
     for (const auto& a : action_feats) {
         actions.push_back(ArrayToJson(a));
     }
+    nlohmann::json history = nlohmann::json::array();
+    for (const auto& h : history_feats) {
+        history.push_back(ArrayToJson(h));
+    }
     return {
         {"global", ArrayToJson(global_feats)},
         {"entities", std::move(entities)},
-        {"actions", std::move(actions)}
+        {"actions", std::move(actions)},
+        {"history", std::move(history)}
     };
 }
 
@@ -210,7 +216,7 @@ std::array<float, kGlobalFeatDim> TensorEncoder::EncodeGlobal(
     g[23] = ClampF(static_cast<float>(ctx.turn_summon_count) / 5.0f, 0.0f, 2.0f);
     g[24] = (ctx.turn_summon_count >= 5) ? 1.0f : 0.0f;
 
-    // 25..31: L3 Belief features
+    // 25..31: L3 Belief features (slots 0..31 strictly preserved for backward compat)
     g[25] = GetBeliefProb(belief, "ASH_BLOSSOM_TYPE");
     g[26] = GetBeliefProb(belief, "MAXX_C_TYPE");
     g[27] = GetBeliefProb(belief, "IMPERM_VEILER_TYPE");
@@ -218,6 +224,78 @@ std::array<float, kGlobalFeatDim> TensorEncoder::EncodeGlobal(
     g[29] = GetBeliefProb(belief, "DESTROY_HANDTRAP_TYPE");
     g[30] = ClampF(static_cast<float>(belief ? belief->opp_unknown_hand_count : opp_hand) / 10.0f, 0.0f, 2.0f);
     g[31] = ClampF(static_cast<float>(belief ? belief->opp_facedown_field_count : opp_facedown_field) / 10.0f, 0.0f, 2.0f);
+
+    // 32..37: 6-axis opponent archetype threat profile (strictly public belief)
+    if (belief) {
+        g[32] = ClampF(belief->archetype_profile.reflect_threat, 0.0f, 1.0f);
+        g[33] = ClampF(belief->archetype_profile.otk_threat, 0.0f, 1.0f);
+        g[34] = ClampF(belief->archetype_profile.burn_ftk_threat, 0.0f, 1.0f);
+        g[35] = ClampF(belief->archetype_profile.heavy_trap_threat, 0.0f, 1.0f);
+        g[36] = ClampF(belief->archetype_profile.combo_meta_threat, 0.0f, 1.0f);
+        g[37] = ClampF(belief->archetype_profile.handtrap_density, 0.0f, 1.0f);
+    }
+
+    // 38..47: public history aggregate features (recent K=16 events)
+    if (ctx.public_history && !ctx.public_history->empty()) {
+        const auto& hist = *ctx.public_history;
+        const size_t start = (hist.size() > kMaxHistory) ? (hist.size() - kMaxHistory) : 0;
+        const size_t n = hist.size() - start;
+        uint32_t my_cnt = 0;
+        uint32_t opp_cnt = 0;
+        uint32_t chain_act_cnt = 0;
+        uint32_t negate_cnt = 0;
+        uint32_t attack_cnt = 0;
+        uint32_t sp_summon_cnt = 0;
+        uint32_t opp_ht_cnt = 0;
+        std::unordered_map<uint32_t, uint32_t> code_counts;
+        uint32_t max_same_code = 0;
+
+        for (size_t i = start; i < hist.size(); ++i) {
+            const auto& ev = hist[i];
+            if (ev.actor == me) {
+                ++my_cnt;
+            } else {
+                ++opp_cnt;
+            }
+            if (ev.event_kind == 0 && ev.chain_depth > 0) {
+                ++chain_act_cnt;
+            }
+            if (ev.event_kind == 5) {
+                ++negate_cnt;
+            }
+            if (ev.event_kind == 3) {
+                ++attack_cnt;
+            }
+            if (ev.event_kind == 2) {
+                ++sp_summon_cnt;
+            }
+            // Only inspect card_code on non-facedown (event_kind != 4) public events
+            if (ev.event_kind != 4 && ev.card_code != 0) {
+                const uint32_t c = ++code_counts[ev.card_code];
+                if (c > max_same_code) {
+                    max_same_code = c;
+                }
+                if (ev.actor != me && ir_db_) {
+                    const CardIR* ir = ir_db_->Find(ev.card_code);
+                    if (ir && ir->is_handtrap) {
+                        ++opp_ht_cnt;
+                    }
+                }
+            }
+        }
+        const float denom = static_cast<float>(std::max<size_t>(1, n));
+        g[38] = ClampF(static_cast<float>(my_cnt) / denom, 0.0f, 1.0f);
+        g[39] = ClampF(static_cast<float>(opp_cnt) / denom, 0.0f, 1.0f);
+        g[40] = ClampF(static_cast<float>(chain_act_cnt) / denom, 0.0f, 1.0f);
+        g[41] = ClampF(static_cast<float>(negate_cnt) / 4.0f, 0.0f, 1.0f);
+        g[42] = ClampF(static_cast<float>(attack_cnt) / 6.0f, 0.0f, 1.0f);
+        g[43] = ClampF(static_cast<float>(sp_summon_cnt) / 8.0f, 0.0f, 1.0f);
+        g[44] = ClampF(static_cast<float>(opp_ht_cnt) / 4.0f, 0.0f, 1.0f);
+        g[45] = ClampF(static_cast<float>(max_same_code) / denom, 0.0f, 1.0f);
+    }
+    g[46] = ClampF(static_cast<float>(std::min<uint32_t>(st.turn_count, 12)) / 12.0f, 0.0f, 1.0f);
+    const float lp_sum = static_cast<float>(std::max<int32_t>(1, st.lp[me] + st.lp[opp]));
+    g[47] = ClampF(static_cast<float>(st.lp[me] - st.lp[opp]) / lp_sum, -1.0f, 1.0f);
 
     for (float& v : g) {
         v = Sanitize(v);
@@ -383,6 +461,66 @@ std::array<float, kActionFeatDim> TensorEncoder::EncodeAction(
     return a;
 }
 
+std::array<float, kHistoryFeatDim> TensorEncoder::EncodeHistoryEvent(
+    const DecisionContext& ctx,
+    const PublicHistoryEvent& evt) const {
+    std::array<float, kHistoryFeatDim> h{};
+    const uint8_t me = (ctx.state.perspective_player <= 1) ? ctx.state.perspective_player : 0;
+
+    // 0: actor is self
+    h[0] = (evt.actor == me) ? 1.0f : 0.0f;
+
+    // 1: normalized turn delta
+    const uint32_t delta = (ctx.state.turn_count >= evt.turn) ? (ctx.state.turn_count - evt.turn) : 0;
+    h[1] = ClampF(static_cast<float>(std::min<uint32_t>(delta, 10)) / 10.0f, 0.0f, 1.0f);
+
+    // 2..7: phase group one-hot (6)
+    const int p_idx = PhaseIndex(evt.phase);
+    if (p_idx >= 0 && p_idx < 6) {
+        h[2 + static_cast<size_t>(p_idx)] = 1.0f;
+    }
+
+    // 8..14: event_kind one-hot (7)
+    const uint8_t kind = (evt.event_kind < 7) ? evt.event_kind : 6;
+    h[8 + static_cast<size_t>(kind)] = 1.0f;
+
+    // 15..22: public card IR tags (monster, spell, trap, handtrap, negate, destroy, reflect, burn)
+    // Strict FoW guard: NEVER decode card_code for set/facedown events (kind == 4)
+    if (evt.event_kind != 4 && evt.card_code != 0 && ir_db_) {
+        if (const CardIR* ir = ir_db_->Find(evt.card_code)) {
+            const bool is_monster = (ir->type & TYPE_MONSTER) != 0;
+            const bool is_spell = (ir->type & TYPE_SPELL) != 0;
+            const bool is_trap = (ir->type & TYPE_TRAP) != 0;
+            h[15] = is_monster ? 1.0f : 0.0f;
+            h[16] = is_spell ? 1.0f : 0.0f;
+            h[17] = is_trap ? 1.0f : 0.0f;
+            h[18] = ir->is_handtrap ? 1.0f : 0.0f;
+            h[19] = (ir->HasCategory("NEGATE") || ir->HasCategory("DISABLE") || HasAnyNegateOp(*ir)) ? 1.0f : 0.0f;
+            h[20] = ir->HasCategory("DESTROY") ? 1.0f : 0.0f;
+            bool is_reflect = (is_monster && ir->atk == 0 && ir->def == 0 && ir->HasCategory("DAMAGE"));
+            if (!is_reflect) {
+                for (uint32_t sc : ir->setcodes) {
+                    const uint32_t fam = sc & 0xfffU;
+                    if (fam == 0x18dU || fam == 0x1a5U) {
+                        is_reflect = true;
+                        break;
+                    }
+                }
+            }
+            h[21] = is_reflect ? 1.0f : 0.0f;
+            h[22] = (!(is_spell && (ir->type & TYPE_EQUIP) != 0) && ir->HasCategory("DAMAGE")) ? 1.0f : 0.0f;
+        }
+    }
+
+    // 23: chain depth norm
+    h[23] = ClampF(static_cast<float>(evt.chain_depth) / 6.0f, 0.0f, 1.0f);
+
+    for (float& v : h) {
+        v = Sanitize(v);
+    }
+    return h;
+}
+
 TensorObservation TensorEncoder::Encode(
     const DecisionContext& ctx,
     const BeliefSnapshot* belief) const {
@@ -418,6 +556,15 @@ TensorObservation TensorEncoder::Encode(
     obs.action_feats.reserve(ctx.legal_actions.size());
     for (const auto& act : ctx.legal_actions) {
         obs.action_feats.push_back(EncodeAction(ctx, act));
+    }
+
+    if (ctx.public_history && !ctx.public_history->empty()) {
+        const auto& hist = *ctx.public_history;
+        const size_t start = (hist.size() > kMaxHistory) ? (hist.size() - kMaxHistory) : 0;
+        obs.history_feats.reserve(hist.size() - start);
+        for (size_t i = start; i < hist.size(); ++i) {
+            obs.history_feats.push_back(EncodeHistoryEvent(ctx, hist[i]));
+        }
     }
 
     return obs;

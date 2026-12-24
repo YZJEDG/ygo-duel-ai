@@ -12,15 +12,18 @@
 
 namespace ygo_ai {
 
-inline constexpr size_t kGlobalFeatDim = 32;
+inline constexpr size_t kGlobalFeatDim = 48;
 inline constexpr size_t kEntityFeatDim = 48;
 inline constexpr size_t kActionFeatDim = 32;
+inline constexpr size_t kHistoryFeatDim = 24;
 inline constexpr size_t kMaxEntities = 96;
+inline constexpr size_t kMaxHistory = 16;
 
 struct TensorObservation {
     std::array<float, kGlobalFeatDim> global_feats{};
     std::vector<std::array<float, kEntityFeatDim>> entity_feats;
     std::vector<std::array<float, kActionFeatDim>> action_feats;
+    std::vector<std::array<float, kHistoryFeatDim>> history_feats;
 
     nlohmann::json ToJson() const;
 };
@@ -45,6 +48,10 @@ private:
     std::array<float, kActionFeatDim> EncodeAction(
         const DecisionContext& ctx,
         const LegalAction& action) const;
+
+    std::array<float, kHistoryFeatDim> EncodeHistoryEvent(
+        const DecisionContext& ctx,
+        const PublicHistoryEvent& evt) const;
 
     const CardIRDatabase* ir_db_ = nullptr;
 };

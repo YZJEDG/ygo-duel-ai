@@ -77,6 +77,7 @@ struct DuelResult {
     std::string last_retry_msg;
     FullDuelState sample_state;
     bool has_sample_state = false;
+    std::vector<PublicHistoryEvent> sample_history;
     DecisionContext sample_context;
     bool has_sample_context = false;
     std::vector<TimingWindowEvent> timing_events;
@@ -111,7 +112,8 @@ public:
         IDecisionAgent& p0_rollout,
         IDecisionAgent& p1_rollout,
         const CardIRDatabase* ir_db,
-        const BeliefSnapshot* belief_hint = nullptr);
+        const BeliefSnapshot* belief_hint = nullptr,
+        uint32_t forced_opp_handtrap_code = 0);
 
     static DuelResult EvaluateAfterReplaySteps(
         const DuelConfig& cfg,
@@ -123,7 +125,9 @@ public:
         IDecisionAgent& p0_rollout,
         IDecisionAgent& p1_rollout,
         const CardIRDatabase* ir_db,
-        const BeliefSnapshot* belief_hint = nullptr);
+        const BeliefSnapshot* belief_hint = nullptr,
+        uint32_t quiescent_extra_steps = 4,
+        uint32_t forced_opp_handtrap_code = 0);
 
 private:
     DuelConfig config_;

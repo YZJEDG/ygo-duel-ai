@@ -2,6 +2,7 @@
 #include "bridge/duel_runner.h"
 #include "bridge/random_agent.h"
 #include "common.h"
+#include "decision/ir_heuristic_agent.h"
 #include "decision/neural_search_agent.h"
 #include "decision/onnx_pv_agent.h"
 #include "encoder/tensor_encoder.h"
@@ -234,7 +235,7 @@ void TestTensorEncoderInvariants(const ygo_ai::CardIRDatabase& ir_db) {
     const auto obs_ash = enc.Encode(ctx_ash, &snap);
     const auto obs_vanilla = enc.Encode(ctx_vanilla, &snap);
 
-    Expect(obs_ash.global_feats.size() == ygo_ai::kGlobalFeatDim, "global_feats dim == 32");
+    Expect(obs_ash.global_feats.size() == ygo_ai::kGlobalFeatDim, "global_feats dim == 48");
     Expect(obs_ash.entity_feats.size() == 3, "entity_feats count == 3");
     Expect(obs_ash.action_feats.size() == ctx_ash.legal_actions.size(), "action_feats matches legal_actions");
 
@@ -459,6 +460,183 @@ void TestSideDeckAndBo3Invariants(const ygo_ai::CardIRDatabase& ir_db) {
     Expect(r.fog_of_war_violations == 0, "override match fog_of_war_violations == 0");
 }
 
+void TestHistoryAndArchetypeFoW(const ygo_ai::CardIRDatabase& ir_db) {
+    std::cout << "[TEST] test_history_and_archetype_fow\n";
+    ygo_ai::BeliefEngine belief(0, &ir_db);
+
+    // Observe public opponent state (revealed monster + masked hand/facedown)
+    ygo_ai::FullDuelState st;
+    st.perspective_player = 0;
+    st.turn_player = 1;
+    st.turn_count = 3;
+    st.phase = PHASE_MAIN1;
+    st.lp[0] = 6000;
+    st.lp[1] = 8000;
+    st.opp_deck_count = 34;
+
+    ygo_ai::CardInstanceState opp_hidden;
+    opp_hidden.controller = 1;
+    opp_hidden.location = LOCATION_HAND;
+    opp_hidden.is_masked = true;
+    opp_hidden.code = 0;
+    st.field_cards.push_back(opp_hidden);
+
+    ygo_ai::CardInstanceState opp_pub;
+    opp_pub.controller = 1;
+    opp_pub.location = LOCATION_MZONE;
+    opp_pub.is_masked = false;
+    opp_pub.code = 6327734; // Mikanko card (reflect archetype)
+    st.field_cards.push_back(opp_pub);
+
+    belief.ObserveState(st);
+    const ygo_ai::BeliefSnapshot snap = belief.GetSnapshot();
+    Expect(snap.archetype_profile.reflect_threat >= 0.0f && snap.archetype_profile.reflect_threat <= 1.0f,
+           "archetype reflect_threat in [0,1]");
+    Expect(snap.archetype_profile.handtrap_density >= 0.0f && snap.archetype_profile.handtrap_density <= 1.0f,
+           "archetype handtrap_density in [0,1]");
+    const nlohmann::json bjson = snap.ToJson();
+    Expect(bjson.contains("archetype_profile"), "BeliefSnapshot::ToJson contains archetype_profile");
+
+    // Verify facedown set event (kind=4) leaks zero IR tags even if caller erroneously passed a code
+    std::vector<ygo_ai::PublicHistoryEvent> hist_set_zero;
+    ygo_ai::PublicHistoryEvent ev_zero;
+    ev_zero.actor = 1; ev_zero.turn = 2; ev_zero.phase = PHASE_MAIN1;
+    ev_zero.event_kind = 4; ev_zero.card_code = 0; ev_zero.chain_depth = 0;
+    hist_set_zero.push_back(ev_zero);
+
+    std::vector<ygo_ai::PublicHistoryEvent> hist_set_ash;
+    ygo_ai::PublicHistoryEvent ev_ash = ev_zero;
+    ev_ash.card_code = 14558127; // Ash Blossom
+    hist_set_ash.push_back(ev_ash);
+
+    ygo_ai::DecisionContext ctx_a;
+    ctx_a.state = st;
+    ctx_a.belief = &snap;
+    ctx_a.public_history = &hist_set_zero;
+    ygo_ai::DecisionContext ctx_b = ctx_a;
+    ctx_b.public_history = &hist_set_ash;
+
+    ygo_ai::TensorEncoder enc(&ir_db);
+    const auto obs_a = enc.Encode(ctx_a, &snap);
+    const auto obs_b = enc.Encode(ctx_b, &snap);
+
+    Expect(ygo_ai::kGlobalFeatDim == 48, "kGlobalFeatDim == 48");
+    Expect(ygo_ai::kHistoryFeatDim == 24, "kHistoryFeatDim == 24");
+    Expect(obs_a.history_feats.size() == 1 && obs_b.history_feats.size() == 1, "history size == 1");
+    Expect(std::memcmp(obs_a.history_feats[0].data(), obs_b.history_feats[0].data(),
+                       sizeof(obs_a.history_feats[0])) == 0,
+           "set/facedown history event ignores card_code (FoW safe)");
+    Expect(std::memcmp(obs_a.global_feats.data(), obs_b.global_feats.data(),
+                       sizeof(obs_a.global_feats)) == 0,
+           "global aggregate features ignore facedown card_code (FoW safe)");
+    for (float v : obs_a.global_feats) {
+        Expect(std::isfinite(v), "global feature finite");
+    }
+    for (float v : obs_a.history_feats[0]) {
+        Expect(std::isfinite(v), "history feature finite");
+    }
+    const auto j = obs_a.ToJson();
+    Expect(j.contains("history") && j["global"].size() == 48, "TensorObservation::ToJson has history & 48-dim global");
+}
+
+void TestOnnxDualVersionCompat(const ygo_ai::CardIRDatabase& ir_db) {
+#ifndef YGO_HAS_ONNXRUNTIME
+    (void)ir_db;
+    std::cout << "[SKIP] test_onnx_dual_version_compat (built without ORT)\n";
+#else
+    std::cout << "[TEST] test_onnx_dual_version_compat\n";
+    ygo_ai::DecisionContext ctx;
+    ctx.type = ygo_ai::DecisionType::IdleCmd;
+    ctx.player = 0;
+    ctx.state.perspective_player = 0;
+    ctx.state.turn_count = 1;
+    ctx.state.phase = PHASE_MAIN1;
+    ctx.state.lp[0] = 8000;
+    ctx.state.lp[1] = 8000;
+    ygo_ai::LegalAction a0; a0.action_id = 0; a0.category = "to_ep";
+    ygo_ai::LegalAction a1; a1.action_id = 1; a1.category = "to_bp";
+    ctx.legal_actions = {a0, a1};
+
+    std::vector<ygo_ai::PublicHistoryEvent> hist;
+    ygo_ai::PublicHistoryEvent he;
+    he.actor = 0; he.turn = 1; he.phase = PHASE_MAIN1; he.event_kind = 1; he.card_code = 14558127; he.chain_depth = 0;
+    hist.push_back(he);
+    ctx.public_history = &hist;
+
+    const auto obs = ygo_ai::TensorEncoder(&ir_db).Encode(ctx, nullptr);
+
+    const std::string legacy_path = "data/selfplay/ocg_meta_m75/models/champion.onnx";
+    if (std::filesystem::exists(legacy_path)) {
+        auto v1 = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+        std::string err;
+        Expect(v1->Load(legacy_path, &err), "legacy iter_0023 32-dim ONNX loads seamlessly");
+        Expect(v1->ExpectedGlobalDim() == 32 && !v1->HasHistoryInput(),
+               "legacy ONNX auto-detected as 32-dim no-history");
+        const auto ev1 = v1->Evaluate(obs);
+        Expect(ev1.logits.size() == 2 && std::isfinite(ev1.value), "legacy ONNX evaluates 48-dim+history obs cleanly");
+    }
+
+    const std::string teacher_path = "data/runs/m9_teacher_4m_smoke/model.onnx";
+    if (std::filesystem::exists(teacher_path)) {
+        auto v2 = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+        std::string err;
+        Expect(v2->Load(teacher_path, &err), "teacher_4m 48-dim+history ONNX loads seamlessly");
+        Expect(v2->ExpectedGlobalDim() == 48 && v2->HasHistoryInput(),
+               "teacher_4m ONNX auto-detected as 48-dim with history");
+        const auto ev2 = v2->Evaluate(obs);
+        Expect(ev2.logits.size() == 2 && std::isfinite(ev2.value), "teacher_4m ONNX evaluates cleanly");
+    } else {
+        std::cout << "[INFO] teacher_4m smoke ONNX not yet built; skipped v2 load check\n";
+    }
+#endif
+}
+
+void TestNeuralSearchQuiescentPuct(const ygo_ai::CardIRDatabase& ir_db) {
+#ifndef YGO_HAS_ONNXRUNTIME
+    (void)ir_db;
+    std::cout << "[SKIP] test_neural_search_quiescent_puct (built without ORT)\n";
+#else
+    std::string model_path = "data/runs/m9_teacher_4m_smoke/model.onnx";
+    if (!std::filesystem::exists(model_path)) {
+        model_path = "data/selfplay/ocg_meta_m75/models/champion.onnx";
+    }
+    if (!std::filesystem::exists(model_path)) {
+        std::cout << "[SKIP] test_neural_search_quiescent_puct (no ONNX model)\n";
+        return;
+    }
+    std::cout << "[TEST] test_neural_search_quiescent_puct\n";
+    auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+    std::string err;
+    Expect(model->Load(model_path, &err), "Quiescent PUCT model loads");
+
+    ygo_ai::DuelConfig cfg;
+    cfg.cdb_path = "assets/cards.cdb";
+    cfg.script_dir = "third_party/ygopro-scripts";
+    cfg.deck0_path = "assets/decks/fire_king_modern_ht.ydk";
+    cfg.deck1_path = "assets/decks/fire_king_modern_ht.ydk";
+    cfg.seed = 20261299;
+    cfg.record_actions = true;
+    cfg.max_decisions = 50;
+    cfg.max_turns = 6;
+
+    ygo_ai::NeuralSearchConfig scfg;
+    scfg.search_budget = 6;
+    scfg.max_candidates = 4;
+    scfg.lookahead_steps = 1;
+    scfg.quiescent_extra_steps = 4;
+    scfg.counterfactual_weight = 0.25f;
+    scfg.max_search_ms = 40.0;
+    scfg.seed = 99;
+    ygo_ai::NeuralSearchAgent p0(model, &ir_db, scfg);
+    ygo_ai::IRHeuristicAgent p1(&ir_db, 100);
+    const auto r = ygo_ai::DuelRunner(cfg).RunMatch(p0, p1, &ir_db);
+    Expect(r.retry_count == 0, "quiescent PUCT retry_count == 0");
+    Expect(r.script_errors == 0, "quiescent PUCT script_errors == 0");
+    Expect(r.fog_of_war_violations == 0, "quiescent PUCT fog_of_war_violations == 0");
+    Expect(p0.LeafEvals() > 0, "quiescent PUCT leaf_evals > 0");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -477,6 +655,9 @@ int main() {
     TestOnnxAgentAndLoopBreak(ir_db);
     TestNeuralSearchFairView(ir_db);
     TestSideDeckAndBo3Invariants(ir_db);
+    TestHistoryAndArchetypeFoW(ir_db);
+    TestOnnxDualVersionCompat(ir_db);
+    TestNeuralSearchQuiescentPuct(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";

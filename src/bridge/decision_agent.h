@@ -54,6 +54,15 @@ struct LegalAction {
     bool is_bytes_response = false;
 };
 
+struct PublicHistoryEvent {
+    uint8_t actor = 0;
+    uint32_t turn = 0;
+    uint16_t phase = 0;
+    uint8_t event_kind = 0; // 0=activate, 1=summon, 2=sp_summon, 3=attack, 4=set, 5=chain_negate, 6=other
+    uint32_t card_code = 0; // Only populated for publicly visible cards; facedown/set MUST be 0
+    uint8_t chain_depth = 0;
+};
+
 struct DecisionContext {
     DecisionType type = DecisionType::IdleCmd;
     uint8_t player = 0;
@@ -63,6 +72,7 @@ struct DecisionContext {
     FullDuelState state;
     std::vector<LegalAction> legal_actions;
     const BeliefSnapshot* belief = nullptr;
+    const std::vector<PublicHistoryEvent>* public_history = nullptr;
     uint32_t turn_summon_count = 0;
 };
 

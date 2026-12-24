@@ -305,6 +305,32 @@ bool OnnxPolicyValueModel::Load(const std::string& model_path, std::string* err_
         const std::string sp = p.string();
         impl_->session = std::make_unique<Ort::Session>(*impl_->env, sp.c_str(), session_opts);
 #endif
+        // Auto-detect ONNX input signature for seamless v1 (32-dim) & v2 (48-dim + history) compatibility
+        expected_global_dim_ = 32;
+        has_history_input_ = false;
+        bool saw_history = false;
+        bool saw_history_mask = false;
+        Ort::AllocatorWithDefaultOptions allocator;
+        const size_t n_inputs = impl_->session->GetInputCount();
+        for (size_t i = 0; i < n_inputs; ++i) {
+            auto name_alloc = impl_->session->GetInputNameAllocated(i, allocator);
+            const std::string in_name = name_alloc.get() ? std::string(name_alloc.get()) : std::string();
+            if (in_name == "global") {
+                const auto ti = impl_->session->GetInputTypeInfo(i);
+                const auto si = ti.GetTensorTypeAndShapeInfo();
+                const auto shape = si.GetShape();
+                if (shape.size() >= 2 && (shape[1] == 32 || shape[1] == 48)) {
+                    expected_global_dim_ = static_cast<size_t>(shape[1]);
+                } else if (shape.size() >= 2 && shape[1] > 0) {
+                    expected_global_dim_ = static_cast<size_t>(shape[1]);
+                }
+            } else if (in_name == "history") {
+                saw_history = true;
+            } else if (in_name == "history_mask") {
+                saw_history_mask = true;
+            }
+        }
+        has_history_input_ = saw_history && saw_history_mask;
         impl_->loaded = true;
         return true;
     } catch (const std::exception& e) {
@@ -334,9 +360,11 @@ OnnxEvalResult OnnxPolicyValueModel::Evaluate(const TensorObservation& obs) cons
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    // global: (1, 32)
-    std::array<float, kGlobalFeatDim> g_buf = obs.global_feats;
-    std::array<int64_t, 2> g_shape = {1, static_cast<int64_t>(kGlobalFeatDim)};
+    // global: (1, expected_global_dim_) — slices 0..31 automatically for legacy v1 ONNX models
+    const size_t g_dim = std::min<size_t>(expected_global_dim_, kGlobalFeatDim);
+    std::vector<float> g_buf(expected_global_dim_, 0.0f);
+    std::copy_n(obs.global_feats.begin(), g_dim, g_buf.begin());
+    std::array<int64_t, 2> g_shape = {1, static_cast<int64_t>(expected_global_dim_)};
 
     // entities: (1, max(1, N), 48); entity_mask: (1, max(1, N))
     const bool has_entities = !obs.entity_feats.empty();
@@ -372,24 +400,57 @@ OnnxEvalResult OnnxPolicyValueModel::Evaluate(const TensorObservation& obs) cons
     std::array<int64_t, 3> a_shape = {1, static_cast<int64_t>(na), static_cast<int64_t>(kActionFeatDim)};
     std::array<int64_t, 2> am_shape = {1, static_cast<int64_t>(na)};
 
-    std::array<Ort::Value, 5> inputs = {
-        Ort::Value::CreateTensor<float>(*impl_->mem_info, g_buf.data(), g_buf.size(), g_shape.data(), g_shape.size()),
-        Ort::Value::CreateTensor<float>(*impl_->mem_info, e_buf.data(), e_buf.size(), e_shape.data(), e_shape.size()),
-        Ort::Value::CreateTensor<bool>(*impl_->mem_info, reinterpret_cast<bool*>(em_buf.data()), em_buf.size(), em_shape.data(), em_shape.size()),
-        Ort::Value::CreateTensor<float>(*impl_->mem_info, a_buf.data(), a_buf.size(), a_shape.data(), a_shape.size()),
-        Ort::Value::CreateTensor<bool>(*impl_->mem_info, reinterpret_cast<bool*>(am_buf.data()), am_buf.size(), am_shape.data(), am_shape.size())
-    };
+    // history: (1, max(1, H), 24); history_mask: (1, max(1, H)) (only passed if model expects them)
+    const bool has_history = !obs.history_feats.empty();
+    const size_t nh = has_history ? std::min<size_t>(obs.history_feats.size(), kMaxHistory) : 1;
+    std::vector<float> h_buf;
+    std::vector<uint8_t> hm_buf;
+    std::array<int64_t, 3> h_shape = {1, static_cast<int64_t>(nh), static_cast<int64_t>(kHistoryFeatDim)};
+    std::array<int64_t, 2> hm_shape = {1, static_cast<int64_t>(nh)};
 
-    static constexpr const char* kInputNames[5] = {
-        "global", "entities", "entity_mask", "actions", "action_mask"
-    };
+    std::vector<Ort::Value> inputs;
+    std::vector<const char*> input_names;
+    inputs.reserve(has_history_input_ ? 7 : 5);
+    input_names.reserve(has_history_input_ ? 7 : 5);
+
+    inputs.push_back(Ort::Value::CreateTensor<float>(*impl_->mem_info, g_buf.data(), g_buf.size(), g_shape.data(), g_shape.size()));
+    input_names.push_back("global");
+    inputs.push_back(Ort::Value::CreateTensor<float>(*impl_->mem_info, e_buf.data(), e_buf.size(), e_shape.data(), e_shape.size()));
+    input_names.push_back("entities");
+    inputs.push_back(Ort::Value::CreateTensor<bool>(*impl_->mem_info, reinterpret_cast<bool*>(em_buf.data()), em_buf.size(), em_shape.data(), em_shape.size()));
+    input_names.push_back("entity_mask");
+    inputs.push_back(Ort::Value::CreateTensor<float>(*impl_->mem_info, a_buf.data(), a_buf.size(), a_shape.data(), a_shape.size()));
+    input_names.push_back("actions");
+    inputs.push_back(Ort::Value::CreateTensor<bool>(*impl_->mem_info, reinterpret_cast<bool*>(am_buf.data()), am_buf.size(), am_shape.data(), am_shape.size()));
+    input_names.push_back("action_mask");
+
+    if (has_history_input_) {
+        h_buf.assign(nh * kHistoryFeatDim, 0.0f);
+        hm_buf.assign(nh, 0);
+        if (has_history) {
+            const size_t start = (obs.history_feats.size() > kMaxHistory)
+                                     ? (obs.history_feats.size() - kMaxHistory)
+                                     : 0;
+            for (size_t i = 0; i < nh; ++i) {
+                std::copy(obs.history_feats[start + i].begin(),
+                          obs.history_feats[start + i].end(),
+                          h_buf.begin() + static_cast<std::ptrdiff_t>(i * kHistoryFeatDim));
+                hm_buf[i] = 1;
+            }
+        }
+        inputs.push_back(Ort::Value::CreateTensor<float>(*impl_->mem_info, h_buf.data(), h_buf.size(), h_shape.data(), h_shape.size()));
+        input_names.push_back("history");
+        inputs.push_back(Ort::Value::CreateTensor<bool>(*impl_->mem_info, reinterpret_cast<bool*>(hm_buf.data()), hm_buf.size(), hm_shape.data(), hm_shape.size()));
+        input_names.push_back("history_mask");
+    }
+
     static constexpr const char* kOutputNames[2] = {
         "policy_logits", "value"
     };
 
     auto outputs = impl_->session->Run(
         Ort::RunOptions{nullptr},
-        kInputNames,
+        input_names.data(),
         inputs.data(),
         inputs.size(),
         kOutputNames,

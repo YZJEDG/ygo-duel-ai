@@ -7,6 +7,28 @@
 
 namespace ygo_ai {
 
+namespace {
+
+bool HasSetcodeFamily(const CardIR& ir, uint32_t family) {
+    for (uint32_t sc : ir.setcodes) {
+        if ((sc & 0xfffU) == family || sc == family) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NameContainsAny(const std::string& name, std::initializer_list<const char*> needles) {
+    for (const char* n : needles) {
+        if (name.find(n) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 nlohmann::json BeliefSnapshot::ToJson() const {
     nlohmann::json ht = nlohmann::json::array();
     for (const auto& b : handtrap_beliefs) {
@@ -23,7 +45,15 @@ nlohmann::json BeliefSnapshot::ToJson() const {
         {"opp_facedown_field_count", opp_facedown_field_count},
         {"opp_deck_count", opp_deck_count},
         {"opp_revealed_unique_cards", opp_revealed_unique_cards},
-        {"handtrap_beliefs", std::move(ht)}
+        {"handtrap_beliefs", std::move(ht)},
+        {"archetype_profile", {
+            {"reflect_threat", archetype_profile.reflect_threat},
+            {"otk_threat", archetype_profile.otk_threat},
+            {"burn_ftk_threat", archetype_profile.burn_ftk_threat},
+            {"heavy_trap_threat", archetype_profile.heavy_trap_threat},
+            {"combo_meta_threat", archetype_profile.combo_meta_threat},
+            {"handtrap_density", archetype_profile.handtrap_density}
+        }}
     };
 }
 
@@ -83,6 +113,10 @@ void BeliefEngine::Reset(uint8_t perspective_player) {
     opp_unknown_hand_count_ = 0;
     opp_facedown_field_count_ = 0;
     opp_deck_count_ = 0;
+    opp_chain_events_ = 0;
+    opp_summon_windows_ = 0;
+    opp_battle_events_ = 0;
+    max_turn_summons_seen_ = 0;
     opp_known_card_counts_.clear();
     InitDefaultPriors();
 }
@@ -149,6 +183,20 @@ void BeliefEngine::ObserveState(const FullDuelState& state) {
 void BeliefEngine::ObserveTimingWindow(const TimingWindowEvent& evt) {
     if (evt.window_player == perspective_player_) {
         return;
+    }
+    if (evt.player_activated && evt.had_optional_chain) {
+        ++opp_chain_events_;
+    }
+    if (evt.is_summon_window) {
+        ++opp_summon_windows_;
+    }
+    if (evt.turn_summon_count > max_turn_summons_seen_) {
+        max_turn_summons_seen_ = evt.turn_summon_count;
+    }
+    if (evt.phase == PHASE_BATTLE_START || evt.phase == PHASE_BATTLE_STEP ||
+        evt.phase == PHASE_DAMAGE || evt.phase == PHASE_DAMAGE_CAL ||
+        evt.phase == PHASE_BATTLE) {
+        ++opp_battle_events_;
     }
     if (evt.player_activated || !evt.had_optional_chain) {
         return;
@@ -259,6 +307,101 @@ BeliefSnapshot BeliefEngine::GetSnapshot() const {
               [](const HandtrapBelief& a, const HandtrapBelief& b) {
                   return a.probability > b.probability;
               });
+
+    // Compute 6-axis opponent archetype profile STRICTLY from public known cards & public windows.
+    uint32_t total_known = 0;
+    float reflect_hits = 0.0f;
+    float otk_hits = 0.0f;
+    float burn_hits = 0.0f;
+    float trap_hits = 0.0f;
+    float combo_hits = 0.0f;
+    float ht_hits = 0.0f;
+
+    if (ir_db_) {
+        for (const auto& kv : opp_known_card_counts_) {
+            const uint32_t code = kv.first;
+            const uint32_t cnt = kv.second;
+            total_known += cnt;
+            const CardIR* ir = ir_db_->Find(code);
+            if (!ir) {
+                continue;
+            }
+            const float w = static_cast<float>(cnt);
+            const bool is_monster = (ir->type & TYPE_MONSTER) != 0;
+            const bool is_spell = (ir->type & TYPE_SPELL) != 0;
+            const bool is_trap = (ir->type & TYPE_TRAP) != 0;
+            const bool is_counter_trap = is_trap && ((ir->type & TYPE_COUNTER) != 0);
+            const bool is_equip = is_spell && ((ir->type & TYPE_EQUIP) != 0);
+
+            // 1. Reflect threat (Mikanko 0x18d, Yubel 0x1a5, 0/0 reflect bodies)
+            if (HasSetcodeFamily(*ir, 0x18dU) || HasSetcodeFamily(*ir, 0x1a5U) ||
+                NameContainsAny(ir->name, {"御巫", "于贝尔", "尤贝尔", "Mikanko", "Yubel"}) ||
+                (is_monster && ir->atk == 0 && ir->def == 0 && ir->HasCategory("DAMAGE"))) {
+                reflect_hits += w * 2.0f;
+            } else if (is_equip && ir->HasCategory("DAMAGE")) {
+                reflect_hits += w;
+            }
+
+            // 2. OTK threat (Tenpai 0x1aa, Lunalight 0xdf, high ATK beaters)
+            if (HasSetcodeFamily(*ir, 0x1aaU) || HasSetcodeFamily(*ir, 0xdfU) ||
+                NameContainsAny(ir->name, {"天杯", "月光", "Tenpai", "Lunalight"})) {
+                otk_hits += w * 2.0f;
+            } else if ((is_monster && ir->atk >= 2400) || ir->HasCategory("ATKCHANGE")) {
+                otk_hits += w * 0.7f;
+            }
+
+            // 3. Burn / FTK threat
+            if ((!is_equip && ir->HasCategory("DAMAGE")) ||
+                NameContainsAny(ir->name, {"连锁爆击", "波动加农", "破坏轮", "停战协定", "Chain Strike"})) {
+                burn_hits += w * 1.8f;
+            }
+
+            // 4. Heavy trap threat (Labrynth 0x17e, Traptrix 0x08a, counter/normal traps)
+            if (HasSetcodeFamily(*ir, 0x17eU) || HasSetcodeFamily(*ir, 0x08aU) ||
+                NameContainsAny(ir->name, {"白银之城", "拉比林斯", "虫惑魔", "Labrynth", "Traptrix"})) {
+                trap_hits += w * 1.8f;
+            } else if (is_counter_trap) {
+                trap_hits += w * 1.5f;
+            } else if (is_trap) {
+                trap_hits += w;
+            }
+
+            // 5. Combo / meta expansion density
+            if (ir->HasCategory("SPECIAL_SUMMON") || ir->HasCategory("SEARCH") ||
+                ir->HasCategory("TOHAND") || ir->HasCategory("FUSION_SUMMON")) {
+                combo_hits += w;
+            }
+
+            // 6. Observed handtrap count
+            if (ir->is_handtrap || !ClassifyHandtrapTag(code, ir_db_).empty()) {
+                ht_hits += w;
+            }
+        }
+    }
+
+    const float denom = std::max(4.0f, static_cast<float>(total_known));
+    float belief_mean = 0.0f;
+    if (!beliefs_.empty()) {
+        double sum = 0.0;
+        for (const auto& b : beliefs_) {
+            sum += b.probability;
+        }
+        belief_mean = static_cast<float>(sum / static_cast<double>(beliefs_.size()));
+    }
+
+    const float battle_sig = std::clamp(static_cast<float>(opp_battle_events_) / 6.0f, 0.0f, 1.0f);
+    const float chain_sig = std::clamp(static_cast<float>(opp_chain_events_) / 10.0f, 0.0f, 1.0f);
+    const float summon_sig = std::clamp(static_cast<float>(max_turn_summons_seen_) / 8.0f, 0.0f, 1.0f);
+    const float facedown_sig = std::clamp(static_cast<float>(opp_facedown_field_count_) / 5.0f, 0.0f, 1.0f);
+
+    ArchetypeProfile prof;
+    prof.reflect_threat = std::clamp(reflect_hits / denom, 0.0f, 1.0f);
+    prof.otk_threat = std::clamp(0.75f * (otk_hits / denom) + 0.25f * battle_sig, 0.0f, 1.0f);
+    prof.burn_ftk_threat = std::clamp(0.80f * (burn_hits / denom) + 0.20f * chain_sig, 0.0f, 1.0f);
+    prof.heavy_trap_threat = std::clamp(0.70f * (trap_hits / denom) + 0.30f * facedown_sig, 0.0f, 1.0f);
+    prof.combo_meta_threat = std::clamp(0.60f * (combo_hits / denom) + 0.40f * summon_sig, 0.0f, 1.0f);
+    prof.handtrap_density = std::clamp(0.45f * (ht_hits / denom) + 0.55f * belief_mean, 0.0f, 1.0f);
+    snap.archetype_profile = prof;
     return snap;
 }
 

@@ -317,7 +317,11 @@ bool SelectSumDFS(const std::vector<std::pair<int32_t, int32_t>>& params,
     return false;
 }
 
-void DeterminizeHiddenState(intptr_t pduel, uint8_t perspective_player, uint32_t det_seed) {
+void DeterminizeHiddenState(
+    intptr_t pduel,
+    uint8_t perspective_player,
+    uint32_t det_seed,
+    uint32_t forced_opp_handtrap_code = 0) {
     if (pduel == 0 || perspective_player > 1) {
         return;
     }
@@ -357,6 +361,18 @@ void DeterminizeHiddenState(intptr_t pduel, uint8_t perspective_player, uint32_t
     }
     if (pool.size() > 1) {
         std::shuffle(pool.begin(), pool.end(), rng);
+        // Fair counterfactual handtrap injection: search the ENTIRE shuffled pool (hidden hand + deck)
+        // so it behaves purely as conditional posterior sampling and NEVER peeks opponent's true hand.
+        if (forced_opp_handtrap_code != 0 && hidden_hand_cnt > 0) {
+            for (size_t i = 0; i < pool.size(); ++i) {
+                if (pool[i] && pool[i]->data.code == forced_opp_handtrap_code) {
+                    if (i != 0) {
+                        std::swap(pool[0], pool[i]);
+                    }
+                    break;
+                }
+            }
+        }
         for (size_t k = 0; k < hidden_hand_cnt; ++k) {
             card* c = pool[k];
             const size_t slot = hidden_hand_slots[k];
@@ -460,7 +476,9 @@ DuelResult DriveDuelLoop(
     uint32_t forced_first_action_index,
     bool has_forced_action,
     bool stop_after_prefix,
-    uint32_t stop_after_post_prefix_steps = 0) {
+    uint32_t stop_after_post_prefix_steps = 0,
+    uint32_t quiescent_extra_steps = 0,
+    uint32_t forced_opp_handtrap_code = 0) {
     DuelResult result;
     const uint32_t err_before = g_env.script_errors;
 
@@ -478,6 +496,25 @@ DuelResult DriveDuelLoop(
     std::string last_msg_name;
     std::string last_diag;
     uint32_t turn_summon_count = 0;
+    uint16_t cur_phase = 0;
+    uint8_t cur_chain_depth = 0;
+    std::vector<uint8_t> chain_actors;
+    std::vector<PublicHistoryEvent> public_history;
+    public_history.reserve(64);
+    auto push_history = [&](uint8_t actor, uint8_t event_kind, uint32_t card_code, uint8_t chain_depth) {
+        PublicHistoryEvent ev;
+        ev.actor = actor;
+        ev.turn = result.turns;
+        ev.phase = cur_phase;
+        ev.event_kind = event_kind;
+        // Strict FoW guard: set/facedown events MUST NEVER carry card_code
+        ev.card_code = (event_kind == 4) ? 0U : card_code;
+        ev.chain_depth = chain_depth;
+        if (public_history.size() >= 64) {
+            public_history.erase(public_history.begin());
+        }
+        public_history.push_back(ev);
+    };
     bool last_was_summon = false;
     bool pending_opp_check = false;
     uint8_t pending_actor = 0;
@@ -524,12 +561,13 @@ DuelResult DriveDuelLoop(
                 }
 
                 if (do_determinize && !determinized_done) {
-                    DeterminizeHiddenState(pduel, det_perspective, det_seed);
+                    DeterminizeHiddenState(pduel, det_perspective, det_seed, forced_opp_handtrap_code);
                     determinized_done = true;
                 }
 
                 ctx.state = ExportFullState(pduel, ctx.player);
                 ctx.turn_summon_count = turn_summon_count;
+                ctx.public_history = &public_history;
                 if (!cfg.fast_rollout_mode) {
                     result.fog_of_war_violations += CheckFogOfWar(ctx.state);
                 }
@@ -554,8 +592,10 @@ DuelResult DriveDuelLoop(
                     if (!result.has_sample_state && result.decisions == 2) {
                         result.sample_state = ctx.state;
                         result.has_sample_state = true;
+                        result.sample_history = public_history;
                         result.sample_context = ctx;
                         result.sample_context.belief = nullptr;
+                        result.sample_context.public_history = nullptr; // avoid dangling self-pointer on move/return
                         result.has_sample_context = true;
                     }
                 }
@@ -635,7 +675,16 @@ DuelResult DriveDuelLoop(
                 ++result.decisions;
                 if (!in_replay && stop_after_post_prefix_steps > 0) {
                     ++post_prefix_steps;
-                    if (post_prefix_steps >= stop_after_post_prefix_steps) {
+                    const bool in_chain = (cur_chain_depth > 0);
+                    const bool in_damage_window =
+                        (cur_phase == PHASE_BATTLE_STEP ||
+                         cur_phase == PHASE_DAMAGE ||
+                         cur_phase == PHASE_DAMAGE_CAL);
+                    const uint32_t hard_cap = stop_after_post_prefix_steps + quiescent_extra_steps;
+                    const bool should_stop =
+                        (post_prefix_steps >= hard_cap) ||
+                        (post_prefix_steps >= stop_after_post_prefix_steps && !in_chain && !in_damage_window);
+                    if (should_stop) {
                         DecisionContext leaf_ctx;
                         leaf_ctx.type = DecisionType::IdleCmd;
                         leaf_ctx.player = det_perspective;
@@ -644,8 +693,10 @@ DuelResult DriveDuelLoop(
                         result.fog_of_war_violations += CheckFogOfWar(leaf_ctx.state);
                         result.sample_state = leaf_ctx.state;
                         result.has_sample_state = true;
+                        result.sample_history = public_history;
                         result.sample_context = std::move(leaf_ctx);
                         result.sample_context.belief = nullptr;
+                        result.sample_context.public_history = nullptr; // caller binds &r.sample_history
                         result.has_sample_context = true;
                         ended = true;
                     }
@@ -684,7 +735,7 @@ DuelResult DriveDuelLoop(
                 last_was_summon = false;
                 break;
             case MSG_NEW_PHASE:
-                r.ReadU16();
+                cur_phase = r.ReadU16();
                 break;
             case MSG_DRAW: {
                 const uint8_t p = r.ReadU8();
@@ -736,9 +787,13 @@ DuelResult DriveDuelLoop(
             case MSG_POS_CHANGE:
                 r.Skip(9);
                 break;
-            case MSG_SET:
-                r.Skip(8);
+            case MSG_SET: {
+                r.ReadU32(); // code intentionally discarded for strict FoW
+                const uint32_t info_loc = r.ReadU32();
+                const uint8_t actor = static_cast<uint8_t>(info_loc & 0xffU);
+                push_history(actor, 4, 0U, cur_chain_depth);
                 break;
+            }
             case MSG_SWAP:
                 r.Skip(16);
                 break;
@@ -747,26 +802,52 @@ DuelResult DriveDuelLoop(
                 break;
             case MSG_SUMMONING:
             case MSG_SPSUMMONING:
-            case MSG_FLIPSUMMONING:
-                r.Skip(8);
+            case MSG_FLIPSUMMONING: {
+                const uint32_t code = r.ReadU32();
+                const uint32_t info_loc = r.ReadU32();
+                const uint8_t actor = static_cast<uint8_t>(info_loc & 0xffU);
+                const uint8_t pos = static_cast<uint8_t>((info_loc >> 24) & 0xffU);
+                const bool is_public = (pos & POS_FACEDOWN) == 0;
+                const uint8_t kind = (msg == MSG_SPSUMMONING) ? 2 : 1;
+                push_history(actor, kind, is_public ? code : 0U, cur_chain_depth);
                 break;
+            }
             case MSG_SUMMONED:
             case MSG_SPSUMMONED:
             case MSG_FLIPSUMMONED:
                 ++turn_summon_count;
                 last_was_summon = true;
                 break;
-            case MSG_CHAINING:
-                r.Skip(16);
+            case MSG_CHAINING: {
+                const uint32_t code = r.ReadU32();
+                r.ReadU32(); // info_loc
+                const uint8_t ctrl = r.ReadU8();
+                r.Skip(6); // loc(1) + seq(1) + desc(4)
+                const uint8_t chain_count = r.ReadU8();
+                cur_chain_depth = chain_count;
+                chain_actors.push_back(ctrl);
+                push_history(ctrl, 0, code, chain_count);
                 break;
+            }
             case MSG_CHAINED:
             case MSG_CHAIN_SOLVING:
             case MSG_CHAIN_SOLVED:
-            case MSG_CHAIN_NEGATED:
-            case MSG_CHAIN_DISABLED:
                 r.Skip(1);
                 break;
+            case MSG_CHAIN_NEGATED:
+            case MSG_CHAIN_DISABLED: {
+                const uint8_t idx = r.ReadU8();
+                uint8_t neg_actor = 0;
+                if (idx >= 1 && idx <= chain_actors.size()) {
+                    // Opponent of the negated chain link acted as the negator
+                    neg_actor = static_cast<uint8_t>(1 - (chain_actors[idx - 1] & 1U));
+                }
+                push_history(neg_actor, 5, 0U, idx);
+                break;
+            }
             case MSG_CHAIN_END:
+                cur_chain_depth = 0;
+                chain_actors.clear();
                 break;
             case MSG_DAMAGE:
             case MSG_RECOVER:
@@ -774,9 +855,13 @@ DuelResult DriveDuelLoop(
             case MSG_PAY_LPCOST:
                 r.Skip(5);
                 break;
-            case MSG_ATTACK:
-                r.Skip(8);
+            case MSG_ATTACK: {
+                const uint32_t atk_loc = r.ReadU32();
+                r.ReadU32(); // target_loc
+                const uint8_t actor = static_cast<uint8_t>(atk_loc & 0xffU);
+                push_history(actor, 3, 0U, cur_chain_depth);
                 break;
+            }
             case MSG_BATTLE:
                 r.Skip(26);
                 break;
@@ -1527,7 +1612,8 @@ DuelResult DuelRunner::SimulateFromReplay(
     IDecisionAgent& p0_rollout,
     IDecisionAgent& p1_rollout,
     const CardIRDatabase* ir_db,
-    const BeliefSnapshot* /*belief_hint*/) {
+    const BeliefSnapshot* /*belief_hint*/,
+    uint32_t forced_opp_handtrap_code) {
     intptr_t sandbox = CreateAndStartDuel(cfg);
     if (sandbox == 0) {
         DuelResult err;
@@ -1540,7 +1626,7 @@ DuelResult DuelRunner::SimulateFromReplay(
     DuelResult r = DriveDuelLoop(
         sandbox, sim_cfg, p0_rollout, p1_rollout, ir_db,
         &prefix_actions, true, perspective_player, determinization_seed,
-        forced_first_action_index, has_forced_action, false);
+        forced_first_action_index, has_forced_action, false, 0, 0, forced_opp_handtrap_code);
     end_duel(sandbox);
     return r;
 }
@@ -1555,7 +1641,9 @@ DuelResult DuelRunner::EvaluateAfterReplaySteps(
     IDecisionAgent& p0_rollout,
     IDecisionAgent& p1_rollout,
     const CardIRDatabase* ir_db,
-    const BeliefSnapshot* /*belief_hint*/) {
+    const BeliefSnapshot* /*belief_hint*/,
+    uint32_t quiescent_extra_steps,
+    uint32_t forced_opp_handtrap_code) {
     intptr_t sandbox = CreateAndStartDuel(cfg);
     if (sandbox == 0) {
         DuelResult err;
@@ -1568,7 +1656,10 @@ DuelResult DuelRunner::EvaluateAfterReplaySteps(
     DuelResult r = DriveDuelLoop(
         sandbox, sim_cfg, p0_rollout, p1_rollout, ir_db,
         &prefix_actions, true, perspective_player, determinization_seed,
-        forced_first_action_index, true, false, std::max<uint32_t>(1, max_post_prefix_steps));
+        forced_first_action_index, true, false,
+        std::max<uint32_t>(1, max_post_prefix_steps),
+        quiescent_extra_steps,
+        forced_opp_handtrap_code);
     end_duel(sandbox);
     return r;
 }

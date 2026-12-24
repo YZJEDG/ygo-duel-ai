@@ -131,6 +131,9 @@ def _run_collection_batch(
     gamma: float,
     out_jsonl: Path,
     label: str,
+    collect_agent: str = "onnx_pv",
+    search_budget: int = 8,
+    search_max_ms: float = 40.0,
 ) -> dict:
     cmd = [
         str(harness),
@@ -139,16 +142,18 @@ def _run_collection_batch(
         "--seed", str(seed),
         "--deck0", str(deck0),
         "--deck1", str(deck1),
-        "--p0-agent", "onnx_pv",
+        "--p0-agent", collect_agent,
         "--p0-onnx-model", str(p0_onnx),
         "--p1-agent", p1_kind,
         "--nn-temp", f"{nn_temp:.4f}",
         "--gamma", f"{gamma:.6f}",
         "--dump-dataset", str(out_jsonl),
     ]
-    if p1_kind == "onnx_pv":
+    if collect_agent == "neural_search" or p1_kind == "neural_search":
+        cmd.extend(["--search-budget", str(search_budget), "--search-max-ms", f"{search_max_ms:.2f}"])
+    if p1_kind in ("onnx_pv", "neural_search"):
         if p1_onnx is None:
-            raise ValueError(f"p1_onnx is required when p1_kind=onnx_pv ({label})")
+            raise ValueError(f"p1_onnx is required when p1_kind={p1_kind} ({label})")
         cmd.extend(["--p1-onnx-model", str(p1_onnx)])
 
     t0 = time.monotonic()
@@ -288,6 +293,46 @@ def _pick_matchup_decks(decks: List[Path], mirror_ratio: float, rng: random.Rand
     return d0, d1
 
 
+def _pfsp_weight(win_rate: float) -> float:
+    """Prioritized Fictitious Self-Play weight: focus on harder opponents."""
+    wr = max(0.0, min(1.0, float(win_rate)))
+    return (1.0 - wr) ** 2 + 0.05
+
+
+def _pfsp_pick_opponent(
+    candidates: List[Path],
+    pfsp_stats: dict,
+    rng: random.Random,
+) -> Path:
+    if len(candidates) == 1:
+        return candidates[0]
+    weights: List[float] = []
+    for cand in candidates:
+        key = cand.name
+        rec = pfsp_stats.get(key)
+        if rec and int(rec.get("games", 0)) > 0:
+            wr = float(rec.get("wins", 0.0)) / float(rec["games"])
+        else:
+            wr = 0.5
+        weights.append(_pfsp_weight(wr))
+    return rng.choices(candidates, weights=weights, k=1)[0]
+
+
+def _update_pfsp_stat(pfsp_stats: dict, opp_key: str, agent_wins: float, games: int, ema: float = 0.25) -> None:
+    if games <= 0:
+        return
+    rec = pfsp_stats.get(opp_key)
+    if not rec:
+        pfsp_stats[opp_key] = {"wins": round(float(agent_wins), 3), "games": int(games)}
+        return
+    old_g = float(rec.get("games", 0))
+    old_w = float(rec.get("wins", 0.0))
+    # Exponential decay blend so recent strength dominates
+    eff_g = old_g * (1.0 - ema) + float(games)
+    eff_w = old_w * (1.0 - ema) + float(agent_wins)
+    pfsp_stats[opp_key] = {"wins": round(eff_w, 3), "games": max(1, int(round(eff_g)))}
+
+
 def _build_collection_plan(
     iter_idx: int,
     total_pairs: int,
@@ -298,15 +343,18 @@ def _build_collection_plan(
     decks: List[Path],
     mirror_ratio: float,
     rng: random.Random,
+    pfsp: bool = False,
+    pfsp_stats: dict | None = None,
+    stress_decks: List[Path] | None = None,
 ) -> List[Tuple[str, int, int, Path, Path, str, Path | None]]:
     """Return list of (label, pairs, seed, deck0, deck1, p1_kind, p1_onnx).
 
-    In multi-deck mode, splits into finer matchups (2-4 pairs per matchup) for broad
-    heterogeneous coverage while amortizing C++ Card-IR load time.
+    When pfsp=True, prioritizes harder historical pool opponents by w_i ~ (1 - wr_i)^2 + 0.05
+    and mixes in M8 stress decks alongside regular pool decks and ir_heuristic.
     """
     valid_pool = [p for p in pool_paths if p.exists()]
-    heur_pairs = max(1, int(round(total_pairs * 0.15))) if total_pairs >= 4 else 0
-    pool_pairs = int(round(total_pairs * 0.25)) if valid_pool else 0
+    heur_pairs = max(1, int(round(total_pairs * (0.20 if pfsp else 0.15)))) if total_pairs >= 4 else 0
+    pool_pairs = int(round(total_pairs * (0.35 if pfsp else 0.25))) if valid_pool else 0
     if heur_pairs + pool_pairs > total_pairs:
         pool_pairs = max(0, total_pairs - heur_pairs)
     self_pairs = total_pairs - heur_pairs - pool_pairs
@@ -316,8 +364,14 @@ def _build_collection_plan(
             return 0
         if len(decks) <= 1:
             return max(1, min(single_cap, cat_pairs))
-        # Target ~3 pairs per distinct deck matchup in multi-deck mode
         return max(min(single_cap, cat_pairs), (cat_pairs + 2) // 3)
+
+    def _pick_decks() -> Tuple[Path, Path]:
+        if pfsp and stress_decks and rng.random() < 0.25:
+            d0 = rng.choice(decks)
+            d1 = rng.choice(stress_decks)
+            return d0, d1
+        return _pick_matchup_decks(decks, mirror_ratio, rng)
 
     iter_seed_base = seed_base + iter_idx * 100000
     next_seed = iter_seed_base
@@ -325,20 +379,23 @@ def _build_collection_plan(
 
     self_chunks = _split_pairs(self_pairs, _chunk_count(self_pairs, max(1, workers)))
     for ci, cp in enumerate(self_chunks):
-        d0, d1 = _pick_matchup_decks(decks, mirror_ratio, rng)
+        d0, d1 = _pick_decks()
         plan.append((f"self_{ci}", cp, next_seed, d0, d1, "onnx_pv", champion_onnx))
         next_seed += cp + 10
 
     pool_chunks = _split_pairs(pool_pairs, _chunk_count(pool_pairs, max(1, min(len(valid_pool), workers)))) if valid_pool else []
     for ci, cp in enumerate(pool_chunks):
-        d0, d1 = _pick_matchup_decks(decks, mirror_ratio, rng)
-        opp = rng.choice(valid_pool)
+        d0, d1 = _pick_decks()
+        if pfsp and pfsp_stats is not None:
+            opp = _pfsp_pick_opponent(valid_pool, pfsp_stats, rng)
+        else:
+            opp = rng.choice(valid_pool)
         plan.append((f"pool_{ci}", cp, next_seed, d0, d1, "onnx_pv", opp))
         next_seed += cp + 10
 
     heur_chunks = _split_pairs(heur_pairs, _chunk_count(heur_pairs, max(1, min(2, workers))))
     for ci, cp in enumerate(heur_chunks):
-        d0, d1 = _pick_matchup_decks(decks, mirror_ratio, rng)
+        d0, d1 = _pick_decks()
         plan.append((f"heur_{ci}", cp, next_seed, d0, d1, "ir_heuristic", None))
         next_seed += cp + 10
 
@@ -413,6 +470,8 @@ def _run_training(
     max_samples: int,
     max_minutes: float,
     seed: int,
+    arch_preset: str = "baseline",
+    amp: bool = False,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "train.log"
@@ -422,6 +481,7 @@ def _run_training(
         "--csr-shards", *[str(p) for p in shard_paths],
         "--init-from", str(init_pt),
         "--policy-weight-mode", "advantage",
+        "--arch-preset", arch_preset,
         "--out-dir", str(run_dir),
         "--onnx-name", "candidate.onnx",
         "--epochs", str(epochs),
@@ -433,6 +493,8 @@ def _run_training(
         "--max-minutes", f"{max(1.0, max_minutes):.2f}",
         "--seed", str(seed),
     ]
+    if amp:
+        cmd.append("--amp")
 
     t0 = time.monotonic()
     with log_path.open("w", encoding="utf-8") as lf:
@@ -526,6 +588,14 @@ def main() -> int:
     parser.add_argument("--promote-threshold", type=float, default=0.55)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--seed-base", type=int, default=20261250)
+    parser.add_argument("--arch-preset", type=str, default="baseline", choices=["baseline", "teacher_4m"])
+    parser.add_argument("--amp", action="store_true", help="Enable CUDA AMP in trainer")
+    parser.add_argument("--pfsp", action="store_true", help="Enable Prioritized Fictitious Self-Play league sampling")
+    parser.add_argument("--stress-pool", type=str, default="assets/decks/m8_stress", help="Optional M8 stress deck dir for PFSP")
+    parser.add_argument("--collect-agent", type=str, default="onnx_pv", choices=["onnx_pv", "neural_search"])
+    parser.add_argument("--search-budget", type=int, default=8)
+    parser.add_argument("--search-max-ms", type=float, default=40.0)
+    parser.add_argument("--tournament-every", type=int, default=0, help="Run M8 tournament every N iters (0=off)")
     parser.add_argument("--python", type=str, default=sys.executable)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
@@ -570,9 +640,16 @@ def main() -> int:
         if not holdout_list:
             raise FileNotFoundError(f"No .ydk files found in --holdout-pool: {hp_dir}")
 
+    stress_list: List[Path] = []
+    if args.pfsp and args.stress_pool:
+        sp_dir = Path(args.stress_pool)
+        if sp_dir.exists():
+            stress_list = sorted(sp_dir.glob("*.ydk"))
+
     print(
         f"[decks] pool_size={len(deck_list)} holdout_size={len(holdout_list)} "
-        f"mirror_ratio={args.mirror_ratio:.2f}",
+        f"stress_size={len(stress_list)} mirror_ratio={args.mirror_ratio:.2f} "
+        f"arch={args.arch_preset} pfsp={args.pfsp} collect_agent={args.collect_agent}",
         flush=True,
     )
 
@@ -640,6 +717,7 @@ def main() -> int:
             "champion_iter": 0,
             "best_heuristic_wr": round(base_heur_wr, 6),
             "pool": [],
+            "pfsp_stats": {},
             "total_games": 0,
             "total_elapsed_sec": 0.0,
             "created_at": _utc_iso_now(),
@@ -679,6 +757,7 @@ def main() -> int:
         print(f"\n=== [{iter_tag}] start ({_utc_iso_now()}) ===", flush=True)
         rng = random.Random(args.seed_base + it * 9973)
         pool_paths = _resolve_pool_paths(work_dir, list(state.get("pool", [])))
+        pfsp_stats = state.setdefault("pfsp_stats", {})
 
         # Step 1: Multi-process mixed collection -> stream convert -> delete temp JSONLs
         plan = _build_collection_plan(
@@ -691,6 +770,9 @@ def main() -> int:
             decks=deck_list,
             mirror_ratio=args.mirror_ratio,
             rng=rng,
+            pfsp=args.pfsp,
+            pfsp_stats=pfsp_stats,
+            stress_decks=stress_list,
         )
         worker_jsonls: List[Path] = []
         collect_t0 = time.monotonic()
@@ -700,31 +782,49 @@ def main() -> int:
 
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool_exec:
-                futs = []
+                futs = {}
                 for label, pairs, seed, d0, d1, p1_kind, p1_onnx in plan:
                     out_jsonl = tmp_dir / f"{iter_tag}_{label}.jsonl"
                     worker_jsonls.append(out_jsonl)
-                    futs.append(
-                        pool_exec.submit(
-                            _run_collection_batch,
-                            harness,
-                            d0,
-                            d1,
-                            pairs,
-                            seed,
-                            champion_onnx,
-                            p1_kind,
-                            p1_onnx,
-                            args.temp,
-                            args.gamma,
-                            out_jsonl,
-                            f"{iter_tag}:{label}",
-                        )
+                    fut = pool_exec.submit(
+                        _run_collection_batch,
+                        harness,
+                        d0,
+                        d1,
+                        pairs,
+                        seed,
+                        champion_onnx,
+                        p1_kind,
+                        p1_onnx,
+                        args.temp,
+                        args.gamma,
+                        out_jsonl,
+                        f"{iter_tag}:{label}",
+                        args.collect_agent,
+                        args.search_budget,
+                        args.search_max_ms,
                     )
+                    futs[fut] = (label, p1_kind, p1_onnx)
                 for fut in concurrent.futures.as_completed(futs):
+                    label, p1_kind, p1_onnx = futs[fut]
                     res = fut.result()
-                    games_collected += int(res.get("total_games", 0))
-                    draws_total += int(res.get('draws_or_unresolved', 0))
+                    g_cnt = int(res.get("total_games", 0))
+                    games_collected += g_cnt
+                    draws_total += int(res.get("draws_or_unresolved", 0))
+                    if args.pfsp and p1_kind == "onnx_pv" and p1_onnx is not None and label.startswith("pool_"):
+                        _update_pfsp_stat(
+                            pfsp_stats,
+                            p1_onnx.name,
+                            float(res.get("agent_a_wins", 0.0)),
+                            g_cnt,
+                        )
+                    elif args.pfsp and p1_kind == "ir_heuristic":
+                        _update_pfsp_stat(
+                            pfsp_stats,
+                            "ir_heuristic",
+                            float(res.get("agent_a_wins", 0.0)),
+                            g_cnt,
+                        )
                     if len(plan) <= 8:
                         print(
                             f"  [collect] {res['_label']} games={res['total_games']} "
@@ -802,6 +902,8 @@ def main() -> int:
                 max_samples=args.max_samples,
                 max_minutes=min(30.0, rem_minutes),
                 seed=args.seed_base + it * 31,
+                arch_preset=args.arch_preset,
+                amp=args.amp,
             )
         except Exception as exc:
             print(f"  [error] Step 2 training failed for {iter_tag}: {exc}", flush=True)
@@ -922,6 +1024,20 @@ def main() -> int:
 
         pruned = _prune_old_shards(shards_dir, keep_shards)
         _cleanup_jsonl_in_dir(tmp_dir)
+        if args.tournament_every > 0 and (it % args.tournament_every == 0):
+            t_script = Path(__file__).resolve().parent / "run_tournament.py"
+            t_out = work_dir / "tournaments" / iter_tag
+            if t_script.exists():
+                print(f"  [tournament] running M8 check -> {t_out}", flush=True)
+                subprocess.run(
+                    [
+                        args.python, str(t_script),
+                        "--preset", "m8_stress",
+                        "--out-dir", str(t_out),
+                        "--model", str(champion_onnx),
+                    ],
+                    check=False,
+                )
         iter_wall_s = round(time.monotonic() - iter_t0, 2)
         hold_str = f"{holdout_heur_wr:.3f}" if holdout_heur_wr >= 0.0 else "N/A"
         print(

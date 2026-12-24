@@ -13,9 +13,14 @@
 namespace ygo_ai {
 
 struct NeuralSearchConfig {
-    uint32_t determinizations = 4;
-    uint32_t max_candidates = 4;
+    uint32_t determinizations = 4; // legacy alias; used if search_budget == 0
+    uint32_t search_budget = 12;   // total PUCT simulations per decision
+    uint32_t max_candidates = 5;
     uint32_t lookahead_steps = 2;
+    uint32_t quiescent_extra_steps = 4;
+    float c_puct = 1.25f;
+    float counterfactual_weight = 0.25f;
+    double max_search_ms = 60.0;
     uint32_t seed = 42;
 };
 

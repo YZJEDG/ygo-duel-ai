@@ -47,6 +47,8 @@ public:
 
     bool Load(const std::string& model_path, std::string* err_msg = nullptr);
     bool IsLoaded() const;
+    size_t ExpectedGlobalDim() const { return expected_global_dim_; }
+    bool HasHistoryInput() const { return has_history_input_; }
     OnnxEvalResult Evaluate(const TensorObservation& obs) const;
 
     static bool IsCompiledWithOnnxRuntime();
@@ -54,6 +56,8 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    size_t expected_global_dim_ = 32;
+    bool has_history_input_ = false;
 };
 
 class OnnxPolicyValueAgent : public IDecisionAgent {

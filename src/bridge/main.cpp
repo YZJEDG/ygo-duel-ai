@@ -34,7 +34,9 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
     bool stdio_tensor,
     const std::shared_ptr<const ygo_ai::OnnxPolicyValueModel>& onnx_model,
     float nn_temp,
-    uint32_t search_dets) {
+    uint32_t search_dets,
+    uint32_t search_budget,
+    double search_max_ms) {
     if (kind == "ir_heuristic") {
         return std::make_unique<ygo_ai::IRHeuristicAgent>(ir_db, seed);
     }
@@ -47,8 +49,11 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
     if (kind == "neural_search") {
         ygo_ai::NeuralSearchConfig ncfg;
         ncfg.determinizations = search_dets;
-        ncfg.max_candidates = 4;
+        ncfg.search_budget = search_budget;
+        ncfg.max_candidates = 5;
         ncfg.lookahead_steps = 2;
+        ncfg.quiescent_extra_steps = 4;
+        ncfg.max_search_ms = search_max_ms;
         ncfg.seed = seed;
         return std::make_unique<ygo_ai::NeuralSearchAgent>(onnx_model, ir_db, ncfg);
     }
@@ -89,6 +94,8 @@ int main(int argc, char* argv[]) {
     std::string p1_onnx_model_path;
     float nn_temp = 0.0f;
     uint32_t search_dets = 4;
+    uint32_t search_budget = 12;
+    double search_max_ms = 60.0;
     std::string match_format = "bo1";
     bool p0_prefer_second = false;
     bool p1_prefer_second = false;
@@ -138,6 +145,10 @@ int main(int argc, char* argv[]) {
             nn_temp = std::stof(argv[++i]);
         } else if (arg == "--search-dets" && i + 1 < argc) {
             search_dets = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--search-budget" && i + 1 < argc) {
+            search_budget = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--search-max-ms" && i + 1 < argc) {
+            search_max_ms = std::stod(argv[++i]);
         } else if (arg == "--match-format" && i + 1 < argc) {
             match_format = argv[++i];
         } else if (arg == "--p0-prefer-second") {
@@ -307,8 +318,8 @@ int main(int argc, char* argv[]) {
         const auto& seat1_model = swapped ? p0_model : p1_model;
         const uint32_t swap_salt = swapped ? 0x9E3779B9U : 0U;
 
-        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U ^ swap_salt, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets);
-        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU ^ swap_salt, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets);
+        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U ^ swap_salt, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets, search_budget, search_max_ms);
+        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU ^ swap_salt, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets, search_budget, search_max_ms);
 
         ygo_ai::DuelRunner runner(cfg);
         const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
@@ -361,7 +372,8 @@ int main(int argc, char* argv[]) {
                     {"action_idx", s.action_idx},
                     {"global", s.tensor_json["global"]},
                     {"entities", s.tensor_json["entities"]},
-                    {"actions", s.tensor_json["actions"]}
+                    {"actions", s.tensor_json["actions"]},
+                    {"history", s.tensor_json["history"]}
                 };
                 dataset_ofs << row.dump() << "\n";
             }

@@ -26,9 +26,11 @@ class Entrant:
     archetype: str
     category: str  # otk | ftk | reflect | control_meta
     deck: str
-    agent: str  # onnx_pv | ir_heuristic | random
+    agent: str  # onnx_pv | neural_search | ir_heuristic | random
     model: str = ""
     prefer_second: bool = False
+    search_budget: int = 0
+    search_max_ms: float = 0.0
 
 
 @dataclass
@@ -114,6 +116,68 @@ def _build_m8_stress_preset(model_path: str) -> List[Entrant]:
     return entrants
 
 
+def _build_m9_verify_preset(legacy_model: str, teacher_model: str) -> List[Entrant]:
+    specs = [
+        ("tenpai_01", "Tenpai", "otk", "assets/decks/m8_stress/tenpai_01.ydk", True),
+        ("mikanko_01", "Mikanko", "reflect", "assets/decks/m8_stress/mikanko_01.ydk", True),
+        ("labrynth_01", "Labrynth", "control_meta", "assets/decks/m8_stress/labrynth_01.ydk", False),
+        ("ryzeal_01", "Ryzeal", "control_meta", "assets/decks/m8_stress/ryzeal_01.ydk", False),
+    ]
+    entrants: List[Entrant] = []
+    for slug, arch, cat, dk, pref_sec in specs:
+        entrants.append(
+            Entrant(
+                id=f"t4m_pv_{slug}",
+                name=f"Teacher4M_PV_{arch}",
+                archetype=arch,
+                category=cat,
+                deck=dk,
+                agent="onnx_pv",
+                model=teacher_model,
+                prefer_second=pref_sec,
+            )
+        )
+        entrants.append(
+            Entrant(
+                id=f"t4m_puct_{slug}",
+                name=f"Teacher4M_PUCT_{arch}",
+                archetype=arch,
+                category=cat,
+                deck=dk,
+                agent="neural_search",
+                model=teacher_model,
+                prefer_second=pref_sec,
+                search_budget=8,
+                search_max_ms=40.0,
+            )
+        )
+        entrants.append(
+            Entrant(
+                id=f"v1_pv_{slug}",
+                name=f"Legacy084M_{arch}",
+                archetype=arch,
+                category=cat,
+                deck=dk,
+                agent="onnx_pv",
+                model=legacy_model,
+                prefer_second=pref_sec,
+            )
+        )
+        entrants.append(
+            Entrant(
+                id=f"hr_{slug}",
+                name=f"Heur_{arch}",
+                archetype=arch,
+                category=cat,
+                deck=dk,
+                agent="ir_heuristic",
+                model="",
+                prefer_second=pref_sec,
+            )
+        )
+    return entrants
+
+
 def _load_entrants_from_json(cfg_path: Path) -> List[Entrant]:
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     items = raw["entrants"] if isinstance(raw, dict) and "entrants" in raw else raw
@@ -129,6 +193,8 @@ def _load_entrants_from_json(cfg_path: Path) -> List[Entrant]:
                 agent=str(item["agent"]),
                 model=str(item.get("model", "")),
                 prefer_second=bool(item.get("prefer_second", False)),
+                search_budget=int(item.get("search_budget", 0)),
+                search_max_ms=float(item.get("search_max_ms", 0.0)),
             )
         )
     return entrants
@@ -265,10 +331,14 @@ def _run_bo3_match(
         "--p0-agent", a.agent,
         "--p1-agent", b.agent,
     ]
-    if a.agent == "onnx_pv":
+    if a.agent in ("onnx_pv", "neural_search"):
         cmd.extend(["--p0-onnx-model", a.model])
-    if b.agent == "onnx_pv":
+    if b.agent in ("onnx_pv", "neural_search"):
         cmd.extend(["--p1-onnx-model", b.model])
+    if a.agent == "neural_search" or b.agent == "neural_search":
+        sb = max(a.search_budget, b.search_budget) or 8
+        sm = max(a.search_max_ms, b.search_max_ms) or 40.0
+        cmd.extend(["--search-budget", str(sb), "--search-max-ms", f"{sm:.2f}"])
     if a.prefer_second:
         cmd.append("--p0-prefer-second")
     if b.prefer_second:
@@ -623,9 +693,10 @@ def _build_report_md(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run OCG World Championship BO3 Swiss + Top Cut tournament.")
-    parser.add_argument("--preset", type=str, default="m8_stress", choices=["m8_stress", ""])
+    parser.add_argument("--preset", type=str, default="m8_stress", choices=["m8_stress", "m9_verify", ""])
     parser.add_argument("--config", type=str, default="", help="Optional JSON entrant config overriding --preset")
     parser.add_argument("--model", type=str, default="data/selfplay/ocg_meta_m75/models/champion.onnx")
+    parser.add_argument("--teacher-model", type=str, default="data/runs/m9_teacher_4m_smoke/model.onnx")
     parser.add_argument("--harness", type=str, default="build/headless_harness.exe")
     parser.add_argument("--out-dir", type=str, default="data/eval/m8_tournament")
     parser.add_argument("--swiss-rounds", type=int, default=0, help="0 = auto ceil(log2(N))")
@@ -638,6 +709,9 @@ def main() -> int:
     if args.config:
         entrant_list = _load_entrants_from_json(Path(args.config))
         title = f"OCG 世界赛战报（自定义配置：`{Path(args.config).name}`）"
+    elif args.preset == "m9_verify":
+        entrant_list = _build_m9_verify_preset(args.model, args.teacher_model)
+        title = "OCG 世界赛战报（M9 验兵：16 席位 Teacher4M PV / Teacher4M PUCT / Legacy 0.84M / IR Heuristic）"
     else:
         entrant_list = _build_m8_stress_preset(args.model)
         title = "OCG 世界赛战报（M8 极限考场：16 席位 `onnx_pv` vs `ir_heuristic`）"
