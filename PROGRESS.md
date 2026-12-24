@@ -1,6 +1,6 @@
 # ygo-duel-ai 项目总进度与路线图（PROGRESS）
 
-> 最后更新：`2026-12-24` | 当前阶段：**M10.5 已完成**（已就绪直连 MDPro3 实机联机 / 待进入 M11）
+> 最后更新：`2026-12-24` | 当前阶段：**M10.7 已完成**（真实 MDPro3 1.4.9 整局完赛 + 数据眼 0 偏差对齐；准备 M10.8 TUI 控制台 / M11 长程训练）
 
 ## 核心原则与架构定位
 - **第一性原理**：在规则内必须赢。纯 `+1/-1` 终局胜率优化（`gamma = 0.995`），**零中间奖励塑形**；LP、卡组与手牌皆可作为燃料，允许“先亏后赚”与不可康 Cost 启动。
@@ -32,7 +32,9 @@
 | **M9** | ✅ 已完成 | `ba1dece` | `teacher_4m`（4.53M）+ 16 步 History + 6 轴原型推断 + ONNX v1/v2 自动双兼容 + 静止点 PUCT（反事实手坑反思）+ PFSP 联赛 + `.yrp` 解析管线 |
 | **M9.5** | ✅ 已完成 | `0aead22` | 洁净室对称动作折叠 + 空间敏感守卫（Link/灵摆/泡影列）+ FoW 安全置换表（TT 命中率 `33.86%`–`75.8%`）+ 展开教科书合成器 + `teacher_4m` 6 代 PFSP 训练与 16 席位世界赛验兵 |
 | **M10** | ✅ 已完成 | `0aead22` | 修复 ONNX `atol/rtol` 混合容差门控 + C++ 沉默内核 `MoveAdvice`/`.yrp` 复盘分析 + `YGOPro`/`MDPro3` TCP 联机桥（`auto` 全自动 + `copilot` 只读参谋）+ 薄 JSON/MCP 外交官服务端（4 原子工具） |
-| **M10.5** | ✅ 已完成 | *本次提交* | C++ 常驻 `--advise-stdio`（热态 `1.09 ms`，提速 `493.9×`）+ TCP 协议全量加固（`ERRMSG_VERERROR` 重连、`MSG_RETRY` 备选轮换、本地卡名注释、`MSG_SELECT_CHAIN` 14 字节对齐）+ 真实 `ygopro-core` `--tcp-host-port` 端到端压测 + 一键 MDPro3 启动脚本 |
+| **M10.5** | ✅ 已完成 | `6dfc93c` | C++ 常驻 `--advise-stdio`（热态 `1.09 ms`，提速 `493.9×`）+ TCP 协议全量加固（`ERRMSG_VERERROR` 重连、`MSG_RETRY` 备选轮换、本地卡名注释、`MSG_SELECT_CHAIN` 14 字节对齐）+ 真实 `ygopro-core` `--tcp-host-port` 端到端压测 + 一键 MDPro3 启动脚本 |
+| **M10.6 / M10.7** | ✅ 已完成 | *本次提交* | 真实 MDPro3 1.4.9 完整完赛（2,601 帧、141/141 回包、0 重试、热态 `2.479 ms`）+ `MSG_UPDATE_DATA(6)`/`MSG_UPDATE_CARD(7)` 数据眼全量同步（`attack`/`defense`/`is_negated`/`my_deck_multiset`/`extra`/`current_chain`）+ Train-Serve 0 偏差对拍 + 猜拳随机/先后攻偏好/空连锁短路 |
+| **M10.8** | ⬜ 待开始 | — | 纯标准库 CMD 可视化 TUI 控制台（自动守候连接 + 共用 MDPro3 卡组池/禁卡表体检 + 大厅热切卡组/席位 + 双轨录制与局后复盘） |
 | **M11** | ⬜ 待开始 | — | `teacher_4m` 长程 PFSP+PUCT 训练与蒸馏至高速 `0.3M–0.8M` 实战模型，并驱动 `scripts/deck_builder.py evolve` 自动构筑进化 |
 
 ---
@@ -71,8 +73,15 @@
 
 ---
 
-## 后续路线图（M11）
-- [ ] **MDPro3 实机联机试打**：使用 `.\scripts\start_mdpro3_bridge.ps1` 连接本地 MDPro3 房间实测 `copilot` 参谋与 `auto` 托管体验。
+## M10.6 / M10.7 真实 MDPro3 1.4.9 完赛与数据眼对齐（全部通过）
+- [x] **真实 MDPro3 1.4.9 完整完赛**：修正 `STOC_TIME_LIMIT(0x18)` + 自动回发 `CTOS_TIME_CONFIRM(0x15)` + `STOC_DUEL_START(0x15)` + `STOC_DECK_COUNT(0x09)` + `EFFECT_FLAG_FIELD_ONLY(0x80000000)` 掩码与大厅包后，完整打完 1 局至 `MSG_WIN`（`2,601` 帧、`141/141` 回包、`0` 重试、热态 `2.479 ms`），问题清单沉淀至 `docs/MDPRO3_LIVE_TEST_ISSUES.md`。
+- [x] **P0 数据眼全量补齐（FoW 零泄密）**：完整解析 `MSG_UPDATE_DATA(6)` / `MSG_UPDATE_CARD(7)` 同步表侧 `attack`/`defense`/`is_negated(STATUS_DISABLED=0x0001)`/`level`/`rank`/`link`、动态维护有序 `my_deck_multiset`、`LOCATION_EXTRA` 与 `MSG_CHAINING(70)`/`MSG_CHAIN_END(74)` `current_chain`；3 场真实 `ygopro-core` TCP 对拍全部 0 偏差、0 FoW 违规。
+- [x] **P2 博弈与体验优化**：`secrets` 猜拳随机化（`--hand-choice`）、按卡组自动选先后攻（`--turn-order`，自动识别天杯龙等后攻卡组）、空 `SelectChain` 短路（免白调模型）、`src/bridge/tcp_host.cpp` 协议码与 `MSG_UPDATE_DATA` 全面对齐 MDPro3 1.4.9。
+
+---
+
+## 后续路线图（M10.8 → M11）
+- [ ] **M10.8 CMD 可视化 TUI 控制台**：自动守候连接、共用 `D:\game\MDPro3\deck\` 卡组池与禁卡表体检、大厅不断线热切卡组/热切席位、自动双轨录制（`.yrp` + `.advice.jsonl`）与局后复盘面板。
 - [ ] **长程 PFSP+PUCT 训练**：用修复后的 `atol/rtol` 门控跑满 `teacher_4m` 长程迭代（冲击反超 `ir_heuristic` 与提升 T1/T2 终结率）。
 - [ ] **模型蒸馏**：以满血 `teacher_4m` 蒸馏出高速 `0.3M–0.8M` 学生模型（兼顾低延迟联机与大规模环境仿真）。
 - [ ] **构筑进化飞轮**：用高速模型驱动 `scripts/deck_builder.py evolve`，形成「自博弈变强 → 构筑自动进化 → 反哺新环境自博弈」的完整闭环。

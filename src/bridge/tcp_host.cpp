@@ -60,18 +60,25 @@ constexpr uint8_t kCtosHandResult = 0x03;
 constexpr uint8_t kCtosTpResult = 0x04;
 constexpr uint8_t kCtosPlayerInfo = 0x10;
 constexpr uint8_t kCtosJoinGame = 0x12;
+constexpr uint8_t kCtosTimeConfirm = 0x15;
 constexpr uint8_t kCtosHsReady = 0x22;
 
 constexpr uint8_t kStocGameMsg = 0x01;
 constexpr uint8_t kStocErrorMsg = 0x02;
 constexpr uint8_t kStocSelectHand = 0x03;
 constexpr uint8_t kStocSelectTp = 0x04;
+constexpr uint8_t kStocDeckCount = 0x09;
 constexpr uint8_t kStocJoinGame = 0x12;
-constexpr uint8_t kStocDuelStart = 0x16;
+constexpr uint8_t kStocDuelStart = 0x15;
 constexpr uint8_t kStocDuelEnd = 0x17;
+constexpr uint8_t kStocTimeLimit = 0x18;
 
 constexpr uint8_t kErrMsgVerError = 4;
 constexpr uint8_t kMsgStartId = 4;
+constexpr uint8_t kMsgUpdateDataId = 6;
+constexpr uint32_t kUpdateDataQueryFlags =
+    QUERY_CODE | QUERY_POSITION | QUERY_LEVEL | QUERY_RANK |
+    QUERY_ATTACK | QUERY_DEFENSE | QUERY_STATUS | QUERY_LINK;
 
 struct HostCoreEnv {
     std::unordered_map<uint32_t, card_data> cards;
@@ -527,6 +534,100 @@ void SanitizeMsgForViewer(uint8_t msg_id, std::vector<uint8_t>& body, uint8_t vi
     }
 }
 
+void AppendU32(std::vector<uint8_t>& out, uint32_t v) {
+    const size_t pos = out.size();
+    out.resize(pos + 4);
+    std::memcpy(out.data() + pos, &v, 4);
+}
+
+// Parse query_field_card buffer and mask any hidden opponent card to a position-only stub.
+void SanitizeUpdateDataForViewer(
+    const uint8_t* raw,
+    size_t raw_len,
+    uint8_t player,
+    uint8_t location,
+    uint8_t viewer,
+    std::vector<uint8_t>& out) {
+    size_t off = 0;
+    uint8_t seq = 0;
+    while (off + 4 <= raw_len) {
+        uint32_t block_len = 0;
+        std::memcpy(&block_len, raw + off, 4);
+        if (block_len < 4 || off + block_len > raw_len) {
+            break;
+        }
+        if (block_len == 4 || block_len < 8) {
+            AppendU32(out, 4U);
+            off += block_len;
+            ++seq;
+            continue;
+        }
+        uint32_t flags = 0;
+        std::memcpy(&flags, raw + off + 4, 4);
+        uint32_t pos = POS_FACEDOWN_DEFENSE;
+        uint32_t info_loc = static_cast<uint32_t>(player) |
+                            (static_cast<uint32_t>(location) << 8) |
+                            (static_cast<uint32_t>(seq) << 16) |
+                            (pos << 24);
+        if (flags & QUERY_POSITION) {
+            size_t foff = off + 8;
+            if (flags & QUERY_CODE) {
+                foff += 4;
+            }
+            if (foff + 4 <= off + block_len) {
+                std::memcpy(&info_loc, raw + foff, 4);
+                pos = (info_loc >> 24) & 0xFFU;
+            }
+        }
+        if (IsHiddenZoneForPlayer(player, location, static_cast<uint8_t>(pos), viewer)) {
+            const uint32_t safe_pos = (location == LOCATION_MZONE || location == LOCATION_SZONE ||
+                                       location == LOCATION_REMOVED || location == LOCATION_EXTRA)
+                                          ? (pos & 0x0AU ? pos : POS_FACEDOWN_DEFENSE)
+                                          : POS_FACEDOWN_DEFENSE;
+            const uint32_t safe_info = static_cast<uint32_t>(player) |
+                                       (static_cast<uint32_t>(location) << 8) |
+                                       (static_cast<uint32_t>(seq) << 16) |
+                                       (safe_pos << 24);
+            AppendU32(out, 12U);
+            AppendU32(out, QUERY_POSITION);
+            AppendU32(out, safe_info);
+        } else {
+            out.insert(out.end(), raw + off, raw + off + block_len);
+        }
+        off += block_len;
+        ++seq;
+    }
+}
+
+void SendUpdateDataForViewer(SocketHandle fd, intptr_t pduel, uint8_t viewer, uint32_t* sent_counter) {
+    static constexpr uint8_t kLocations[] = {
+        LOCATION_MZONE,
+        LOCATION_SZONE,
+        LOCATION_HAND,
+        LOCATION_GRAVE,
+        LOCATION_REMOVED,
+        LOCATION_EXTRA,
+    };
+    std::vector<uint8_t> qbuf(0x10000);
+    std::vector<uint8_t> msg_body;
+    msg_body.reserve(1024);
+    for (uint8_t p = 0; p < 2; ++p) {
+        for (uint8_t loc : kLocations) {
+            const int32_t qlen = query_field_card(pduel, p, loc, kUpdateDataQueryFlags, qbuf.data(), 0);
+            if (qlen <= 0) {
+                continue;
+            }
+            msg_body.clear();
+            msg_body.push_back(p);
+            msg_body.push_back(loc);
+            SanitizeUpdateDataForViewer(qbuf.data(), static_cast<size_t>(qlen), p, loc, viewer, msg_body);
+            if (SendGameMsg(fd, kMsgUpdateDataId, msg_body.data(), msg_body.size()) && sent_counter) {
+                ++(*sent_counter);
+            }
+        }
+    }
+}
+
 void ApplyRawResponse(intptr_t pduel, const std::vector<uint8_t>& resp) {
     uint8_t buf[512]{};
     const size_t n = std::min(resp.size(), sizeof(buf));
@@ -713,6 +814,17 @@ int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
             }
         }
         SendFrame(client.fd, kStocDuelStart, nullptr, 0);
+        {
+            const uint16_t deck_counts[6] = {
+                static_cast<uint16_t>(d0.main.size()),
+                static_cast<uint16_t>(d0.extra.size()),
+                0U,
+                static_cast<uint16_t>(d1.main.size()),
+                static_cast<uint16_t>(d1.extra.size()),
+                0U,
+            };
+            SendFrame(client.fd, kStocDeckCount, reinterpret_cast<const uint8_t*>(deck_counts), sizeof(deck_counts));
+        }
         handshake_ok = true;
     }
 
@@ -792,6 +904,7 @@ int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
     uint32_t decisions = 0;
     uint32_t client_decisions = 0;
     uint32_t client_responses = 0;
+    uint32_t update_data_msgs_sent = 0;
     uint32_t retry_count = 0;
     uint32_t fow_violations = 0;
     uint32_t turn_summon_count = 0;
@@ -829,6 +942,9 @@ int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
                 ++client_responses;
                 return true;
             }
+            if (proto == kCtosTimeConfirm) {
+                continue;
+            }
             // Ignore benign chatter/keepalive frames
         }
     };
@@ -838,6 +954,7 @@ int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
         ++decisions;
         std::vector<uint8_t> sanitized(raw_body, raw_body + body_len);
         if (ctx.player == 0) {
+            SendUpdateDataForViewer(client.fd, pduel, 0, &update_data_msgs_sent);
             SanitizeMsgForViewer(msg_id, sanitized, 0);
             ++client_decisions;
             const FullDuelState st0 = ExportFullState(pduel, 0);
@@ -1611,6 +1728,20 @@ int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
     const auto t1 = std::chrono::steady_clock::now();
     const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
+    const FullDuelState final_p0 = ExportFullState(pduel, 0);
+    int32_t max_faceup_atk = 0;
+    uint32_t p0_extra_count = 0;
+    uint32_t negated_faceup_count = 0;
+    for (const auto& c : final_p0.field_cards) {
+        if (c.controller == 0 && c.location == LOCATION_EXTRA) {
+            ++p0_extra_count;
+        }
+        if (c.location == LOCATION_MZONE && !c.is_masked && (c.position & POS_FACEUP)) {
+            if (c.attack > max_faceup_atk) max_faceup_atk = c.attack;
+            if (c.is_negated) ++negated_faceup_count;
+        }
+    }
+
     nlohmann::json summary = {
         {"ok", !client_disconnected && protocol_errors == 0},
         {"port", cfg.port},
@@ -1624,6 +1755,12 @@ int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
         {"decisions", decisions},
         {"client_decisions", client_decisions},
         {"client_responses", client_responses},
+        {"update_data_msgs_sent", update_data_msgs_sent},
+        {"final_p0_lp", {final_p0.lp[0], final_p0.lp[1]}},
+        {"final_p0_deck_count", final_p0.my_deck_multiset.size()},
+        {"final_p0_extra_count", p0_extra_count},
+        {"final_max_faceup_atk", max_faceup_atk},
+        {"final_negated_faceup_count", negated_faceup_count},
         {"retry_count", retry_count},
         {"protocol_errors", protocol_errors},
         {"script_errors", g_host_env.script_errors - err_before},

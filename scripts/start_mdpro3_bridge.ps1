@@ -10,8 +10,13 @@ param(
     [string]$Cdb = "assets/cards.cdb",
     [string]$Version = "0x1360",
     [int]$TopK = 3,
+    [ValidateSet("auto", "first", "second")]
+    [string]$TurnOrder = "auto",
+    [ValidateSet("random", "rock", "paper", "scissors")]
+    [string]$HandChoice = "random",
     [string]$AdviceOut = "",
-    [string]$StatusFile = ""
+    [string]$StatusFile = "",
+    [switch]$Observer
 )
 
 Set-StrictMode -Version Latest
@@ -78,6 +83,10 @@ if ($Mode -eq "auto" -and -not (Test-Path -LiteralPath $DeckAbs -PathType Leaf))
     Write-Host "[ERROR] Auto mode requires a valid deck file: $Deck" -ForegroundColor Yellow
     exit 1
 }
+if ($Mode -eq "auto" -and $Deck -like "*fire_king_modern_ht.ydk") {
+    Write-Host "[NOTE] fire_king_modern_ht.ydk contains banned/limited cards under MDPro3 lflists (2026.7 / 2026.5 TCG / 2026.8 MD)." -ForegroundColor Yellow
+    Write-Host "       Select 'N/A' (No Banlist) in MDPro3 room settings, or pass -Deck `"assets/decks/fire_king_p0.ydk`"." -ForegroundColor Gray
+}
 
 if (-not (Test-TcpPortOpen -TargetHost $HostAddr -TargetPort $Port -TimeoutMs 1500)) {
     Write-Host ""
@@ -103,7 +112,9 @@ $ArgsList = @(
     "--cdb", $Cdb,
     "--version", $Version,
     "--mode", $Mode,
-    "--top-k", "$TopK"
+    "--top-k", "$TopK",
+    "--turn-order", $TurnOrder,
+    "--hand-choice", $HandChoice
 )
 if (-not [string]::IsNullOrWhiteSpace($RoomPass)) {
     $ArgsList += @("--pass", $RoomPass)
@@ -113,6 +124,9 @@ if (-not [string]::IsNullOrWhiteSpace($AdviceOut)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($StatusFile)) {
     $ArgsList += @("--status-file", $StatusFile)
+}
+if ($Observer) {
+    $ArgsList += @("--observer")
 }
 
 function Format-AdviceLine([string]$Line) {

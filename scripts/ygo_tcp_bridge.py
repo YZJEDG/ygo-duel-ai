@@ -16,12 +16,15 @@ Features:
 from __future__ import annotations
 
 import argparse
+import bisect
 import itertools
 import json
+import secrets
 import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,8 +39,10 @@ CTOS_HAND_RESULT = 0x03
 CTOS_TP_RESULT = 0x04
 CTOS_PLAYER_INFO = 0x10
 CTOS_JOIN_GAME = 0x12
+CTOS_TIME_CONFIRM = 0x15
 CTOS_CHAT = 0x16
 CTOS_HS_READY = 0x22
+CTOS_HS_TOOBSERVER = 0x24
 CTOS_HS_START = 0x25
 
 # YGOPro STOC protocol IDs
@@ -49,14 +54,37 @@ STOC_HAND_RESULT = 0x05
 STOC_TP_RESULT = 0x06
 STOC_CHANGE_SIDE = 0x07
 STOC_WAITING_SIDE = 0x08
+STOC_DECK_COUNT = 0x09
 STOC_JOIN_GAME = 0x12
 STOC_TYPE_CHANGE = 0x13
-STOC_DUEL_START = 0x16
+STOC_DUEL_START = 0x15
+STOC_REPLAY = 0x16
 STOC_DUEL_END = 0x17
+STOC_TIME_LIMIT = 0x18
+STOC_CHAT = 0x19
 STOC_HS_PLAYER_ENTER = 0x20
 STOC_HS_PLAYER_CHANGE = 0x21
+STOC_HS_WATCH_CHANGE = 0x22
 
+ERRMSG_JOINERROR = 1
+ERRMSG_DECKERROR = 2
+ERRMSG_SIDEERROR = 3
 ERRMSG_VERERROR = 4
+
+DECKERROR_LFLIST = 1
+DECKERROR_OCGONLY = 2
+DECKERROR_TCGONLY = 3
+DECKERROR_UNKNOWNCARD = 4
+DECKERROR_CARDCOUNT = 5
+DECKERROR_MAINCOUNT = 6
+DECKERROR_EXTRACOUNT = 7
+DECKERROR_SIDECOUNT = 8
+DECKERROR_INVALIDEXTRA = 9
+
+PLAYERCHANGE_OBSERVE = 0x08
+PLAYERCHANGE_READY = 0x09
+PLAYERCHANGE_NOTREADY = 0x0A
+PLAYERCHANGE_LEAVE = 0x0B
 
 # YGOPro MSG IDs
 MSG_RETRY = 1
@@ -84,6 +112,9 @@ MSG_NEW_PHASE = 41
 MSG_MOVE = 50
 MSG_POS_CHANGE = 53
 MSG_SET = 54
+MSG_CHAINING = 70
+MSG_CHAIN_END = 74
+MSG_DRAW = 90
 MSG_DAMAGE = 91
 MSG_RECOVER = 92
 MSG_LPUPDATE = 94
@@ -102,12 +133,69 @@ LOCATION_SZONE = 0x08
 LOCATION_GRAVE = 0x10
 LOCATION_REMOVED = 0x20
 LOCATION_EXTRA = 0x40
+LOCATION_OVERLAY = 0x80
 POS_FACEUP_ATTACK = 0x01
 POS_FACEDOWN_ATTACK = 0x02
 POS_FACEUP_DEFENSE = 0x04
 POS_FACEDOWN_DEFENSE = 0x08
 POS_FACEUP = POS_FACEUP_ATTACK | POS_FACEUP_DEFENSE
 POS_FACEDOWN = POS_FACEDOWN_ATTACK | POS_FACEDOWN_DEFENSE
+
+# Status & Query flags (matched strictly to third_party/ygopro-core/common.h)
+STATUS_DISABLED = 0x0001
+QUERY_CODE = 0x1
+QUERY_POSITION = 0x2
+QUERY_ALIAS = 0x4
+QUERY_TYPE = 0x8
+QUERY_LEVEL = 0x10
+QUERY_RANK = 0x20
+QUERY_ATTRIBUTE = 0x40
+QUERY_RACE = 0x80
+QUERY_ATTACK = 0x100
+QUERY_DEFENSE = 0x200
+QUERY_BASE_ATTACK = 0x400
+QUERY_BASE_DEFENSE = 0x800
+QUERY_REASON = 0x1000
+QUERY_REASON_CARD = 0x2000
+QUERY_EQUIP_CARD = 0x4000
+QUERY_TARGET_CARD = 0x8000
+QUERY_OVERLAY_CARD = 0x10000
+QUERY_COUNTERS = 0x20000
+QUERY_OWNER = 0x40000
+QUERY_STATUS = 0x80000
+QUERY_IS_PUBLIC = 0x100000  # MDPro3 / legacy YGOPro optional flag
+QUERY_LSCALE = 0x200000
+QUERY_RSCALE = 0x400000
+QUERY_LINK = 0x800000
+
+NON_FIELD_UPDATE_LOCATIONS = (LOCATION_HAND, LOCATION_GRAVE, LOCATION_REMOVED, LOCATION_EXTRA)
+
+# Core card codes queried from assets/cards.cdb for go-second deck auto-detection
+TENPAI_CORE_CODES = frozenset({
+    39931513,  # 天杯龙 白龙
+    65326118,  # 天杯龙 发龙
+    91810826,  # 天杯龙 中龙
+    23657016,  # 幻禄之天杯龙
+    30336082,  # 杯满的灿幻庄
+    66730191,  # 灿幻开门
+})
+GO_SECOND_DECK_KEYWORDS = (
+    "tenpai",
+    "天杯",
+    "go_second",
+    "second",
+    "mikanko",
+    "御巫",
+    "numeron",
+    "源数",
+    "ancient_gear",
+    "古代的机械",
+    "cyber_dragon",
+    "电子龙",
+)
+
+# RPS wire value mapping matching existing bridge/tcp_host convention
+HAND_CHOICE_MAP = {"rock": 1, "scissors": 2, "paper": 3}
 
 DEFAULT_CLIENT_VERSION = 0x1360
 DEFAULT_MODEL_PATH = "data/selfplay/m95_teacher_4m/models/champion.onnx"
@@ -184,13 +272,14 @@ def build_join_game_payload(room_pass: str = "", version: int = DEFAULT_CLIENT_V
     return struct.pack("<HHI", version & 0xFFFF, 0, gameid & 0xFFFFFFFF) + _pack_utf16_fixed(room_pass, 40)
 
 
-def parse_ydk_codes(deck_path: str) -> Tuple[List[int], List[int]]:
+def parse_ydk_split(deck_path: str) -> Tuple[List[int], List[int], List[int]]:
     if not deck_path:
-        return [], []
+        return [], [], []
     p = Path(deck_path)
     if not p.exists():
-        return [], []
-    main_extra: List[int] = []
+        return [], [], []
+    main: List[int] = []
+    extra: List[int] = []
     side: List[int] = []
     section = "none"
     for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -210,11 +299,52 @@ def parse_ydk_codes(deck_path: str) -> Tuple[List[int], List[int]]:
             continue
         if s.isdigit():
             code = int(s)
-            if section in ("main", "extra"):
-                main_extra.append(code)
+            if section == "main":
+                main.append(code)
+            elif section == "extra":
+                extra.append(code)
             elif section == "side":
                 side.append(code)
-    return main_extra, side
+    return main, extra, side
+
+
+def parse_ydk_codes(deck_path: str) -> Tuple[List[int], List[int]]:
+    main, extra, side = parse_ydk_split(deck_path)
+    return main + extra, side
+
+
+def choose_hand_result(
+    hand_choice: str = "random",
+    opponent_history: Optional[List[int]] = None,
+) -> int:
+    """Choose CTOS_HAND_RESULT value (1=rock, 2=scissors, 3=paper).
+
+    Reserves opponent_history hook for future adaptive / Nash equilibrium mixed strategies.
+    """
+    choice = (hand_choice or "random").strip().lower()
+    if choice in HAND_CHOICE_MAP:
+        return HAND_CHOICE_MAP[choice]
+    _ = opponent_history  # Hook reserved for opponent-distribution counter-play
+    return secrets.randbelow(3) + 1
+
+
+def choose_turn_order(
+    turn_order: str = "auto",
+    deck_path: str = "",
+    main_codes: Optional[List[int]] = None,
+) -> int:
+    """Choose CTOS_TP_RESULT value (1=go first, 0=go second)."""
+    mode = (turn_order or "auto").strip().lower()
+    if mode == "first":
+        return 1
+    if mode == "second":
+        return 0
+    lower_name = Path(deck_path).name.lower() if deck_path else ""
+    if any(kw in lower_name for kw in GO_SECOND_DECK_KEYWORDS):
+        return 0
+    if main_codes and any(code in TENPAI_CORE_CODES for code in main_codes):
+        return 0
+    return 1
 
 
 def build_update_deck_payload(main_extra: List[int], side: List[int]) -> bytes:
@@ -269,14 +399,49 @@ class FoWBoardState:
         self.lp = [8000, 8000]
         self.deck_counts = [40, 40]
         self.extra_counts = [15, 15]
+        self.my_deck_init_codes: List[int] = []
+        self.my_extra_init_codes: List[int] = []
+        self.my_deck_multiset: List[int] = []
+        self.current_chain: List[Dict[str, Any]] = []
         # Key: (controller, location, sequence) -> dict
         self.zones: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
         self.public_history: List[Dict[str, Any]] = []
         self.winner: Optional[int] = None
         self.win_reason: Optional[int] = None
+        self.is_observer: bool = False
+
+    def set_deck_codes(self, main_codes: List[int], extra_codes: Optional[List[int]] = None) -> None:
+        self.my_deck_init_codes = sorted(int(c) for c in main_codes if int(c) > 0)
+        self.my_deck_multiset = list(self.my_deck_init_codes)
+        self.my_extra_init_codes = [int(c) for c in (extra_codes or []) if int(c) > 0]
+
+    def init_deck_for_duel(self) -> None:
+        me = self.perspective_player & 1
+        target_main_len = max(0, int(self.deck_counts[me]))
+        if self.my_deck_init_codes:
+            self.my_deck_multiset = sorted(self.my_deck_init_codes)
+        else:
+            self.my_deck_multiset = [0] * target_main_len
+        if self.my_extra_init_codes:
+            for seq, code in enumerate(self.my_extra_init_codes):
+                self.set_card(me, LOCATION_EXTRA, seq, POS_FACEDOWN_DEFENSE, code)
+
+    def deck_remove_card(self, code: int) -> None:
+        c = int(code) & 0x7FFFFFFF
+        if c > 0:
+            idx = bisect.bisect_left(self.my_deck_multiset, c)
+            if idx < len(self.my_deck_multiset) and self.my_deck_multiset[idx] == c:
+                self.my_deck_multiset.pop(idx)
+                return
+        if self.my_deck_multiset:
+            self.my_deck_multiset.pop(0)
+
+    def deck_add_card(self, code: int) -> None:
+        c = int(code) & 0x7FFFFFFF if self.my_deck_init_codes else 0
+        bisect.insort(self.my_deck_multiset, c)
 
     def _is_hidden(self, controller: int, location: int, position: int) -> bool:
-        if controller == self.perspective_player:
+        if (controller & 1) == self.perspective_player:
             return False
         if location == LOCATION_HAND:
             return (position & POS_FACEUP) == 0
@@ -284,22 +449,117 @@ class FoWBoardState:
             return (position & POS_FACEDOWN) != 0
         return location == LOCATION_DECK
 
-    def set_card(self, controller: int, location: int, sequence: int, position: int, code: int, attack: int = 0, defense: int = 0) -> None:
-        if location == LOCATION_DECK:
+    def set_card(
+        self,
+        controller: int,
+        location: int,
+        sequence: int,
+        position: int,
+        code: int,
+        attack: int = 0,
+        defense: int = 0,
+        is_negated: bool = False,
+        level: int = 0,
+        rank: int = 0,
+        link: int = 0,
+    ) -> None:
+        if location == LOCATION_DECK or (location & LOCATION_OVERLAY):
             return
-        hidden = self._is_hidden(controller, location, position)
+        con = controller & 1
+        hidden = self._is_hidden(con, location, position)
         safe_code = 0 if hidden else int(code)
-        self.zones[(controller & 1, location, sequence)] = {
+        self.zones[(con, location, sequence)] = {
             "code": safe_code,
-            "controller": controller & 1,
+            "controller": con,
             "location": location,
             "sequence": sequence,
             "position": position,
             "attack": 0 if hidden else int(attack),
             "defense": 0 if hidden else int(defense),
+            "level": 0 if hidden else int(level),
+            "rank": 0 if hidden else int(rank),
+            "link": 0 if hidden else int(link),
             "is_masked": bool(hidden),
-            "is_negated": False,
+            "is_negated": False if hidden else bool(is_negated),
             "active_flags": [],
+        }
+
+    def update_card_query(
+        self,
+        controller: int,
+        location: int,
+        sequence: int,
+        fields: Dict[str, Any],
+    ) -> None:
+        if location == LOCATION_DECK or (location & LOCATION_OVERLAY):
+            return
+        con = controller & 1
+        key = (con, location, sequence)
+        existing = self.zones.get(key)
+        pos = int(fields.get("position", existing["position"] if existing else (
+            POS_FACEDOWN_DEFENSE if (con != self.perspective_player and location in (LOCATION_HAND, LOCATION_EXTRA)) else POS_FACEUP_ATTACK
+        )))
+        is_public_flag = bool(fields.get("is_public", False))
+        hidden = self._is_hidden(con, location, pos) and not (
+            is_public_flag and location == LOCATION_HAND and con != self.perspective_player
+        )
+        if hidden:
+            self.zones[key] = {
+                "code": 0,
+                "controller": con,
+                "location": location,
+                "sequence": sequence,
+                "position": pos,
+                "attack": 0,
+                "defense": 0,
+                "level": 0,
+                "rank": 0,
+                "link": 0,
+                "is_masked": True,
+                "is_negated": False,
+                "active_flags": [],
+            }
+            return
+
+        new_code = int(fields["code"]) if "code" in fields else (int(existing["code"]) if existing else 0)
+        if existing and not existing.get("is_masked", False) and "code" in fields and existing.get("code", 0) not in (0, new_code):
+            # Slot now holds a different card; reset stale stats before applying new query fields
+            base: Dict[str, Any] = {
+                "attack": 0,
+                "defense": 0,
+                "level": 0,
+                "rank": 0,
+                "link": 0,
+                "is_negated": False,
+                "active_flags": [],
+            }
+        elif existing and not existing.get("is_masked", False):
+            base = dict(existing)
+        else:
+            base = {
+                "attack": 0,
+                "defense": 0,
+                "level": 0,
+                "rank": 0,
+                "link": 0,
+                "is_negated": False,
+                "active_flags": [],
+            }
+
+        self.zones[key] = {
+            "code": new_code,
+            "controller": con,
+            "location": location,
+            "sequence": sequence,
+            "position": pos,
+            "attack": int(fields.get("attack", base.get("attack", 0))),
+            "defense": int(fields.get("defense", base.get("defense", 0))),
+            "level": int(fields.get("level", base.get("level", 0))),
+            "rank": int(fields.get("rank", base.get("rank", 0))),
+            "link": int(fields.get("link", base.get("link", 0))),
+            "is_masked": False,
+            "is_negated": bool(fields.get("is_negated", base.get("is_negated", False))),
+            "active_flags": list(base.get("active_flags", [])),
         }
 
     def remove_card(self, controller: int, location: int, sequence: int) -> None:
@@ -328,9 +588,11 @@ class FoWBoardState:
             "turn_count": self.turn_count,
             "phase": self.phase,
             "lp": list(self.lp),
+            "my_deck_multiset": list(self.my_deck_multiset),
+            "my_deck_sorted": True,
             "opp_deck_count": int(self.deck_counts[opp]),
             "field_cards": list(self.zones.values()),
-            "current_chain": [],
+            "current_chain": list(self.current_chain),
             "active_locks": [],
         }
 
@@ -377,6 +639,82 @@ def _pick_bit_combos(avail: int, count: int, max_bit: int, limit: int = 8) -> Li
     return out if out else [0]
 
 
+def _parse_query_card_block(r: _BufReader, block_end: int) -> Dict[str, Any]:
+    """Parse one ygopro-core card::get_infos block after reading block_len(u32)."""
+    fields: Dict[str, Any] = {}
+    if r.remaining() < 4 or r.off + 4 > block_end:
+        r.off = block_end
+        return fields
+    flags = r.read_u32()
+
+    def _can_read(n: int) -> bool:
+        return r.off + n <= block_end and r.remaining() >= n
+
+    if flags & QUERY_CODE and _can_read(4):
+        fields["code"] = r.read_u32()
+    if flags & QUERY_POSITION and _can_read(4):
+        info_loc = r.read_u32()
+        fields["controller"] = info_loc & 0xFF
+        fields["location"] = (info_loc >> 8) & 0xFF
+        fields["sequence"] = (info_loc >> 16) & 0xFF
+        fields["position"] = (info_loc >> 24) & 0xFF
+    if flags & QUERY_ALIAS and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_TYPE and _can_read(4):
+        fields["card_type"] = r.read_u32()
+    if flags & QUERY_LEVEL and _can_read(4):
+        fields["level"] = r.read_u32()
+    if flags & QUERY_RANK and _can_read(4):
+        fields["rank"] = r.read_u32()
+    if flags & QUERY_ATTRIBUTE and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_RACE and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_ATTACK and _can_read(4):
+        fields["attack"] = r.read_i32()
+    if flags & QUERY_DEFENSE and _can_read(4):
+        fields["defense"] = r.read_i32()
+    if flags & QUERY_BASE_ATTACK and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_BASE_DEFENSE and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_REASON and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_REASON_CARD and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_EQUIP_CARD and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_TARGET_CARD and _can_read(4):
+        cnt = r.read_i32()
+        if cnt > 0:
+            r.skip(min(block_end - r.off, cnt * 4))
+    if flags & QUERY_OVERLAY_CARD and _can_read(4):
+        cnt = r.read_i32()
+        if cnt > 0:
+            r.skip(min(block_end - r.off, cnt * 4))
+    if flags & QUERY_COUNTERS and _can_read(4):
+        cnt = r.read_i32()
+        if cnt > 0:
+            r.skip(min(block_end - r.off, cnt * 4))
+    if flags & QUERY_OWNER and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_STATUS and _can_read(4):
+        status_val = r.read_u32()
+        fields["is_negated"] = bool(status_val & STATUS_DISABLED)
+    if flags & QUERY_IS_PUBLIC and _can_read(4):
+        fields["is_public"] = bool(r.read_u32())
+    if flags & QUERY_LSCALE and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_RSCALE and _can_read(4):
+        r.skip(4)
+    if flags & QUERY_LINK and _can_read(8):
+        fields["link"] = r.read_u32()
+        r.skip(4)  # link_marker
+
+    r.off = block_end
+    return fields
+
+
 def parse_game_msg_decision(
     msg_id: int,
     payload: bytes,
@@ -389,6 +727,7 @@ def parse_game_msg_decision(
         if r.remaining() < 17:
             return None
         ptype = r.read_u8()
+        state.is_observer = (ptype & 0xF0) != 0
         state.perspective_player = ptype & 1
         r.read_u8()  # master rule byte
         lp0 = r.read_i32()
@@ -400,6 +739,10 @@ def parse_game_msg_decision(
         e1 = r.read_u16()
         state.deck_counts = [d0, d1]
         state.extra_counts = [e0, e1]
+        state.zones.clear()
+        state.current_chain.clear()
+        state.public_history.clear()
+        state.init_deck_for_duel()
         return None
 
     if msg_id == MSG_WIN:
@@ -440,20 +783,61 @@ def parse_game_msg_decision(
             state.lp[p] = int(val)
         return None
 
+    if msg_id == MSG_DRAW:
+        if r.remaining() < 2:
+            return None
+        player = r.read_u8() & 1
+        count = r.read_u8()
+        state.deck_counts[player] = max(0, state.deck_counts[player] - count)
+        existing_seqs = [
+            seq for (con, loc, seq) in state.zones.keys()
+            if con == player and loc == LOCATION_HAND
+        ]
+        next_seq = (max(existing_seqs) + 1) if existing_seqs else 0
+        for _ in range(count):
+            if r.remaining() < 4:
+                break
+            raw_code = r.read_u32()
+            is_pub = (raw_code & 0x80000000) != 0
+            code = raw_code & 0x7FFFFFFF
+            if player == state.perspective_player:
+                state.deck_remove_card(code)
+                state.set_card(player, LOCATION_HAND, next_seq, POS_FACEUP_ATTACK if is_pub else POS_FACEDOWN_DEFENSE, code)
+            elif is_pub:
+                state.set_card(player, LOCATION_HAND, next_seq, POS_FACEUP_ATTACK, code)
+            else:
+                state.set_card(player, LOCATION_HAND, next_seq, POS_FACEDOWN_DEFENSE, 0)
+            next_seq += 1
+        return None
+
     if msg_id == MSG_MOVE:
         if r.remaining() >= 16:
             code = r.read_u32()
-            p_con = r.read_u8()
+            p_con = r.read_u8() & 1
             p_loc = r.read_u8()
             p_seq = r.read_u8()
             _p_pos = r.read_u8()
-            n_con = r.read_u8()
+            n_con = r.read_u8() & 1
             n_loc = r.read_u8()
             n_seq = r.read_u8()
             n_pos = r.read_u8()
-            if p_loc != 0:
+            p_is_overlay = (p_loc & LOCATION_OVERLAY) != 0
+            n_is_overlay = (n_loc & LOCATION_OVERLAY) != 0
+            if p_loc == LOCATION_DECK:
+                state.deck_counts[p_con] = max(0, state.deck_counts[p_con] - 1)
+                if p_con == state.perspective_player:
+                    state.deck_remove_card(code)
+            elif p_loc == LOCATION_EXTRA:
+                state.extra_counts[p_con] = max(0, state.extra_counts[p_con] - 1)
+            if n_loc == LOCATION_DECK:
+                state.deck_counts[n_con] += 1
+                if n_con == state.perspective_player:
+                    state.deck_add_card(code)
+            elif n_loc == LOCATION_EXTRA:
+                state.extra_counts[n_con] += 1
+            if p_loc != 0 and not p_is_overlay:
                 state.remove_card(p_con, p_loc, p_seq)
-            if n_loc != 0:
+            if n_loc != 0 and not n_is_overlay:
                 hidden = state._is_hidden(n_con, n_loc, n_pos)
                 state.set_card(n_con, n_loc, n_seq, n_pos, 0 if hidden else code)
                 if n_loc == LOCATION_MZONE and not hidden:
@@ -485,7 +869,89 @@ def parse_game_msg_decision(
             state.push_history(con, 4, 0)
         return None
 
-    if msg_id in (MSG_UPDATE_DATA, MSG_UPDATE_CARD):
+    if msg_id == MSG_CHAINING:
+        if r.remaining() >= 16:
+            code = r.read_u32()
+            _info_loc = r.read_u32()
+            trig_con = r.read_u8() & 1
+            trig_loc = r.read_u8()
+            trig_seq = r.read_u8()
+            desc = r.read_u32()
+            chain_cnt = r.read_u8()
+            state.current_chain.append(
+                {
+                    "chain_index": int(chain_cnt),
+                    "triggering_player": int(trig_con),
+                    "code": int(code),
+                    "triggering_location": int(trig_loc),
+                    "sequence": int(trig_seq),
+                    "desc": int(desc),
+                }
+            )
+            state.push_history(trig_con, 0, code, chain_depth=chain_cnt)
+        return None
+
+    if msg_id == MSG_CHAIN_END:
+        state.current_chain.clear()
+        return None
+
+    if msg_id == MSG_UPDATE_DATA:
+        if r.remaining() < 2:
+            return None
+        player = r.read_u8() & 1
+        location = r.read_u8()
+        if location == LOCATION_DECK or (location & LOCATION_OVERLAY):
+            return None
+        seq = 0
+        while r.remaining() >= 4:
+            block_start = r.off
+            block_len = r.read_u32()
+            if block_len < 4 or block_start + block_len > len(r.data):
+                break
+            block_end = block_start + block_len
+            if block_len == 4:
+                if location in (LOCATION_MZONE, LOCATION_SZONE):
+                    state.remove_card(player, location, seq)
+                elif location in NON_FIELD_UPDATE_LOCATIONS:
+                    if player != state.perspective_player and location in (LOCATION_HAND, LOCATION_EXTRA):
+                        state.set_card(player, location, seq, POS_FACEDOWN_DEFENSE, 0)
+                    elif (player, location, seq) not in state.zones:
+                        state.set_card(player, location, seq, POS_FACEDOWN_DEFENSE, 0)
+            else:
+                fields = _parse_query_card_block(r, block_end)
+                state.update_card_query(player, location, seq, fields)
+            r.off = block_end
+            seq += 1
+        if location in NON_FIELD_UPDATE_LOCATIONS:
+            stale_keys = [
+                k for k in state.zones.keys()
+                if k[0] == player and k[1] == location and k[2] >= seq
+            ]
+            for k in stale_keys:
+                state.zones.pop(k, None)
+            if location == LOCATION_EXTRA:
+                state.extra_counts[player] = seq
+        return None
+
+    if msg_id == MSG_UPDATE_CARD:
+        if r.remaining() < 7:
+            return None
+        player = r.read_u8() & 1
+        location = r.read_u8()
+        seq = r.read_u8()
+        if location == LOCATION_DECK or (location & LOCATION_OVERLAY):
+            return None
+        block_start = r.off
+        block_len = r.read_u32()
+        if block_len < 4 or block_start + block_len > len(r.data):
+            return None
+        block_end = block_start + block_len
+        if block_len == 4:
+            if location in (LOCATION_MZONE, LOCATION_SZONE):
+                state.remove_card(player, location, seq)
+        else:
+            fields = _parse_query_card_block(r, block_end)
+            state.update_card_query(player, location, seq, fields)
         return None
 
     if msg_id == MSG_SELECT_IDLECMD:
@@ -516,7 +982,7 @@ def parse_game_msg_decision(
             for i in range(cnt):
                 if r.remaining() < (11 if has_desc else 7):
                     break
-                code = r.read_u32()
+                code = r.read_u32() & 0x7FFFFFFF
                 _con = r.read_u8()
                 loc = r.read_u8()
                 seq = r.read_u8()
@@ -571,7 +1037,7 @@ def parse_game_msg_decision(
         for i in range(act_cnt):
             if r.remaining() < 11:
                 break
-            code = r.read_u32()
+            code = r.read_u32() & 0x7FFFFFFF
             _con = r.read_u8()
             loc = r.read_u8()
             seq = r.read_u8()
@@ -664,6 +1130,7 @@ def parse_game_msg_decision(
             "msg_id": msg_id,
             "decision_type": "SelectChain",
             "player": player,
+            "chain_cnt": chain_cnt,
             "cancelable": not any_forced,
             "legal_actions": actions,
             "raw_responses": raw_responses,
@@ -1323,7 +1790,7 @@ def _write_json_atomic(path: Path, obj: Dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def _extract_vererror_version(payload: bytes) -> int:
+def _extract_error_code(payload: bytes) -> int:
     if len(payload) >= 8:
         return int(struct.unpack_from("<I", payload, 4)[0])
     if len(payload) >= 5:
@@ -1331,6 +1798,38 @@ def _extract_vererror_version(payload: bytes) -> int:
     if len(payload) >= 3:
         return int(struct.unpack_from("<H", payload, 1)[0])
     return 0
+
+
+def _extract_vererror_version(payload: bytes) -> int:
+    return _extract_error_code(payload)
+
+
+def _format_deck_error(code: int, card_names: Dict[int, str]) -> str:
+    err_type = (code >> 28) & 0x0F
+    card_code = code & 0x0FFFFFFF
+    type_names = {
+        DECKERROR_LFLIST: "LFLIST_VIOLATION",
+        DECKERROR_OCGONLY: "OCG_ONLY",
+        DECKERROR_TCGONLY: "TCG_ONLY",
+        DECKERROR_UNKNOWNCARD: "UNKNOWN_CARD",
+        DECKERROR_CARDCOUNT: "CARD_COUNT",
+        DECKERROR_MAINCOUNT: "MAIN_COUNT",
+        DECKERROR_EXTRACOUNT: "EXTRA_COUNT",
+        DECKERROR_SIDECOUNT: "SIDE_COUNT",
+        DECKERROR_INVALIDEXTRA: "INVALID_EXTRA",
+    }
+    label = type_names.get(err_type, f"TYPE_{err_type}")
+    if card_code:
+        cname = card_names.get(card_code, "")
+        card_desc = f"{cname}({card_code})" if cname else str(card_code)
+        return f"DECKERROR:{label}:{card_desc}"
+    return f"DECKERROR:{label}"
+
+
+def _decode_utf16_z(buf: bytes) -> str:
+    raw = buf.decode("utf-16-le", errors="ignore")
+    nul = raw.find("\x00")
+    return raw[:nul] if nul >= 0 else raw
 
 
 def run_bridge_client(
@@ -1348,6 +1847,11 @@ def run_bridge_client(
     timeout_s: float = 30.0,
     version: int = DEFAULT_CLIENT_VERSION,
     cdb_path: str = DEFAULT_CDB_PATH,
+    observer: bool = False,
+    auto_start: bool = True,
+    trace_file: str = "",
+    hand_choice: str = "random",
+    turn_order: str = "auto",
 ) -> Dict[str, Any]:
     if mode not in ("auto", "copilot"):
         raise ValueError(f"Unsupported mode: {mode}")
@@ -1355,17 +1859,46 @@ def run_bridge_client(
     advisor = HarnessAdvisor(harness_path=harness_path, model_path=model_path, top_k=top_k)
     card_names = load_card_names(cdb_path)
     board = FoWBoardState(0)
-    main_extra, side = parse_ydk_codes(deck_path)
+    main_codes, extra_codes, side = parse_ydk_split(deck_path)
+    main_extra = main_codes + extra_codes
+    board.set_deck_codes(main_codes, extra_codes)
     advice_fp = None
     if advice_out:
         ap = Path(advice_out)
         ap.parent.mkdir(parents=True, exist_ok=True)
         advice_fp = ap.open("a", encoding="utf-8")
+    trace_fp = None
+    if trace_file:
+        tp = Path(trace_file)
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        trace_fp = tp.open("a", encoding="utf-8")
+
+    def _trace(direction: str, proto: int, payload: bytes, extra: str = "") -> None:
+        if trace_fp is None:
+            return
+        msg_id = payload[0] if (proto == STOC_GAME_MSG and payload) else -1
+        rec = {
+            "ts": round(time.time(), 3),
+            "dir": direction,
+            "proto": hex(proto),
+            "msg_id": msg_id,
+            "len": len(payload),
+            "hex": payload[:64].hex(),
+        }
+        if extra:
+            rec["extra"] = extra
+        trace_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        trace_fp.flush()
 
     current_version = int(version) & 0xFFFF
     version_retried = False
     last_decision_responses: List[bytes] = []
     retry_cursor = 0
+    seat_ready: Dict[int, bool] = {}
+    lobby_players: Dict[int, str] = {}
+    duel_started = False
+    ready_sent = False
+    start_sent = False
 
     status: Dict[str, Any] = {
         "mode": mode,
@@ -1375,9 +1908,22 @@ def run_bridge_client(
         "connected": False,
         "negotiated_version": hex(current_version),
         "version_retried": False,
+        "is_host": False,
+        "is_observer": bool(observer and mode == "copilot"),
+        "seat": None,
+        "watchers": 0,
+        "auto_start_sent": False,
+        "last_error": "",
         "responses_sent": 0,
         "retries_seen": 0,
         "retries_recovered": 0,
+        "empty_chains_shortcircuited": 0,
+        "update_data_msgs": 0,
+        "update_card_msgs": 0,
+        "hand_choice": hand_choice,
+        "turn_order": turn_order,
+        "chosen_hand": None,
+        "chosen_turn_order": None,
         "advice_count": 0,
         "avg_advise_ms": 0.0,
         "max_advise_ms": 0.0,
@@ -1411,31 +1957,122 @@ def run_bridge_client(
                 while True:
                     try:
                         proto, payload = recv_frame(sock)
-                    except (ConnectionError, EOFError, OSError):
+                    except (ConnectionError, EOFError, OSError) as exc:
+                        _trace("ERR", 0xFF, b"", extra=repr(exc))
                         break
+                    _trace("RECV", proto, payload)
 
                     if proto == STOC_ERROR_MSG:
                         err_msg = payload[0] if payload else 0
-                        if err_msg == ERRMSG_VERERROR and not version_retried:
-                            srv_ver = _extract_vererror_version(payload) & 0xFFFF
-                            if srv_ver != 0 and srv_ver != current_version:
+                        err_code = _extract_error_code(payload)
+                        if err_msg == ERRMSG_VERERROR:
+                            srv_ver = err_code & 0xFFFF
+                            if not version_retried and srv_ver != 0 and srv_ver != current_version:
                                 current_version = srv_ver
                                 version_retried = True
                                 status["version_retried"] = True
                                 status["negotiated_version"] = hex(current_version)
                                 reconnect_with_version = True
                                 break
+                            status["last_error"] = f"VERERROR:server={hex(srv_ver)},client={hex(current_version)}"
+                            _emit_status()
+                            print(f"[ygo_tcp_bridge] {status['last_error']}", file=sys.stderr, flush=True)
+                            continue
+                        if err_msg == ERRMSG_DECKERROR:
+                            status["last_error"] = _format_deck_error(err_code, card_names)
+                        elif err_msg == ERRMSG_JOINERROR:
+                            status["last_error"] = f"JOINERROR:{err_code}"
+                        elif err_msg == ERRMSG_SIDEERROR:
+                            status["last_error"] = f"SIDEERROR:{err_code}"
+                        else:
+                            status["last_error"] = f"ERROR_MSG:{err_msg}:{err_code}"
+                        _emit_status()
+                        print(f"[ygo_tcp_bridge] {status['last_error']}", file=sys.stderr, flush=True)
                         continue
                     if proto == STOC_JOIN_GAME:
                         if mode == "auto":
                             send_frame(sock, CTOS_UPDATE_DECK, build_update_deck_payload(main_extra, side))
                             send_frame(sock, CTOS_HS_READY)
+                            ready_sent = True
+                            if isinstance(status["seat"], int):
+                                seat_ready[status["seat"]] = True
+                        elif observer:
+                            send_frame(sock, CTOS_HS_TOOBSERVER)
+                            status["is_observer"] = True
+                            _emit_status()
+                    elif proto == STOC_TYPE_CHANGE:
+                        if payload:
+                            ptype = payload[0]
+                            seat = ptype & 0x0F
+                            status["is_host"] = bool(ptype & 0x10)
+                            status["seat"] = seat
+                            if seat == 0x07:
+                                status["is_observer"] = True
+                            if ready_sent and seat < 2:
+                                seat_ready[seat] = True
+                            _emit_status()
+                    elif proto == STOC_HS_PLAYER_ENTER:
+                        if len(payload) >= 41:
+                            pname = _decode_utf16_z(payload[:40])
+                            pos = payload[40] & 0x0F
+                            lobby_players[pos] = pname
+                            seat_ready.setdefault(pos, False)
+                    elif proto == STOC_HS_PLAYER_CHANGE:
+                        if payload:
+                            val = payload[0]
+                            pos = (val >> 4) & 0x0F
+                            pstate = val & 0x0F
+                            if pstate == PLAYERCHANGE_READY:
+                                seat_ready[pos] = True
+                            elif pstate in (PLAYERCHANGE_NOTREADY, PLAYERCHANGE_LEAVE, PLAYERCHANGE_OBSERVE):
+                                seat_ready[pos] = False
+                                start_sent = False
+                            if (
+                                mode == "auto"
+                                and auto_start
+                                and not duel_started
+                                and not start_sent
+                                and status["is_host"]
+                                and isinstance(status["seat"], int)
+                                and seat_ready.get(status["seat"], False)
+                            ):
+                                other_ready = any(
+                                    r_ok for s_idx, r_ok in seat_ready.items() if s_idx != status["seat"] and s_idx < 2
+                                )
+                                if other_ready:
+                                    send_frame(sock, CTOS_HS_START)
+                                    start_sent = True
+                                    status["auto_start_sent"] = True
+                                    _emit_status()
+                    elif proto == STOC_HS_WATCH_CHANGE:
+                        if len(payload) >= 2:
+                            status["watchers"] = int(struct.unpack_from("<H", payload, 0)[0])
+                            _emit_status()
+                    elif proto == STOC_DECK_COUNT:
+                        if len(payload) >= 12:
+                            m0, e0, _s0, m1, e1, _s1 = struct.unpack_from("<HHHHHH", payload, 0)
+                            board.deck_counts = [m0, m1]
+                            board.extra_counts = [e0, e1]
+                    elif proto == STOC_TIME_LIMIT:
+                        if mode == "auto" and payload and (payload[0] & 1) == (board.perspective_player & 1):
+                            send_frame(sock, CTOS_TIME_CONFIRM)
+                            _trace("SEND", CTOS_TIME_CONFIRM, b"")
+                    elif proto == STOC_REPLAY:
+                        continue
+                    elif proto == STOC_CHAT:
+                        continue
+                    elif proto == STOC_DUEL_START:
+                        duel_started = True
                     elif proto == STOC_SELECT_HAND:
                         if mode == "auto":
-                            send_frame(sock, CTOS_HAND_RESULT, bytes([2]))  # scissors
+                            chosen_hand = choose_hand_result(hand_choice)
+                            status["chosen_hand"] = chosen_hand
+                            send_frame(sock, CTOS_HAND_RESULT, bytes([chosen_hand]))
                     elif proto == STOC_SELECT_TP:
                         if mode == "auto":
-                            send_frame(sock, CTOS_TP_RESULT, bytes([1]))  # go first
+                            chosen_tp = choose_turn_order(turn_order, deck_path, main_codes)
+                            status["chosen_turn_order"] = chosen_tp
+                            send_frame(sock, CTOS_TP_RESULT, bytes([chosen_tp]))
                     elif proto == STOC_DUEL_END:
                         break
                     elif proto == STOC_GAME_MSG:
@@ -1455,12 +2092,34 @@ def run_bridge_client(
                             continue
 
                         decision = parse_game_msg_decision(msg_id, msg_body, board)
+                        if msg_id == MSG_UPDATE_DATA:
+                            status["update_data_msgs"] += 1
+                        elif msg_id == MSG_UPDATE_CARD:
+                            status["update_card_msgs"] += 1
+                        if msg_id == MSG_START and board.is_observer:
+                            status["is_observer"] = True
                         status["turns"] = board.turn_count
                         if msg_id == MSG_WIN:
                             status["winner"] = board.winner
                             _emit_status()
                             break
                         if decision is not None:
+                            if (
+                                decision.get("decision_type") == "SelectChain"
+                                and decision.get("chain_cnt", len(decision.get("legal_actions", []))) == 0
+                                and bool(decision.get("cancelable", False))
+                            ):
+                                status["empty_chains_shortcircuited"] += 1
+                                if mode == "auto":
+                                    cancel_resp = struct.pack("<i", -1)
+                                    last_decision_responses = [cancel_resp]
+                                    retry_cursor = 0
+                                    send_frame(sock, CTOS_RESPONSE, cancel_resp)
+                                    _trace("SEND", CTOS_RESPONSE, cancel_resp, extra="SelectChain:empty_shortcircuit")
+                                    status["responses_sent"] += 1
+                                _emit_status()
+                                continue
+
                             advice = advisor.advise(board, decision)
                             _enrich_candidate_names(advice, card_names)
                             rec_id = int(advice.get("recommended_action_id", 0))
@@ -1486,10 +2145,18 @@ def run_bridge_client(
                                 raw_resps = decision.get("raw_responses", [])
                                 legal = decision.get("legal_actions", [])
                                 rec_idx = 0
-                                for i, act in enumerate(legal):
-                                    if act.get("action_id") == rec_id and i < len(raw_resps):
-                                        rec_idx = i
-                                        break
+                                if decision.get("decision_type") == "RockPaperScissors":
+                                    target_rps = choose_hand_result(hand_choice)
+                                    status["chosen_hand"] = target_rps
+                                    for i, act in enumerate(legal):
+                                        if act.get("raw_responsei") == target_rps and i < len(raw_resps):
+                                            rec_idx = i
+                                            break
+                                else:
+                                    for i, act in enumerate(legal):
+                                        if act.get("action_id") == rec_id and i < len(raw_resps):
+                                            rec_idx = i
+                                            break
                                 ordered: List[bytes] = []
                                 if raw_resps:
                                     seen_b = set()
@@ -1503,8 +2170,12 @@ def run_bridge_client(
                                 last_decision_responses = ordered
                                 retry_cursor = 0
                                 send_frame(sock, CTOS_RESPONSE, last_decision_responses[0])
+                                _trace("SEND", CTOS_RESPONSE, last_decision_responses[0], extra=str(decision.get("decision_type")))
                                 status["responses_sent"] += 1
                                 _emit_status()
+                        else:
+                            if msg_id in (10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 23, 24, 25, 26, 132, 140, 141, 142, 143):
+                                _trace("UNPARSED_DECISION", proto, payload)
             if not reconnect_with_version:
                 break
     finally:
@@ -1513,6 +2184,8 @@ def run_bridge_client(
         advisor.close()
         if advice_fp:
             advice_fp.close()
+        if trace_fp:
+            trace_fp.close()
     return status
 
 
@@ -1575,7 +2248,127 @@ def _unit_test_msg_parsers() -> Dict[str, Any]:
     d_num = parse_game_msg_decision(MSG_ANNOUNCE_NUMBER, bytes([0, 3]) + struct.pack("<III", 1, 2, 3), st)
     assert d_num is not None and len(d_num["raw_responses"]) == 3
 
-    return {"parsers_ok": True, "checked": 11}
+    # EFFECT_FLAG_FIELD_ONLY high-bit mask (0x80000000) in IDLECMD / BATTLECMD activate
+    idle_fo = bytearray([0, 0, 0, 0, 0, 0, 1]) + struct.pack("<IBBBI", 14558127 | 0x80000000, 0, LOCATION_SZONE, 0, 0) + bytes([0, 1])
+    d_idle_fo = parse_game_msg_decision(MSG_SELECT_IDLECMD, bytes(idle_fo), st)
+    assert d_idle_fo is not None and d_idle_fo["legal_actions"][0]["card_code"] == 14558127
+    bat_fo = bytearray([0, 1]) + struct.pack("<IBBBI", 23434538 | 0x80000000, 0, LOCATION_SZONE, 0, 0) + bytes([0, 0, 1])
+    d_bat_fo = parse_game_msg_decision(MSG_SELECT_BATTLECMD, bytes(bat_fo), st)
+    assert d_bat_fo is not None and d_bat_fo["legal_actions"][0]["card_code"] == 23434538
+
+    # MSG_START observer flag (0x10)
+    st_obs = FoWBoardState(0)
+    obs_start = bytes([0x10, 5]) + struct.pack("<iiHHHH", 8000, 8000, 35, 15, 35, 15)
+    parse_game_msg_decision(MSG_START, obs_start, st_obs)
+    assert st_obs.is_observer is True and st_obs.perspective_player == 0
+
+    # Deck error formatting with localized card name
+    derr = _format_deck_error((DECKERROR_LFLIST << 28) | 4280258, {4280258: "召命之神弓-阿波罗萨"})
+    assert derr == "DECKERROR:LFLIST_VIOLATION:召命之神弓-阿波罗萨(4280258)"
+
+    # Helper to encode a card query block
+    def _mk_qblock(flags: int, body: bytes) -> bytes:
+        return struct.pack("<II", 8 + len(body), flags) + body
+
+    # MSG_UPDATE_DATA(6): face-up monster with atk/def/level/STATUS_DISABLED + empty slot cleanup
+    st_upd = FoWBoardState(0)
+    st_upd.set_card(0, LOCATION_MZONE, 1, POS_FACEUP_ATTACK, 99999999, attack=100, defense=100)
+    q0_flags = QUERY_CODE | QUERY_POSITION | QUERY_LEVEL | QUERY_ATTACK | QUERY_DEFENSE | QUERY_STATUS | QUERY_IS_PUBLIC
+    q0_body = struct.pack(
+        "<IIIiiII",
+        89631139,
+        0 | (LOCATION_MZONE << 8) | (0 << 16) | (POS_FACEUP_ATTACK << 24),
+        8,
+        3000,
+        2500,
+        STATUS_DISABLED,
+        1,
+    )
+    upd_m0 = bytes([0, LOCATION_MZONE]) + _mk_qblock(q0_flags, q0_body) + struct.pack("<I", 4)
+    parse_game_msg_decision(MSG_UPDATE_DATA, upd_m0, st_upd)
+    c0 = st_upd.zones[(0, LOCATION_MZONE, 0)]
+    assert c0["code"] == 89631139 and c0["attack"] == 3000 and c0["defense"] == 2500
+    assert c0["level"] == 8 and c0["is_negated"] is True and c0["is_masked"] is False
+    assert (0, LOCATION_MZONE, 1) not in st_upd.zones, "empty slot (len=4) must clear stale card"
+
+    # MSG_UPDATE_CARD(7): opponent face-down card MUST remain strictly masked (FoW)
+    opp_fd_body = struct.pack(
+        "<IIIiiI",
+        46986414,
+        1 | (LOCATION_MZONE << 8) | (0 << 16) | (POS_FACEDOWN_DEFENSE << 24),
+        7,
+        2500,
+        2100,
+        STATUS_DISABLED,
+    )
+    upd_c_opp = bytes([1, LOCATION_MZONE, 0]) + _mk_qblock(
+        QUERY_CODE | QUERY_POSITION | QUERY_LEVEL | QUERY_ATTACK | QUERY_DEFENSE | QUERY_STATUS,
+        opp_fd_body,
+    )
+    parse_game_msg_decision(MSG_UPDATE_CARD, upd_c_opp, st_upd)
+    co = st_upd.zones[(1, LOCATION_MZONE, 0)]
+    assert co["code"] == 0 and co["attack"] == 0 and co["defense"] == 0
+    assert co["is_negated"] is False and co["is_masked"] is True
+
+    # Opponent hand with block_len=4 stub must keep count intact & stay masked
+    st_upd.set_card(1, LOCATION_HAND, 0, POS_FACEDOWN_DEFENSE, 14558127)
+    st_upd.set_card(1, LOCATION_HAND, 1, POS_FACEDOWN_DEFENSE, 23434538)
+    parse_game_msg_decision(MSG_UPDATE_DATA, bytes([1, LOCATION_HAND]) + struct.pack("<II", 4, 4), st_upd)
+    opp_hand = [v for (c, l, _s), v in st_upd.zones.items() if c == 1 and l == LOCATION_HAND]
+    assert len(opp_hand) == 2 and all(x["code"] == 0 and x["is_masked"] is True for x in opp_hand)
+
+    # MSG_UPDATE_CARD(7): clear STATUS_DISABLED + update LINK
+    q0_link_body = struct.pack("<IIII", 10045474, 0, 3, 0x007)
+    parse_game_msg_decision(
+        MSG_UPDATE_CARD,
+        bytes([0, LOCATION_MZONE, 0]) + _mk_qblock(QUERY_CODE | QUERY_STATUS | QUERY_LINK, q0_link_body),
+        st_upd,
+    )
+    c0_after = st_upd.zones[(0, LOCATION_MZONE, 0)]
+    assert c0_after["code"] == 10045474 and c0_after["is_negated"] is False and c0_after["link"] == 3
+
+    # my_deck_multiset init, MSG_DRAW, MSG_MOVE remove/add
+    st_dk = FoWBoardState(0)
+    st_dk.set_deck_codes([3000, 1000, 2000, 2000], [9001, 9002])
+    parse_game_msg_decision(MSG_START, bytes([0, 5]) + struct.pack("<iiHHHH", 8000, 8000, 4, 2, 4, 2), st_dk)
+    assert st_dk.my_deck_multiset == [1000, 2000, 2000, 3000]
+    assert len([k for k in st_dk.zones if k[0] == 0 and k[1] == LOCATION_EXTRA]) == 2
+    parse_game_msg_decision(MSG_DRAW, bytes([0, 1]) + struct.pack("<I", 2000), st_dk)
+    assert st_dk.my_deck_multiset == [1000, 2000, 3000] and st_dk.deck_counts[0] == 3
+    # Move 3000 from DECK to GRAVE, then back to DECK
+    mv_out = struct.pack("<IBBBBBBBBI", 3000, 0, LOCATION_DECK, 0, 0, 0, LOCATION_GRAVE, 0, POS_FACEUP_ATTACK, 0)
+    parse_game_msg_decision(MSG_MOVE, mv_out, st_dk)
+    assert st_dk.my_deck_multiset == [1000, 2000]
+    mv_in = struct.pack("<IBBBBBBBBI", 3000, 0, LOCATION_GRAVE, 0, POS_FACEUP_ATTACK, 0, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE, 0)
+    parse_game_msg_decision(MSG_MOVE, mv_in, st_dk)
+    assert st_dk.my_deck_multiset == [1000, 2000, 3000]
+    exported = st_dk.export_state_json()
+    assert exported["my_deck_multiset"] == [1000, 2000, 3000] and exported["my_deck_sorted"] is True
+
+    # MSG_CHAINING(70) / MSG_CHAIN_END(74)
+    ch_body = struct.pack("<IIBBBIB", 14558127, 0, 0, LOCATION_HAND, 0, 42, 1)
+    parse_game_msg_decision(MSG_CHAINING, ch_body, st_dk)
+    assert len(st_dk.current_chain) == 1
+    assert st_dk.current_chain[0]["code"] == 14558127 and st_dk.current_chain[0]["chain_index"] == 1
+    assert st_dk.current_chain[0]["triggering_player"] == 0 and st_dk.current_chain[0]["triggering_location"] == LOCATION_HAND
+    parse_game_msg_decision(MSG_CHAIN_END, b"", st_dk)
+    assert st_dk.current_chain == []
+
+    # Empty MSG_SELECT_CHAIN(16) descriptor carries chain_cnt=0 and cancelable=True
+    d_empty_chain = parse_game_msg_decision(MSG_SELECT_CHAIN, bytes([0, 0, 0]) + struct.pack("<II", 0, 0), st_dk)
+    assert d_empty_chain is not None and d_empty_chain["chain_cnt"] == 0 and d_empty_chain["cancelable"] is True
+
+    # RPS randomization & turn-order selection
+    rps_samples = {choose_hand_result("random") for _ in range(60)}
+    assert rps_samples.issubset({1, 2, 3}) and len(rps_samples) >= 2
+    assert choose_hand_result("rock") == 1 and choose_hand_result("scissors") == 2 and choose_hand_result("paper") == 3
+    assert choose_turn_order("auto", "assets/decks/tenpai_test.ydk", []) == 0
+    assert choose_turn_order("auto", "assets/decks/my_deck.ydk", [39931513]) == 0
+    assert choose_turn_order("auto", "assets/decks/fire_king_p0.ydk", [14558127]) == 1
+    assert choose_turn_order("first", "assets/decks/tenpai_test.ydk", []) == 1
+    assert choose_turn_order("second", "assets/decks/fire_king_p0.ydk", []) == 0
+
+    return {"parsers_ok": True, "checked": 26}
 
 
 def _run_mock_server_session(
@@ -1585,6 +2378,9 @@ def _run_mock_server_session(
     tmp_dir: Path,
     inject_vererror: bool = False,
     inject_retry: bool = False,
+    target_version: int = 0x1361,
+    test_lobby_autostart: bool = False,
+    observer: bool = False,
 ) -> Dict[str, Any]:
     received_ctos: List[Tuple[int, bytes]] = []
     ready_evt = threading.Event()
@@ -1605,7 +2401,7 @@ def _run_mock_server_session(
                     c0.settimeout(10.0)
                     recv_frame(c0)  # CTOS_PLAYER_INFO
                     recv_frame(c0)  # CTOS_JOIN_GAME (old version)
-                    err_payload = struct.pack("<BBBB I", ERRMSG_VERERROR, 0, 0, 0, 0x1361)
+                    err_payload = struct.pack("<BBBB I", ERRMSG_VERERROR, 0, 0, 0, target_version)
                     send_frame(c0, STOC_ERROR_MSG, err_payload)
 
             conn, _ = srv.accept()
@@ -1617,7 +2413,7 @@ def _run_mock_server_session(
                 received_ctos.append((p2, b2))
                 if inject_vererror:
                     (got_ver,) = struct.unpack_from("<H", b2, 0)
-                    assert got_ver == 0x1361, f"expected renegotiated version 0x1361, got {hex(got_ver)}"
+                    assert got_ver == target_version, f"expected renegotiated version {hex(target_version)}, got {hex(got_ver)}"
 
                 send_frame(conn, STOC_JOIN_GAME, struct.pack("<IIBBBB", 0, 0x5 << 16, 0, 0, 0, 0))
 
@@ -1626,12 +2422,27 @@ def _run_mock_server_session(
                     received_ctos.append((pu, bu))
                     pr, br = recv_frame(conn)
                     received_ctos.append((pr, br))
+                    if test_lobby_autostart:
+                        send_frame(conn, STOC_TYPE_CHANGE, bytes([0x10]))  # host at seat 0
+                        send_frame(conn, STOC_HS_PLAYER_ENTER, _pack_utf16_fixed("OppBot", 40) + bytes([1]))
+                        send_frame(conn, STOC_HS_WATCH_CHANGE, struct.pack("<H", 1))
+                        send_frame(conn, STOC_CHAT, _pack_utf16_fixed("glhf", 20))
+                        send_frame(conn, STOC_HS_PLAYER_CHANGE, bytes([(1 << 4) | PLAYERCHANGE_READY]))
+                        ps, bs = recv_frame(conn)
+                        received_ctos.append((ps, bs))
+                        assert ps == CTOS_HS_START, f"expected CTOS_HS_START, got {hex(ps)}"
+                        send_frame(conn, STOC_DUEL_START)
                     send_frame(conn, STOC_SELECT_HAND)
                     ph, bh = recv_frame(conn)
                     received_ctos.append((ph, bh))
                     send_frame(conn, STOC_SELECT_TP)
                     pt, bt = recv_frame(conn)
                     received_ctos.append((pt, bt))
+                elif observer:
+                    po, bo = recv_frame(conn)
+                    received_ctos.append((po, bo))
+                    assert po == CTOS_HS_TOOBSERVER, f"expected CTOS_HS_TOOBSERVER, got {hex(po)}"
+                    send_frame(conn, STOC_TYPE_CHANGE, bytes([0x07]))
 
                 msg_start = bytes([MSG_START, 0, 5]) + struct.pack("<iiHHHH", 8000, 8000, 35, 15, 35, 15)
                 send_frame(conn, STOC_GAME_MSG, msg_start)
@@ -1654,6 +2465,14 @@ def _run_mock_server_session(
                         received_ctos.append((pi2, bi2))
                         assert bi2 != bi, "MSG_RETRY should rotate to a distinct backup response"
 
+                # Empty SelectChain (chain_cnt=0, cancelable=True) must short-circuit without model call
+                empty_chain_payload = bytes([MSG_SELECT_CHAIN, 0, 0, 0]) + struct.pack("<II", 0, 0)
+                send_frame(conn, STOC_GAME_MSG, empty_chain_payload)
+                if mode == "auto":
+                    pc, bc = recv_frame(conn)
+                    received_ctos.append((pc, bc))
+                    assert pc == CTOS_RESPONSE and bc == struct.pack("<i", -1), "empty SelectChain must return -1"
+
                 field_mask = 0xFFFFFFFF & ~(1 << 0) & ~(1 << 2)
                 place_payload = bytes([MSG_SELECT_PLACE, 0, 1]) + struct.pack("<I", field_mask)
                 send_frame(conn, STOC_GAME_MSG, place_payload)
@@ -1670,8 +2489,8 @@ def _run_mock_server_session(
     t.start()
     assert ready_evt.wait(5.0), "Mock server failed to start"
 
-    advice_file = tmp_dir / f"advice_{mode}_{int(inject_vererror)}_{int(inject_retry)}.jsonl"
-    status_file = tmp_dir / f"status_{mode}_{int(inject_vererror)}_{int(inject_retry)}.json"
+    advice_file = tmp_dir / f"advice_{mode}_{int(inject_vererror)}_{int(inject_retry)}_{int(test_lobby_autostart)}_{int(observer)}.jsonl"
+    status_file = tmp_dir / f"status_{mode}_{int(inject_vererror)}_{int(inject_retry)}_{int(test_lobby_autostart)}_{int(observer)}.json"
     st = run_bridge_client(
         host="127.0.0.1",
         port=port_holder[0],
@@ -1687,6 +2506,7 @@ def _run_mock_server_session(
         timeout_s=10.0,
         version=0x1360,
         cdb_path=DEFAULT_CDB_PATH,
+        observer=observer,
     )
     t.join(timeout=5.0)
 
@@ -1699,7 +2519,7 @@ def _run_mock_server_session(
     ]
 
     if mode == "auto":
-        expected_resps = 3 if inject_retry else 2
+        expected_resps = 4 if inject_retry else 3
         assert CTOS_PLAYER_INFO in protos, "missing CTOS_PLAYER_INFO"
         assert CTOS_JOIN_GAME in protos, "missing CTOS_JOIN_GAME"
         assert CTOS_UPDATE_DECK in protos, "missing CTOS_UPDATE_DECK"
@@ -1707,13 +2527,20 @@ def _run_mock_server_session(
         assert CTOS_HAND_RESULT in protos, "missing CTOS_HAND_RESULT"
         assert CTOS_TP_RESULT in protos, "missing CTOS_TP_RESULT"
         assert len(resps) == expected_resps, f"expected {expected_resps} CTOS_RESPONSE packets, got {len(resps)}"
+        assert st["empty_chains_shortcircuited"] == 1
+        assert st["advice_count"] == 2
         assert st["winner"] == 0, f"expected winner=0, got {st['winner']}"
         if inject_vererror:
-            assert st["version_retried"] is True and st["negotiated_version"] == "0x1361"
+            assert st["version_retried"] is True and st["negotiated_version"] == hex(target_version)
+        if test_lobby_autostart:
+            assert st["is_host"] is True and st["auto_start_sent"] is True and st["watchers"] == 1
         if inject_retry:
             assert st["retries_recovered"] == 1
     else:
         assert len(resps) == 0, f"copilot mode MUST send 0 CTOS_RESPONSE, sent {len(resps)}"
+        assert st["empty_chains_shortcircuited"] == 1
+        if observer:
+            assert CTOS_HS_TOOBSERVER in protos and st["is_observer"] is True
         assert len(advice_rows) == 2, f"expected 2 advice rows in copilot mode, got {len(advice_rows)}"
         for row in advice_rows:
             adv = row["advice"]
@@ -1732,6 +2559,9 @@ def _run_mock_server_session(
         "version_retried": st["version_retried"],
         "negotiated_version": st["negotiated_version"],
         "retries_recovered": st["retries_recovered"],
+        "empty_chains_shortcircuited": st["empty_chains_shortcircuited"],
+        "chosen_hand": st["chosen_hand"],
+        "chosen_turn_order": st["chosen_turn_order"],
         "avg_advise_ms": st["avg_advise_ms"],
         "last_model_mode": advice_rows[-1]["advice"].get("model_mode") if advice_rows else "",
         "sample_card_name": advice_rows[0]["advice"]["candidates"][0].get("card_name") if advice_rows else "",
@@ -1745,14 +2575,25 @@ def run_self_test(harness_path: str, model_path: str) -> int:
         auto_rep = _run_mock_server_session("auto", harness_path, model_path, td_path)
         copilot_rep = _run_mock_server_session("copilot", harness_path, model_path, td_path)
         reconn_retry_rep = _run_mock_server_session(
-            "auto", harness_path, model_path, td_path, inject_vererror=True, inject_retry=True
+            "auto",
+            harness_path,
+            model_path,
+            td_path,
+            inject_vererror=True,
+            inject_retry=True,
+            target_version=0x1362,
+            test_lobby_autostart=True,
+        )
+        obs_rep = _run_mock_server_session(
+            "copilot", harness_path, model_path, td_path, observer=True
         )
     report = {
         "self_test": "PASS",
         "parsers": parser_rep,
         "auto": auto_rep,
         "copilot": copilot_rep,
-        "vererror_and_retry": reconn_retry_rep,
+        "copilot_observer": obs_rep,
+        "vererror_0x1362_lobby_and_retry": reconn_retry_rep,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
@@ -1774,6 +2615,11 @@ def main() -> int:
     parser.add_argument("--status-file", type=str, default="")
     parser.add_argument("--top-k", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--observer", action="store_true", help="Send CTOS_HS_TOOBSERVER in copilot mode")
+    parser.add_argument("--no-auto-start", action="store_true", help="Do not send CTOS_HS_START automatically when host")
+    parser.add_argument("--hand-choice", choices=["random", "rock", "paper", "scissors"], default="random", help="RPS opening choice")
+    parser.add_argument("--turn-order", choices=["auto", "first", "second"], default="auto", help="Turn order choice when winning RPS")
+    parser.add_argument("--trace-file", type=str, default="", help="Optional JSONL wire trace log path")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
@@ -1795,6 +2641,11 @@ def main() -> int:
         timeout_s=args.timeout,
         version=args.version,
         cdb_path=args.cdb,
+        observer=bool(args.observer),
+        auto_start=not bool(args.no_auto_start),
+        trace_file=args.trace_file,
+        hand_choice=args.hand_choice,
+        turn_order=args.turn_order,
     )
     print(json.dumps(st, ensure_ascii=False, indent=2))
     return 0
