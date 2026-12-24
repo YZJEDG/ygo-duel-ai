@@ -102,14 +102,19 @@ def _parse_harness_json(stdout: str, label: str) -> dict:
         raise RuntimeError(f"Invalid JSON stdout from harness ({label}): {exc}\n{text[-500:]}") from exc
 
 
-def _check_harness_invariants(res: dict, label: str) -> None:
+def _check_harness_invariants(res: dict, label: str, stderr_text: str = "") -> None:
     retries = int(res.get("retry_count", -1))
     script_err = int(res.get("script_errors", -1))
     fow = int(res.get("fog_of_war_violations", -1))
     if retries != 0 or script_err != 0 or fow != 0:
+        detail = ""
+        if stderr_text and stderr_text.strip():
+            err_lines = [ln.strip() for ln in stderr_text.splitlines() if "[ocgcore error]" in ln]
+            snippet = " | ".join(err_lines) if err_lines else stderr_text.strip()
+            detail = f" | stderr={snippet[-600:]}"
         raise RuntimeError(
             f"Invariant violation in {label}: "
-            f"retry_count={retries}, script_errors={script_err}, fog_of_war_violations={fow}"
+            f"retry_count={retries}, script_errors={script_err}, fog_of_war_violations={fow}{detail}"
         )
 
 
@@ -160,7 +165,7 @@ def _run_collection_batch(
             f"Worker {label} failed (rc={proc.returncode}): {proc.stderr.strip()[-600:]}"
         )
     res = _parse_harness_json(proc.stdout, label)
-    _check_harness_invariants(res, label)
+    _check_harness_invariants(res, label, proc.stderr)
     res["_label"] = label
     res["_wall_s"] = elapsed_s
     res["_jsonl"] = str(out_jsonl)
@@ -209,7 +214,7 @@ def _run_arena_eval(
             f"Arena {label} failed (rc={proc.returncode}): {proc.stderr.strip()[-600:]}"
         )
     res = _parse_harness_json(proc.stdout, label)
-    _check_harness_invariants(res, label)
+    _check_harness_invariants(res, label, proc.stderr)
     res["_label"] = label
     res["_wall_s"] = elapsed_s
     return res
@@ -854,9 +859,22 @@ def main() -> int:
         vs_rand_wr = float(r_rand.get("agent_a_win_rate", 0.0))
 
         prev_best_heur = float(state.get("best_heuristic_wr", 0.0))
-        promoted = (vs_champ_wr >= args.promote_threshold) or (
+        rand_floor = 0.65
+        heur_floor = max(0.45, prev_best_heur - 0.15)
+        raw_promote = (vs_champ_wr >= args.promote_threshold) or (
             vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.45
         )
+        promoted = (
+            (vs_champ_wr >= args.promote_threshold and vs_rand_wr >= rand_floor and vs_heur_wr >= heur_floor)
+            or (vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.48 and vs_rand_wr >= rand_floor)
+        )
+        if raw_promote and not promoted:
+            print(
+                f"  [arena] promote_blocked_by_floor: vs_champ={vs_champ_wr:.3f} "
+                f"vs_heur={vs_heur_wr:.3f} (floor={heur_floor:.3f}) "
+                f"vs_rand={vs_rand_wr:.3f} (floor={rand_floor:.3f})",
+                flush=True,
+            )
 
         if promoted:
             _atomic_copy(cand_pt, champion_pt)

@@ -232,12 +232,14 @@ int main(int argc, char* argv[]) {
     };
 
     auto run_one = [&](uint32_t seed, bool swapped) {
+        const bool is_identical_mirror = (deck0 == deck1) && (p0_kind == p1_kind) && (p0_model == p1_model);
         ygo_ai::DuelConfig cfg;
         cfg.cdb_path = "assets/cards.cdb";
         cfg.script_dir = "third_party/ygopro-scripts";
         cfg.deck0_path = swapped ? deck1 : deck0;
         cfg.deck1_path = swapped ? deck0 : deck1;
-        cfg.seed = seed;
+        // Perturb shuffle seed only for identical mirror self-play swap-seats to prevent 100% duplicate trajectories
+        cfg.seed = (swapped && is_identical_mirror) ? (seed ^ 0x7F4A7C15U) : seed;
         cfg.record_actions = need_record;
         cfg.eval_belief = eval_belief;
 
@@ -260,9 +262,10 @@ int main(int argc, char* argv[]) {
         const std::string& seat1_kind = swapped ? p0_kind : p1_kind;
         const auto& seat0_model = swapped ? p1_model : p0_model;
         const auto& seat1_model = swapped ? p0_model : p1_model;
+        const uint32_t swap_salt = swapped ? 0x9E3779B9U : 0U;
 
-        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets);
-        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets);
+        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U ^ swap_salt, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets);
+        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU ^ swap_salt, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets);
 
         ygo_ai::DuelRunner runner(cfg);
         const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
