@@ -7,11 +7,13 @@ param(
     [int]$WindowShards = 4,
     [int]$KeepShards = 8,
     [int]$MaxSamples = 350000,
-    [int]$Epochs = 6,
+    [int]$Epochs = 4,
+    [int]$Patience = 2,
+    [string]$OnnxTol = "5e-4",
     [int]$BatchSize = 128,
     [string]$Lr = "3e-4",
     [double]$Temp = 0.30,
-    [int]$EvalPairs = 16,
+    [int]$EvalPairs = 32,
     [double]$MirrorRatio = 0.25,
     [double]$PromoteThreshold = 0.55,
     [string]$DeckPool = "assets/decks/pool",
@@ -45,6 +47,19 @@ function Resolve-RepoPath([string]$RelOrAbs) {
     return (Join-Path $RepoRoot $RelOrAbs)
 }
 
+function To-ArgPath([string]$RelOrAbs) {
+    # Prefer repo-relative ASCII POSIX paths so C++ argv/nlohmann::json never hits GBK bytes on Chinese repo roots
+    $abs = Resolve-RepoPath $RelOrAbs
+    $rootNorm = $RepoRoot.TrimEnd('\', '/')
+    if ($abs.StartsWith($rootNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $rel = $abs.Substring($rootNorm.Length).TrimStart('\', '/')
+        if ($rel) {
+            return ($rel -replace '\\', '/')
+        }
+    }
+    return ($abs -replace '\\', '/')
+}
+
 $PythonExe = Resolve-RepoPath ".venv\Scripts\python.exe"
 $HarnessExe = Resolve-RepoPath "build\headless_harness.exe"
 $LoopScript = Resolve-RepoPath "scripts\run_selfplay_loop.py"
@@ -57,6 +72,15 @@ $WorkDirAbs = Resolve-RepoPath $WorkDir
 $StateFile = Join-Path $WorkDirAbs "state.json"
 $LogsDir = Join-Path $WorkDirAbs "logs"
 $ReportFile = Join-Path $WorkDirAbs "LATEST_REPORT.md"
+
+$HarnessArg = To-ArgPath "build/headless_harness.exe"
+$LoopScriptArg = To-ArgPath "scripts/run_selfplay_loop.py"
+$SummaryScriptArg = To-ArgPath "scripts/summarize_selfplay.py"
+$DeckPoolArg = To-ArgPath $DeckPool
+$HoldoutPoolArg = To-ArgPath $HoldoutPool
+$InitPtArg = To-ArgPath $InitPt
+$InitOnnxArg = To-ArgPath $InitOnnx
+$WorkDirArg = To-ArgPath $WorkDir
 
 Write-Host "=== ygo-duel-ai Offline Overnight Trainer ===" -ForegroundColor Cyan
 Write-Host "RepoRoot : $RepoRoot"
@@ -99,10 +123,10 @@ Write-Host "Checks   : OK (pool=$PoolCount decks, holdout=$HoldoutCount decks)" 
 # 2. Smart auto-resume detection
 $AutoResume = Test-Path -LiteralPath $StateFile -PathType Leaf
 $PyArgs = @(
-    $LoopScript,
-    "--harness", $HarnessExe,
-    "--work-dir", $WorkDirAbs,
-    "--deck-pool", $DeckPoolAbs,
+    $LoopScriptArg,
+    "--harness", $HarnessArg,
+    "--work-dir", $WorkDirArg,
+    "--deck-pool", $DeckPoolArg,
     "--mirror-ratio", "$MirrorRatio",
     "--max-iters", "$MaxIters",
     "--max-hours", "$MaxHours",
@@ -112,6 +136,8 @@ $PyArgs = @(
     "--keep-shards", "$KeepShards",
     "--max-samples", "$MaxSamples",
     "--epochs", "$Epochs",
+    "--patience", "$Patience",
+    "--onnx-tol", "$OnnxTol",
     "--batch-size", "$BatchSize",
     "--lr", "$Lr",
     "--temp", "$Temp",
@@ -119,14 +145,14 @@ $PyArgs = @(
     "--promote-threshold", "$PromoteThreshold"
 )
 if ($HasHoldout) {
-    $PyArgs += @("--holdout-pool", $HoldoutPoolAbs)
+    $PyArgs += @("--holdout-pool", $HoldoutPoolArg)
 }
 if ($AutoResume) {
     $PyArgs += "--resume"
     Write-Host "Mode     : RESUME (found existing $StateFile)" -ForegroundColor Yellow
 } else {
-    $PyArgs += @("--init-pt", $InitPtAbs, "--init-onnx", $InitOnnxAbs)
-    Write-Host "Mode     : FRESH START (will initialize from $InitPt)" -ForegroundColor Green
+    $PyArgs += @("--init-pt", $InitPtArg, "--init-onnx", $InitOnnxArg)
+    Write-Host "Mode     : FRESH START (will initialize from $InitPtArg)" -ForegroundColor Green
 }
 
 # 3. Load Windows anti-sleep API (ES_CONTINUOUS | ES_SYSTEM_REQUIRED; screen can still sleep)
@@ -137,6 +163,9 @@ try {
 using System;
 using System.Runtime.InteropServices;
 public static class YgoPowerGuard {
+    public const uint ES_CONTINUOUS = 0x80000000U;
+    public const uint ES_SYSTEM_REQUIRED = 0x00000001U;
+
     [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     public static extern uint SetThreadExecutionState(uint esFlags);
 }
@@ -167,30 +196,45 @@ New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null
 
 $ExitCode = 0
 $KeepAwakeEnabled = $false
+$LogWriter = $null
+$PrevEap = $ErrorActionPreference
 try {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $LogWriter = New-Object System.IO.StreamWriter($LogFile, $true, $utf8NoBom)
+    $LogWriter.AutoFlush = $true
+
     if ($PowerTypeLoaded) {
-        $ES_CONTINUOUS = [uint32]0x80000000
-        $ES_SYSTEM_REQUIRED = [uint32]0x00000001
-        $prev = [YgoPowerGuard]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED)
+        $prev = [YgoPowerGuard]::SetThreadExecutionState([YgoPowerGuard]::ES_CONTINUOUS -bor [YgoPowerGuard]::ES_SYSTEM_REQUIRED)
         if ($prev -ne 0) {
             $KeepAwakeEnabled = $true
             Write-Host "PowerGuard: System sleep prevented (display sleep still allowed)." -ForegroundColor Green
         }
     }
 
-    "=== START $(Get-Date -Format o) | Mode=$(if ($AutoResume) { 'RESUME' } else { 'FRESH' }) ===" | Out-File -FilePath $LogFile -Encoding utf8
-    & $PythonExe @PyArgs 2>&1 | Tee-Object -FilePath $LogFile -Append
+    $LogWriter.WriteLine("=== START $(Get-Date -Format o) | Mode=$(if ($AutoResume) { 'RESUME' } else { 'FRESH' }) ===")
+    # Avoid PS 5.1 turning native stderr warnings into terminating RemoteException
+    $ErrorActionPreference = "Continue"
+    & $PythonExe @PyArgs 2>&1 | ForEach-Object {
+        $line = "$_"
+        Write-Host $line
+        $LogWriter.WriteLine($line)
+    }
     $ExitCode = $LASTEXITCODE
-    "=== END $(Get-Date -Format o) | ExitCode=$ExitCode ===" | Out-File -FilePath $LogFile -Encoding utf8 -Append
+    $ErrorActionPreference = $PrevEap
+    $LogWriter.WriteLine("=== END $(Get-Date -Format o) | ExitCode=$ExitCode ===")
 } finally {
+    $ErrorActionPreference = $PrevEap
+    if ($null -ne $LogWriter) {
+        $LogWriter.Dispose()
+    }
     if ($KeepAwakeEnabled -and $PowerTypeLoaded) {
-        [void][YgoPowerGuard]::SetThreadExecutionState([uint32]0x80000000)
+        [void][YgoPowerGuard]::SetThreadExecutionState([YgoPowerGuard]::ES_CONTINUOUS)
         Write-Host "PowerGuard: Default system power state restored." -ForegroundColor Green
     }
 
     if (Test-Path -LiteralPath $WorkDirAbs -PathType Container) {
         try {
-            & $PythonExe $SummaryScript --work-dir $WorkDirAbs
+            & $PythonExe $SummaryScriptArg --work-dir $WorkDirArg
             Write-Host "Report   : $ReportFile" -ForegroundColor Cyan
         } catch {
             Write-Warning "Failed to refresh LATEST_REPORT.md: $_"

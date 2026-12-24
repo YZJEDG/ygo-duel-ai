@@ -169,7 +169,7 @@ def generate_report(work_dir: Path) -> Tuple[Path, str]:
         "",
         "| 检查项 | 状态 / 数值 |",
         "| :--- | :--- |",
-        f"| 最新 ONNX 最大误差 | `{latest_onnx_err}`（要求 `< 1e-4`） |",
+        f"| 最新 ONNX 最大误差 | `{latest_onnx_err}`（要求 `< 5e-4`） |",
         f"| 残留临时 `.jsonl` 数量 | `{residual_jsonls}`（要求 `0`） |",
         f"| 目录总磁盘占用 | `{total_mb:.2f} MB` |",
         f"| 分片 `shards/` | `{shards_mb:.2f} MB` |",

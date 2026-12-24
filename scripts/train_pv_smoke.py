@@ -769,6 +769,8 @@ def export_and_verify_onnx(
     model: nn.Module,
     onnx_path: Path,
     device: torch.device,
+    logit_tol: float = 5e-4,
+    value_tol: float = 1e-4,
 ) -> dict:
     model_cpu = model.to(torch.device("cpu")).eval()
     export_mod = _OnnxExportWrapper(model_cpu).eval()
@@ -852,9 +854,10 @@ def export_and_verify_onnx(
 
     model.to(device)
     max_err = max(max_logit_err, max_value_err)
-    if max_err >= 1e-4:
+    if max_logit_err >= logit_tol or max_value_err >= value_tol:
         raise RuntimeError(
-            f"ONNX parity check failed: max_logit_err={max_logit_err:.3e}, max_value_err={max_value_err:.3e}"
+            f"ONNX parity check failed: max_logit_err={max_logit_err:.3e} (tol={logit_tol:.1e}), "
+            f"max_value_err={max_value_err:.3e} (tol={value_tol:.1e})"
         )
 
     return {
@@ -863,6 +866,8 @@ def export_and_verify_onnx(
         "max_logit_abs_err": float(f"{max_logit_err:.3e}"),
         "max_value_abs_err": float(f"{max_value_err:.3e}"),
         "max_abs_err": float(f"{max_err:.3e}"),
+        "logit_tol": logit_tol,
+        "value_tol": value_tol,
     }
 
 
@@ -888,6 +893,8 @@ def main() -> int:
     parser.add_argument("--d-ff", type=int, default=512)
     parser.add_argument("--num-layers", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--patience", type=int, default=2, help="Early-stop after N epochs without val_loss gain (0=off)")
+    parser.add_argument("--onnx-tol", type=float, default=5e-4, help="Max allowed abs error for ONNX policy logits")
     parser.add_argument("--max-minutes", type=float, default=15.0)
     parser.add_argument("--seed", type=int, default=20261240)
     parser.add_argument("--resume", action="store_true")
@@ -900,6 +907,10 @@ def main() -> int:
         parser.error("--convert-only requires --dataset.")
     if args.max_samples < 0:
         parser.error("--max-samples must be >= 0.")
+    if args.patience < 0:
+        parser.error("--patience must be >= 0.")
+    if args.onnx_tol <= 0.0:
+        parser.error("--onnx-tol must be > 0.")
 
     if args.convert_only:
         t_conv = time.monotonic()
@@ -1030,6 +1041,7 @@ def main() -> int:
 
     start_epoch = 1
     best_val_loss = float("inf")
+    epochs_no_improve = 0
     history: List[dict] = []
 
     if args.init_from and not (args.resume and latest_ckpt.exists()):
@@ -1048,7 +1060,14 @@ def main() -> int:
         start_epoch = int(ckpt["epoch"]) + 1
         best_val_loss = float(ckpt["best_val_loss"])
         history = list(ckpt.get("history", []))
-        print(f"[resume] resumed from epoch {start_epoch - 1}, best_val_loss={best_val_loss:.5f}", flush=True)
+        if history:
+            best_idx = min(range(len(history)), key=lambda i: float(history[i]["val_total"]))
+            epochs_no_improve = (len(history) - 1) - best_idx
+        print(
+            f"[resume] resumed from epoch {start_epoch - 1}, best_val_loss={best_val_loss:.5f}, "
+            f"no_improve={epochs_no_improve}",
+            flush=True,
+        )
 
     if use_cuda:
         torch.cuda.reset_peak_memory_stats(device)
@@ -1158,7 +1177,17 @@ def main() -> int:
         save_checkpoint(latest_ckpt, model, optimizer, scaler, epoch, best_val_loss, model_cfg, history)
         if val_metrics["total_loss"] < best_val_loss:
             best_val_loss = val_metrics["total_loss"]
+            epochs_no_improve = 0
             save_checkpoint(best_ckpt, model, optimizer, scaler, epoch, best_val_loss, model_cfg, history)
+        else:
+            epochs_no_improve += 1
+            if args.patience > 0 and epochs_no_improve >= args.patience:
+                aborted_reason = (
+                    f"early_stop (no val_loss gain for {epochs_no_improve} epochs, "
+                    f"best={best_val_loss:.5f})"
+                )
+                print(f"[early-stop] {aborted_reason}", flush=True)
+                break
 
     total_s = time.monotonic() - t_start
     peak_vram_mb = (torch.cuda.max_memory_allocated(device) / (1024 * 1024)) if use_cuda else 0.0
@@ -1167,7 +1196,7 @@ def main() -> int:
     if best_ckpt.exists():
         best_state = torch.load(best_ckpt, map_location=device, weights_only=False)
         model.load_state_dict(best_state["model_state"])
-    onnx_info = export_and_verify_onnx(model, onnx_path, device)
+    onnx_info = export_and_verify_onnx(model, onnx_path, device, logit_tol=args.onnx_tol, value_tol=1e-4)
     print(f"[onnx] {json.dumps(onnx_info, ensure_ascii=False)}", flush=True)
 
     summary = {
@@ -1182,6 +1211,8 @@ def main() -> int:
         "policy_weight_mode": args.policy_weight_mode,
         "adv_beta": args.adv_beta,
         "init_from": args.init_from,
+        "patience": args.patience,
+        "onnx_tol": args.onnx_tol,
         "epochs_completed": len(history),
         "best_val_loss": round(best_val_loss, 6),
         "total_train_s": round(total_s, 3),

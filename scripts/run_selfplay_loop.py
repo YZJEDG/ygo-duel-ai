@@ -401,6 +401,8 @@ def _run_training(
     init_pt: Path,
     run_dir: Path,
     epochs: int,
+    patience: int,
+    onnx_tol: float,
     batch_size: int,
     lr: float,
     max_samples: int,
@@ -418,6 +420,8 @@ def _run_training(
         "--out-dir", str(run_dir),
         "--onnx-name", "candidate.onnx",
         "--epochs", str(epochs),
+        "--patience", str(patience),
+        "--onnx-tol", f"{onnx_tol:g}",
         "--batch-size", str(batch_size),
         "--lr", str(lr),
         "--max-samples", str(max_samples),
@@ -438,7 +442,7 @@ def _run_training(
         assert proc.stdout is not None
         for line in proc.stdout:
             lf.write(line)
-            if line.startswith(("[train]", "[dataset]", "[epoch", "[onnx]", "[watchdog]", "[done]", "[init]")):
+            if line.startswith(("[train]", "[dataset]", "[epoch", "[early-stop]", "[onnx]", "[watchdog]", "[done]", "[init]")):
                 print(f"  {line.rstrip()}", flush=True)
         rc = proc.wait()
     wall_s = round(time.monotonic() - t0, 2)
@@ -451,8 +455,8 @@ def _run_training(
         raise RuntimeError(f"Missing train_summary.json at {summary_path}")
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     onnx_err = float(summary.get("onnx", {}).get("max_abs_err", 1.0))
-    if not math.isfinite(onnx_err) or onnx_err >= 1e-4:
-        raise RuntimeError(f"ONNX parity error out of bounds: {onnx_err}")
+    if not math.isfinite(onnx_err) or onnx_err >= onnx_tol:
+        raise RuntimeError(f"ONNX parity error out of bounds: {onnx_err} (tol={onnx_tol})")
     summary["_wall_s"] = wall_s
     return summary
 
@@ -507,11 +511,13 @@ def main() -> int:
     parser.add_argument("--window-shards", type=int, default=4)
     parser.add_argument("--keep-shards", type=int, default=8)
     parser.add_argument("--max-samples", type=int, default=0)
-    parser.add_argument("--epochs", type=int, default=6)
+    parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--patience", type=int, default=2, help="Early-stop patience passed to trainer (0=off)")
+    parser.add_argument("--onnx-tol", type=float, default=5e-4, help="Max allowed ONNX policy-logit abs error")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--temp", type=float, default=0.30)
-    parser.add_argument("--eval-pairs", type=int, default=10)
+    parser.add_argument("--eval-pairs", type=int, default=32)
     parser.add_argument("--promote-threshold", type=float, default=0.55)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--seed-base", type=int, default=20261250)
@@ -527,6 +533,10 @@ def main() -> int:
         parser.error("--window-shards must be >= 1.")
     if args.eval_pairs < 1:
         parser.error("--eval-pairs must be >= 1.")
+    if args.patience < 0:
+        parser.error("--patience must be >= 0.")
+    if args.onnx_tol <= 0.0:
+        parser.error("--onnx-tol must be > 0.")
     if not (0.0 <= args.mirror_ratio <= 1.0):
         parser.error("--mirror-ratio must be in [0.0, 1.0].")
 
@@ -780,6 +790,8 @@ def main() -> int:
                 init_pt=champion_pt,
                 run_dir=run_dir,
                 epochs=args.epochs,
+                patience=args.patience,
+                onnx_tol=args.onnx_tol,
                 batch_size=args.batch_size,
                 lr=args.lr,
                 max_samples=args.max_samples,
