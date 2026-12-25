@@ -2991,9 +2991,6 @@ def run_bridge_client(
                                     r_ok for s_idx, r_ok in seat_ready.items() if s_idx != status["seat"] and s_idx < 2
                                 )
                                 if other_ready:
-                                    # Leave a brief UI settle window so clients like YGOMobile finish
-                                    # updating their ready lobby before STOC_SELECT_HAND arrives.
-                                    time.sleep(0.7)
                                     send_frame(sock, CTOS_HS_START)
                                     start_sent = True
                                     status["auto_start_sent"] = True

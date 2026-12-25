@@ -1001,6 +1001,8 @@ class BridgeSession:
             cmd += ["--extra-script-dir", extra_script_arg]
         if card_ir_arg:
             cmd += ["--card-ir", card_ir_arg]
+        if not bool(self.cfg.get("human_delay", False)):
+            cmd += ["--no-human-delay"]
         room_pass = str(self.cfg.get("room_pass", "") or "")
         if room_pass:
             cmd += ["--pass", room_pass]

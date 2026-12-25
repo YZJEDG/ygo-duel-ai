@@ -69,6 +69,8 @@ constexpr uint8_t kCtosHandResult = 0x03;
 constexpr uint8_t kCtosTpResult = 0x04;
 constexpr uint8_t kCtosPlayerInfo = 0x10;
 constexpr uint8_t kCtosJoinGame = 0x12;
+constexpr uint8_t kCtosLeaveGame = 0x13;
+constexpr uint8_t kCtosSurrender = 0x14;
 constexpr uint8_t kCtosTimeConfirm = 0x15;
 constexpr uint8_t kCtosChat = 0x16;
 constexpr uint8_t kCtosHsToDuelist = 0x20;
@@ -2597,9 +2599,16 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
         const uint32_t duel_opt = (5U << 16) | (tag_mode ? DUEL_TAG_MODE : 0U);
 
         std::vector<std::unique_ptr<LobbyClient>> clients;
-        std::mt19937 rng(static_cast<uint32_t>(
-            std::chrono::steady_clock::now().time_since_epoch().count() ^
-            std::hash<std::string>{}(room->room_key)));
+        std::random_device rd;
+        std::seed_seq rng_seed{
+            rd(),
+            rd(),
+            static_cast<uint32_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count()),
+            static_cast<uint32_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count() >> 32),
+            static_cast<uint32_t>(std::hash<std::string>{}(room->room_key)),
+            static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(room.get())),
+        };
+        std::mt19937 rng(rng_seed);
 
         auto send_type_change = [&](LobbyClient& c) {
             const uint8_t seat_code = (c.seat >= 0) ? static_cast<uint8_t>(c.seat & 0x0FU) : 0x07U;
@@ -2889,6 +2898,10 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                 if (c.is_host && all_seats_ready()) start_requested = true;
                 break;
             }
+            case kCtosLeaveGame: {
+                c.closed = true;
+                break;
+            }
             case kCtosChat: {
                 std::vector<uint8_t> chat(2 + payload.size(), 0);
                 const uint16_t sender = (c.seat >= 0) ? static_cast<uint16_t>(c.seat) : 0x10U;
@@ -3152,6 +3165,7 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                 }
 
                 const uint32_t seed = rng();
+                std::mt19937 deck_shuffle_rng(seed ^ 0x9E3779B9U);
                 std::vector<ReplayPlayerSnapshot> replay_players;
                 std::vector<std::vector<uint8_t>> recorded_responses;
                 {
@@ -3163,6 +3177,7 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                         snap_main.name = c_main ? c_main->name : ("Player" + std::to_string(ti));
                         if (c_main) {
                             snap_main.main = c_main->deck.main;
+                            std::shuffle(snap_main.main.begin(), snap_main.main.end(), deck_shuffle_rng);
                             snap_main.extra = c_main->deck.extra;
                         }
                         replay_players.push_back(std::move(snap_main));
@@ -3172,6 +3187,7 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                             snap_tag.name = c_tag ? c_tag->name : ("TagPartner" + std::to_string(ti));
                             if (c_tag) {
                                 snap_tag.main = c_tag->deck.main;
+                                std::shuffle(snap_tag.main.begin(), snap_tag.main.end(), deck_shuffle_rng);
                                 snap_tag.extra = c_tag->deck.extra;
                             }
                             replay_players.push_back(std::move(snap_tag));
@@ -3183,20 +3199,20 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                 set_player_info(pduel, 0, eff_lp, cfg.start_hand, cfg.draw_count);
                 set_player_info(pduel, 1, eff_lp, cfg.start_hand, cfg.draw_count);
                 for (int core_p = 0; core_p < 2; ++core_p) {
-                    const int team = (core_p == 0) ? first_team : second_team;
-                    LobbyClient* c_main = team_members[team][0];
-                    for (auto it = c_main->deck.main.rbegin(); it != c_main->deck.main.rend(); ++it) {
+                    const size_t main_idx = static_cast<size_t>(tag_mode ? (core_p * 2) : core_p);
+                    const ReplayPlayerSnapshot& rp_main = replay_players[main_idx];
+                    for (auto it = rp_main.main.rbegin(); it != rp_main.main.rend(); ++it) {
                         new_card(pduel, *it, static_cast<uint8_t>(core_p), static_cast<uint8_t>(core_p), LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
                     }
-                    for (auto it = c_main->deck.extra.rbegin(); it != c_main->deck.extra.rend(); ++it) {
+                    for (auto it = rp_main.extra.rbegin(); it != rp_main.extra.rend(); ++it) {
                         new_card(pduel, *it, static_cast<uint8_t>(core_p), static_cast<uint8_t>(core_p), LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
                     }
-                    if (tag_mode && team_members[team][1]) {
-                        LobbyClient* c_tag = team_members[team][1];
-                        for (auto it = c_tag->deck.main.rbegin(); it != c_tag->deck.main.rend(); ++it) {
+                    if (tag_mode && (main_idx + 1) < replay_players.size()) {
+                        const ReplayPlayerSnapshot& rp_tag = replay_players[main_idx + 1];
+                        for (auto it = rp_tag.main.rbegin(); it != rp_tag.main.rend(); ++it) {
                             new_tag_card(pduel, *it, static_cast<uint8_t>(core_p), LOCATION_DECK);
                         }
-                        for (auto it = c_tag->deck.extra.rbegin(); it != c_tag->deck.extra.rend(); ++it) {
+                        for (auto it = rp_tag.extra.rbegin(); it != rp_tag.extra.rend(); ++it) {
                             new_tag_card(pduel, *it, static_cast<uint8_t>(core_p), LOCATION_EXTRA);
                         }
                     }
@@ -3274,6 +3290,29 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                                         }
                                         ApplyRawResponse(pduel, payload);
                                         return true;
+                                    } else if (proto == kCtosSurrender && cp->seat >= 0) {
+                                        const int surrender_team = SeatToTeam(cp->seat, tag_mode);
+                                        if (surrender_team == 0 || surrender_team == 1) {
+                                            const int win_team = 1 - surrender_team;
+                                            const uint8_t win_body[2] = {core_of_team[win_team], 0x00U};
+                                            game_win_team = win_team;
+                                            broadcast_msg_sanitized(MSG_WIN, win_body, sizeof(win_body));
+                                            game_ended = true;
+                                            EmitLobbyJson({
+                                                {"event", "surrender"},
+                                                {"room", room->room_key},
+                                                {"seat", cp->seat},
+                                                {"win_team", win_team}
+                                            });
+                                            return false;
+                                        }
+                                    } else if (proto == kCtosLeaveGame) {
+                                        cp->closed = true;
+                                        if (cp.get() == target || cp->seat >= 0) {
+                                            game_ended = true;
+                                            match_aborted = true;
+                                            return false;
+                                        }
                                     } else if (proto == kCtosChat) {
                                         std::vector<uint8_t> chat(2 + payload.size(), 0);
                                         const uint16_t sender = (cp->seat >= 0) ? static_cast<uint16_t>(cp->seat) : 0x10U;
