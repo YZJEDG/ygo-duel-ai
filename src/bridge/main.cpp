@@ -693,7 +693,13 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
     float nn_temp,
     uint32_t search_dets,
     uint32_t search_budget,
-    double search_max_ms) {
+    double search_max_ms,
+    const std::string& root_search_mode = "puct",
+    float pcr_full_prob = 1.0f,
+    float pcr_fast_temp = 0.85f,
+    uint32_t gumbel_max_considered = 8U,
+    float gumbel_c_visit = 50.0f,
+    float gumbel_c_scale = 1.0f) {
     if (kind == "ir_heuristic") {
         return std::make_unique<ygo_ai::IRHeuristicAgent>(ir_db, seed);
     }
@@ -712,6 +718,12 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
         ncfg.quiescent_extra_steps = 4;
         ncfg.max_search_ms = search_max_ms;
         ncfg.seed = seed;
+        ncfg.root_search_mode = root_search_mode;
+        ncfg.pcr_full_prob = pcr_full_prob;
+        ncfg.pcr_fast_temp = pcr_fast_temp;
+        ncfg.gumbel_max_considered = gumbel_max_considered;
+        ncfg.gumbel_c_visit = gumbel_c_visit;
+        ncfg.gumbel_c_scale = gumbel_c_scale;
         return std::make_unique<ygo_ai::NeuralSearchAgent>(pv_model, ir_db, ncfg);
     }
     if (kind == "rollout_search") {
@@ -853,6 +865,12 @@ int main(int argc, char* argv[]) {
     uint32_t search_dets = 4;
     uint32_t search_budget = 12;
     double search_max_ms = 60.0;
+    std::string root_search_mode = "puct";
+    float pcr_full_prob = 1.0f;
+    float pcr_fast_temp = 0.85f;
+    uint32_t gumbel_m = 8;
+    float gumbel_c_visit = 50.0f;
+    float gumbel_c_scale = 1.0f;
     std::string match_format = "bo1";
     bool p0_prefer_second = false;
     bool p1_prefer_second = false;
@@ -937,6 +955,18 @@ int main(int argc, char* argv[]) {
             search_budget = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--search-max-ms" && i + 1 < argc) {
             search_max_ms = std::stod(argv[++i]);
+        } else if (arg == "--root-search" && i + 1 < argc) {
+            root_search_mode = argv[++i];
+        } else if (arg == "--pcr-full-prob" && i + 1 < argc) {
+            pcr_full_prob = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        } else if (arg == "--pcr-fast-temp" && i + 1 < argc) {
+            pcr_fast_temp = std::max(0.0f, std::stof(argv[++i]));
+        } else if (arg == "--gumbel-m" && i + 1 < argc) {
+            gumbel_m = std::max<uint32_t>(1U, static_cast<uint32_t>(std::stoul(argv[++i])));
+        } else if (arg == "--gumbel-c-visit" && i + 1 < argc) {
+            gumbel_c_visit = std::max(0.0f, std::stof(argv[++i]));
+        } else if (arg == "--gumbel-c-scale" && i + 1 < argc) {
+            gumbel_c_scale = std::max(0.0f, std::stof(argv[++i]));
         } else if (arg == "--match-format" && i + 1 < argc) {
             match_format = argv[++i];
         } else if (arg == "--p0-prefer-second") {
@@ -991,6 +1021,10 @@ int main(int argc, char* argv[]) {
 
     if (match_format != "bo1" && match_format != "bo3") {
         std::cerr << "[ygo-duel-ai] Invalid --match-format: " << match_format << " (expected bo1 or bo3)\n";
+        return 1;
+    }
+    if (root_search_mode != "puct" && root_search_mode != "gumbel") {
+        std::cerr << "[ygo-duel-ai] Invalid --root-search: " << root_search_mode << " (expected puct or gumbel)\n";
         return 1;
     }
 
@@ -1166,6 +1200,9 @@ int main(int argc, char* argv[]) {
     uint64_t total_tt_hits = 0;
     uint64_t total_folded_actions = 0;
     uint64_t total_elided_searches = 0;
+    uint64_t total_pcr_full_steps = 0;
+    uint64_t total_pcr_fast_steps = 0;
+    uint64_t total_full_step_timeouts = 0;
     uint64_t total_inferences = 0;
     double total_infer_ms = 0.0;
     uint64_t total_loop_breaks = 0;
@@ -1202,6 +1239,8 @@ int main(int argc, char* argv[]) {
         uint32_t chosen_card_code = 0;
         bool chosen_is_public_ht = false;
         float res_score_p0 = 0.0f; // (p0_hand+p0_field - p1_hand-p1_field) + (lp0-lp1)/4000
+        float policy_mask = 1.0f;
+        std::vector<float> policy_target;
         nlohmann::json tensor_json;
     };
 
@@ -1242,6 +1281,7 @@ int main(int argc, char* argv[]) {
         cfg.eval_belief = eval_belief;
 
         std::vector<PendingSample> match_samples;
+        ygo_ai::IDecisionAgent* seat_agents[2] = {nullptr, nullptr};
         if (dataset_ofs.is_open()) {
             match_samples.reserve(160);
             cfg.on_decision = [&](const ygo_ai::DecisionContext& ctx, uint32_t chosen_idx) {
@@ -1252,6 +1292,13 @@ int main(int argc, char* argv[]) {
                 ps.player = static_cast<uint8_t>(ctx.player & 1U);
                 ps.turn_count = ctx.state.turn_count;
                 ps.action_idx = chosen_idx;
+                if (auto* ns = dynamic_cast<ygo_ai::NeuralSearchAgent*>(seat_agents[ps.player])) {
+                    ps.policy_mask = ns->LastPolicyMask();
+                    ps.policy_target = ns->LastPolicyTarget();
+                } else {
+                    ps.policy_mask = 1.0f;
+                    ps.policy_target.clear();
+                }
                 const auto& chosen_act = ctx.legal_actions[std::min<size_t>(chosen_idx, ctx.legal_actions.size() - 1)];
                 const bool is_act_cat = (chosen_act.category == "activate" || chosen_act.category == "chain");
                 ps.chosen_card_code = is_act_cat ? (chosen_act.card_code & 0x7FFFFFFFU) : 0U;
@@ -1280,8 +1327,10 @@ int main(int argc, char* argv[]) {
         const uint32_t swap_salt = swapped ? 0x9E3779B9U : 0U;
         const uint32_t seed32 = static_cast<uint32_t>(seed ^ (seed >> 32));
 
-        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed32 ^ 0xA5A5A5A5U ^ swap_salt, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets, search_budget, search_max_ms);
-        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed32 ^ 0x5A5A5A5AU ^ swap_salt, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets, search_budget, search_max_ms);
+        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed32 ^ 0xA5A5A5A5U ^ swap_salt, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets, search_budget, search_max_ms, root_search_mode, pcr_full_prob, pcr_fast_temp, gumbel_m, gumbel_c_visit, gumbel_c_scale);
+        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed32 ^ 0x5A5A5A5AU ^ swap_salt, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets, search_budget, search_max_ms, root_search_mode, pcr_full_prob, pcr_fast_temp, gumbel_m, gumbel_c_visit, gumbel_c_scale);
+        seat_agents[0] = p0.get();
+        seat_agents[1] = p1.get();
 
         ygo_ai::DuelRunner runner(cfg);
         ygo_ai::DuelResult r;
@@ -1314,6 +1363,9 @@ int main(int argc, char* argv[]) {
                 total_tt_hits += ns->TTHits();
                 total_folded_actions += ns->FoldedActions();
                 total_elided_searches += ns->ElidedSearches();
+                total_pcr_full_steps += ns->PcrFullSteps();
+                total_pcr_fast_steps += ns->PcrFastSteps();
+                total_full_step_timeouts += ns->FullStepTimeouts();
                 lb_dst += ns->LoopBreaks();
             }
             if (auto* oa = dynamic_cast<ygo_ai::OnnxPolicyValueAgent*>(agent)) {
@@ -1378,6 +1430,8 @@ int main(int argc, char* argv[]) {
                     {"aux_opp_ht_valid", 1.0f},
                     {"aux_resource_delta", std::round(static_cast<double>(aux_res_delta) * 10000.0) / 10000.0},
                     {"aux_res_valid", aux_res_valid},
+                    {"policy_mask", s.policy_mask},
+                    {"policy_target", s.policy_target},
                     {"action_idx", s.action_idx},
                     {"global", s.tensor_json["global"]},
                     {"entities", s.tensor_json["entities"]},
@@ -1643,6 +1697,14 @@ int main(int argc, char* argv[]) {
         out["tt_hits"] = total_tt_hits;
         out["folded_actions"] = total_folded_actions;
         out["elided_searches"] = total_elided_searches;
+        out["root_search_mode"] = root_search_mode;
+        out["pcr_full_prob"] = pcr_full_prob;
+        out["pcr_full_steps"] = total_pcr_full_steps;
+        out["pcr_fast_steps"] = total_pcr_fast_steps;
+        out["full_step_avg_sims"] = total_pcr_full_steps > 0
+                                        ? static_cast<double>(total_puct_sims) / static_cast<double>(total_pcr_full_steps)
+                                        : 0.0;
+        out["full_step_timeouts"] = total_full_step_timeouts;
     }
 
     if (need_p0_onnx || need_p1_onnx) {

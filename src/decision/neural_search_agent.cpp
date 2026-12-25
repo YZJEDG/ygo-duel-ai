@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <string>
@@ -126,7 +127,8 @@ NeuralSearchAgent::NeuralSearchAgent(
       encoder_(ir_db),
       loop_(64),
       cfg_(cfg),
-      fallback_(model_, ir_db, 0.0f, cfg.seed, true) {}
+      fallback_(model_, ir_db, 0.0f, cfg.seed, true),
+      rng_(cfg.seed ^ 0x9E3779B9U) {}
 
 uint64_t NeuralSearchAgent::ComputeCanonicalStateHash(const DecisionContext& ctx,
                                                       const BeliefSnapshot* belief) {
@@ -271,8 +273,176 @@ void NeuralSearchAgent::BindReplayContext(const DuelConfig* cfg,
     bound_prefix_ = prefix;
 }
 
+std::vector<float> NeuralSearchAgent::ComputeGumbelCompletedQTarget(
+    const std::vector<double>& group_lse_logits,
+    const std::vector<uint32_t>& visit_counts,
+    const std::vector<double>& q_hat,
+    double root_value,
+    const std::vector<std::vector<uint32_t>>& group_members,
+    const std::vector<float>& action_logits,
+    float c_visit,
+    float c_scale) {
+    const size_t n_groups = group_lse_logits.size();
+    const size_t n_actions = action_logits.size();
+    if (n_groups == 0 || n_actions == 0 ||
+        visit_counts.size() != n_groups ||
+        q_hat.size() != n_groups ||
+        group_members.size() != n_groups) {
+        return {};
+    }
+
+    auto stable_softmax = [](const std::vector<double>& xs) -> std::vector<double> {
+        std::vector<double> out(xs.size(), 0.0);
+        if (xs.empty()) {
+            return out;
+        }
+        double max_x = -std::numeric_limits<double>::infinity();
+        for (double x : xs) {
+            if (std::isfinite(x) && x > max_x) {
+                max_x = x;
+            }
+        }
+        if (!std::isfinite(max_x)) {
+            const double u = 1.0 / static_cast<double>(xs.size());
+            std::fill(out.begin(), out.end(), u);
+            return out;
+        }
+        double sum = 0.0;
+        for (size_t i = 0; i < xs.size(); ++i) {
+            if (!std::isfinite(xs[i])) {
+                out[i] = 0.0;
+                continue;
+            }
+            const double diff = xs[i] - max_x;
+            const double e = (diff < -60.0) ? 0.0 : std::exp(diff);
+            out[i] = e;
+            sum += e;
+        }
+        if (!(sum > 0.0) || !std::isfinite(sum)) {
+            const double u = 1.0 / static_cast<double>(xs.size());
+            std::fill(out.begin(), out.end(), u);
+            return out;
+        }
+        const double inv = 1.0 / sum;
+        for (double& v : out) {
+            v *= inv;
+        }
+        return out;
+    };
+
+    const std::vector<double> pi_prior = stable_softmax(group_lse_logits);
+    const double safe_rv = std::isfinite(root_value) ? root_value : 0.0;
+    const double v_pi = std::clamp(0.5 * (safe_rv + 1.0), 0.0, 1.0);
+
+    uint64_t n_tot = 0;
+    uint32_t max_n = 0;
+    double visited_pi_sum = 0.0;
+    double visited_pi_q_sum = 0.0;
+    for (size_t k = 0; k < n_groups; ++k) {
+        const uint32_t nk = visit_counts[k];
+        if (nk > 0) {
+            n_tot += static_cast<uint64_t>(nk);
+            if (nk > max_n) {
+                max_n = nk;
+            }
+            const double qk = std::isfinite(q_hat[k]) ? std::clamp(q_hat[k], 0.0, 1.0) : v_pi;
+            visited_pi_sum += pi_prior[k];
+            visited_pi_q_sum += pi_prior[k] * qk;
+        }
+    }
+
+    double v_mix = v_pi;
+    if (n_tot > 0 && visited_pi_sum > 1e-8) {
+        const double n_tot_d = static_cast<double>(n_tot);
+        v_mix = (v_pi + (n_tot_d / visited_pi_sum) * visited_pi_q_sum) / (1.0 + n_tot_d);
+        v_mix = std::isfinite(v_mix) ? std::clamp(v_mix, 0.0, 1.0) : v_pi;
+    }
+
+    const double sigma_coeff =
+        (std::max(0.0, static_cast<double>(c_visit)) + static_cast<double>(max_n)) *
+        std::max(0.0, static_cast<double>(c_scale));
+    std::vector<double> imp_logits(n_groups, 0.0);
+    for (size_t k = 0; k < n_groups; ++k) {
+        const double q_comp = (visit_counts[k] > 0 && std::isfinite(q_hat[k]))
+                                  ? std::clamp(q_hat[k], 0.0, 1.0)
+                                  : v_mix;
+        const double lk = std::isfinite(group_lse_logits[k]) ? group_lse_logits[k] : 0.0;
+        imp_logits[k] = lk + sigma_coeff * q_comp;
+    }
+
+    const std::vector<double> p_imp = stable_softmax(imp_logits);
+    std::vector<double> target_d(n_actions, 0.0);
+    for (size_t k = 0; k < n_groups; ++k) {
+        const auto& members = group_members[k];
+        if (members.empty()) {
+            continue;
+        }
+        std::vector<double> m_logits;
+        m_logits.reserve(members.size());
+        for (uint32_t aidx : members) {
+            if (aidx < n_actions) {
+                m_logits.push_back(static_cast<double>(action_logits[aidx]));
+            }
+        }
+        if (m_logits.empty()) {
+            continue;
+        }
+        const std::vector<double> m_probs = stable_softmax(m_logits);
+        size_t pos = 0;
+        for (uint32_t aidx : members) {
+            if (aidx < n_actions) {
+                target_d[aidx] += p_imp[k] * m_probs[pos++];
+            }
+        }
+    }
+
+    double sum_all = 0.0;
+    bool all_finite = true;
+    for (double v : target_d) {
+        if (!std::isfinite(v) || v < 0.0) {
+            all_finite = false;
+            break;
+        }
+        sum_all += v;
+    }
+
+    std::vector<float> target_f(n_actions, 0.0f);
+    if (!all_finite || !(sum_all > 0.0)) {
+        const float u = 1.0f / static_cast<float>(n_actions);
+        std::fill(target_f.begin(), target_f.end(), u);
+        return target_f;
+    }
+    double fsum = 0.0;
+    size_t max_idx = 0;
+    for (size_t i = 0; i < n_actions; ++i) {
+        target_f[i] = static_cast<float>(target_d[i] / sum_all);
+        if (!std::isfinite(target_f[i]) || target_f[i] < 0.0f) {
+            target_f[i] = 0.0f;
+        }
+        fsum += static_cast<double>(target_f[i]);
+        if (target_f[i] > target_f[max_idx]) {
+            max_idx = i;
+        }
+    }
+    if (!(fsum > 0.0) || !std::isfinite(fsum)) {
+        const float u = 1.0f / static_cast<float>(n_actions);
+        std::fill(target_f.begin(), target_f.end(), u);
+    } else {
+        target_f[max_idx] = std::max(0.0f, static_cast<float>(static_cast<double>(target_f[max_idx]) + (1.0 - fsum)));
+    }
+    return target_f;
+}
+
 uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
+    last_policy_mask_ = 0.0f;
+    last_policy_target_.clear();
+
     if (ctx.legal_actions.empty()) {
+        return 0;
+    }
+    // M16: N_legal == 1 fast early exit (skip pointless model forward pass)
+    if (ctx.legal_actions.size() == 1) {
+        loop_.Record(ctx, ctx.legal_actions[0]);
         return 0;
     }
     if (!model_ || !model_->IsLoaded()) {
@@ -285,7 +455,7 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
          ctx.type == DecisionType::SelectChain ||
          ctx.type == DecisionType::SelectPlace);
 
-    if (!searchable || ctx.legal_actions.size() <= 1 || !bound_cfg_ || !bound_prefix_) {
+    if (!searchable || !bound_cfg_ || !bound_prefix_) {
         const uint32_t chosen = fallback_.ChooseActionIndex(ctx);
         loop_.Record(ctx, ctx.legal_actions[chosen]);
         return chosen;
@@ -385,16 +555,312 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
         return best_idx;
     }
 
-    // Aggregate probability mass per equivalence class via log-sum-exp.
-    for (auto& g : groups) {
+    // Aggregate probability mass per equivalence class via numerically stable log-sum-exp.
+    std::vector<double> group_lse_logits(groups.size(), 0.0);
+    std::vector<std::vector<uint32_t>> group_members(groups.size());
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        auto& g = groups[gi];
         double sum_exp = 0.0;
         for (uint32_t mi : g.members) {
-            sum_exp += std::exp(std::clamp(
-                static_cast<double>(root_eval.logits[mi] - g.rep_logit), -20.0, 20.0));
+            const double diff = static_cast<double>(root_eval.logits[mi]) - static_cast<double>(g.rep_logit);
+            sum_exp += (diff < -60.0) ? 0.0 : std::exp(diff);
         }
         g.group_lse_logit = static_cast<double>(g.rep_logit) + std::log(std::max(sum_exp, 1e-12));
+        group_lse_logits[gi] = g.group_lse_logit;
+        group_members[gi] = g.members;
     }
 
+    // M16: KataGo Playout Cap Randomization (PCR) Fast Playout branch
+    const float pcr_prob = std::clamp(cfg_.pcr_full_prob, 0.0f, 1.0f);
+    if (pcr_prob < 1.0f) {
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+        if (u01(rng_) >= pcr_prob) {
+            uint32_t chosen = 0;
+            if (cfg_.pcr_fast_temp <= 1e-4f) {
+                float best_l = root_eval.logits[0];
+                for (uint32_t i = 1; i < static_cast<uint32_t>(root_eval.logits.size()); ++i) {
+                    if (root_eval.logits[i] > best_l) {
+                        best_l = root_eval.logits[i];
+                        chosen = i;
+                    }
+                }
+            } else {
+                const double inv_t = 1.0 / static_cast<double>(cfg_.pcr_fast_temp);
+                double max_sl = -std::numeric_limits<double>::infinity();
+                for (float lv : root_eval.logits) {
+                    const double sl = static_cast<double>(lv) * inv_t;
+                    if (std::isfinite(sl) && sl > max_sl) {
+                        max_sl = sl;
+                    }
+                }
+                std::vector<double> weights(root_eval.logits.size(), 0.0);
+                double w_sum = 0.0;
+                for (size_t i = 0; i < root_eval.logits.size(); ++i) {
+                    const double sl = static_cast<double>(root_eval.logits[i]) * inv_t;
+                    const double diff = sl - max_sl;
+                    const double w = (std::isfinite(diff) && diff >= -60.0) ? std::exp(diff) : 0.0;
+                    weights[i] = w;
+                    w_sum += w;
+                }
+                if (w_sum > 0.0 && std::isfinite(w_sum)) {
+                    std::discrete_distribution<uint32_t> dist(weights.begin(), weights.end());
+                    chosen = dist(rng_);
+                } else {
+                    chosen = raw_top;
+                }
+            }
+            ++pcr_fast_steps_;
+            last_policy_mask_ = 0.0f;
+            last_policy_target_.clear();
+            if (penalized && chosen != raw_top) {
+                ++loop_breaks_;
+            }
+            loop_.Record(ctx, ctx.legal_actions[chosen]);
+            const auto t1 = std::chrono::steady_clock::now();
+            total_search_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return chosen;
+        }
+    }
+
+    // Full Search branch
+    ++pcr_full_steps_;
+
+    DuelConfig look_cfg = *bound_cfg_;
+    look_cfg.record_actions = false;
+    look_cfg.fast_rollout_mode = true;
+    look_cfg.eval_belief = false;
+    look_cfg.on_decision = nullptr;
+
+    const uint32_t steps = 1U + cfg_.lookahead_steps;
+    const uint32_t cf_ht_code =
+        (ctx.type == DecisionType::IdleCmd) ? PickCounterfactualHandtrap(ctx.belief, 0.35) : 0U;
+    const double cf_w = std::clamp(static_cast<double>(cfg_.counterfactual_weight), 0.0, 0.9);
+    const double root_win_prior = std::clamp(0.5 * (static_cast<double>(root_eval.value) + 1.0), 0.0, 1.0);
+
+    auto run_single_sim = [&](uint32_t cand, uint32_t sim_idx, uint32_t prev_visits, bool& out_use_cf) -> double {
+        out_use_cf = (cf_ht_code != 0U) &&
+                     (cf_w > 0.0) &&
+                     (prev_visits > 0) &&
+                     ((prev_visits % 2U) == 1U) &&
+                     IsHandtrapVulnerableAction(ctx.legal_actions[cand], ir_db_);
+
+        const uint32_t det_seed = cfg_.seed ^
+                                  (static_cast<uint32_t>(search_calls_) * 2654435761U) ^
+                                  (sim_idx * 40503U) ^ (cand * 12289U) ^
+                                  (out_use_cf ? 0xC001FACEU : 0U);
+        OnnxPolicyValueAgent sim_p0(model_, ir_db_, 0.0f, det_seed ^ 0x11111111U, false);
+        OnnxPolicyValueAgent sim_p1(model_, ir_db_, 0.0f, det_seed ^ 0x22222222U, false);
+
+        const DuelResult r = DuelRunner::EvaluateAfterReplaySteps(
+            look_cfg,
+            *bound_prefix_,
+            ctx.player,
+            det_seed,
+            cand,
+            steps,
+            sim_p0,
+            sim_p1,
+            ir_db_,
+            ctx.belief,
+            cfg_.quiescent_extra_steps,
+            out_use_cf ? cf_ht_code : 0U);
+        inferences_run_ += sim_p0.InferencesRun() + sim_p1.InferencesRun();
+        total_infer_ms_ += sim_p0.TotalInferMs() + sim_p1.TotalInferMs();
+        ++leaf_evals_;
+
+        double leaf_val = 0.5;
+        if (r.winner == static_cast<int>(ctx.player)) {
+            leaf_val = 1.0;
+        } else if (r.winner != -1) {
+            leaf_val = 0.0;
+        } else if (r.has_sample_context) {
+            DecisionContext leaf_ctx = r.sample_context;
+            leaf_ctx.public_history = &r.sample_history;
+            const uint64_t leaf_hash = ComputeCanonicalStateHash(leaf_ctx, ctx.belief);
+            auto tt_it = leaf_tt_.find(leaf_hash);
+            if (tt_it != leaf_tt_.end()) {
+                leaf_val = tt_it->second;
+                ++tt_hits_;
+            } else {
+                const TensorObservation leaf_obs = encoder_.Encode(leaf_ctx, ctx.belief);
+                const OnnxEvalResult leaf_eval = model_->Evaluate(leaf_obs);
+                ++inferences_run_;
+                total_infer_ms_ += leaf_eval.infer_ms;
+                leaf_val = std::clamp(0.5 * (static_cast<double>(leaf_eval.value) + 1.0), 0.0, 1.0);
+                if (leaf_tt_.size() >= kMaxLeafTTEntries) {
+                    leaf_tt_.clear();
+                }
+                leaf_tt_.emplace(leaf_hash, leaf_val);
+            }
+        }
+        return leaf_val;
+    };
+
+    // M16: Gumbel AlphaZero (Sequential Halving + Completed-Q dense policy target)
+    if (cfg_.root_search_mode == "gumbel") {
+        const size_t n_groups = groups.size();
+        const size_t m_init = std::min<size_t>(n_groups, std::max<uint32_t>(1U, cfg_.gumbel_max_considered));
+        std::uniform_real_distribution<double> ug(1e-7, 1.0 - 1e-7);
+        std::vector<double> gumbel_noise(n_groups, 0.0);
+        for (size_t k = 0; k < n_groups; ++k) {
+            const double u = ug(rng_);
+            gumbel_noise[k] = -std::log(-std::log(u));
+        }
+
+        std::vector<size_t> active(n_groups);
+        std::iota(active.begin(), active.end(), 0U);
+        std::sort(active.begin(), active.end(), [&](size_t a, size_t b) {
+            return (gumbel_noise[a] + group_lse_logits[a]) > (gumbel_noise[b] + group_lse_logits[b]);
+        });
+        active.resize(m_init);
+
+        uint32_t phases = 1U;
+        for (size_t cap = 2U; cap < m_init; cap <<= 1U) {
+            ++phases;
+        }
+        const uint32_t budget = (cfg_.search_budget > 0)
+                                    ? cfg_.search_budget
+                                    : std::max<uint32_t>(1U, cfg_.determinizations * static_cast<uint32_t>(m_init));
+
+        std::vector<uint32_t> visit_count(n_groups, 0U);
+        std::vector<double> reg_sum(n_groups, 0.0);
+        std::vector<uint32_t> reg_cnt(n_groups, 0U);
+        std::vector<double> cf_sum(n_groups, 0.0);
+        std::vector<uint32_t> cf_cnt(n_groups, 0U);
+
+        auto compute_group_q = [&](size_t k) -> double {
+            if (visit_count[k] == 0U) {
+                return root_win_prior;
+            }
+            const double reg_q = (reg_cnt[k] > 0U)
+                                     ? (reg_sum[k] / static_cast<double>(reg_cnt[k]))
+                                     : root_win_prior;
+            if (cf_cnt[k] == 0U) {
+                return reg_q;
+            }
+            const double cf_q = cf_sum[k] / static_cast<double>(cf_cnt[k]);
+            if (reg_cnt[k] == 0U) {
+                return cf_q;
+            }
+            return (1.0 - cf_w) * reg_q + cf_w * cf_q;
+        };
+
+        auto current_max_n = [&]() -> uint32_t {
+            uint32_t mn = 0U;
+            for (uint32_t v : visit_count) {
+                if (v > mn) {
+                    mn = v;
+                }
+            }
+            return mn;
+        };
+
+        uint32_t total_visits = 0U;
+        bool timed_out = false;
+        for (uint32_t p = 0U; p < phases && !timed_out; ++p) {
+            const size_t mp = active.size();
+            if (mp <= 1U) {
+                break;
+            }
+            if (total_visits >= budget) {
+                break;
+            }
+            const uint32_t rem_budget = budget - total_visits;
+            const uint32_t stages_left = phases - p;
+            const uint32_t stage_budget =
+                std::max<uint32_t>(static_cast<uint32_t>(mp), (rem_budget + stages_left - 1U) / stages_left);
+            const uint32_t sims_per_cand =
+                std::max<uint32_t>(1U, stage_budget / static_cast<uint32_t>(mp));
+
+            for (uint32_t s = 0U; s < sims_per_cand && !timed_out; ++s) {
+                for (size_t gi : active) {
+                    if (total_visits >= budget) {
+                        break;
+                    }
+                    if (cfg_.max_search_ms > 0.0 && total_visits > 0U) {
+                        const auto now = std::chrono::steady_clock::now();
+                        const double elapsed_ms = std::chrono::duration<double, std::milli>(now - t0).count();
+                        if (elapsed_ms >= cfg_.max_search_ms) {
+                            timed_out = true;
+                            ++full_step_timeouts_;
+                            break;
+                        }
+                    }
+                    bool use_cf = false;
+                    const double leaf_val = run_single_sim(groups[gi].rep_idx, total_visits, visit_count[gi], use_cf);
+                    ++visit_count[gi];
+                    ++total_visits;
+                    if (use_cf) {
+                        cf_sum[gi] += leaf_val;
+                        ++cf_cnt[gi];
+                    } else {
+                        reg_sum[gi] += leaf_val;
+                        ++reg_cnt[gi];
+                    }
+                }
+                if (total_visits >= budget) {
+                    break;
+                }
+            }
+
+            if (active.size() > 1U && !timed_out) {
+                const double sigma_coeff =
+                    (std::max(0.0, static_cast<double>(cfg_.gumbel_c_visit)) + static_cast<double>(current_max_n())) *
+                    std::max(0.0, static_cast<double>(cfg_.gumbel_c_scale));
+                std::sort(active.begin(), active.end(), [&](size_t a, size_t b) {
+                    const double sa = gumbel_noise[a] + group_lse_logits[a] + sigma_coeff * compute_group_q(a);
+                    const double sb = gumbel_noise[b] + group_lse_logits[b] + sigma_coeff * compute_group_q(b);
+                    return sa > sb;
+                });
+                const size_t keep = (p + 1U >= phases) ? 1U : ((active.size() + 1U) / 2U);
+                active.resize(keep);
+            }
+        }
+
+        if (active.size() > 1U) {
+            const double sigma_coeff =
+                (std::max(0.0, static_cast<double>(cfg_.gumbel_c_visit)) + static_cast<double>(current_max_n())) *
+                std::max(0.0, static_cast<double>(cfg_.gumbel_c_scale));
+            std::sort(active.begin(), active.end(), [&](size_t a, size_t b) {
+                const double sa = gumbel_noise[a] + group_lse_logits[a] + sigma_coeff * compute_group_q(a);
+                const double sb = gumbel_noise[b] + group_lse_logits[b] + sigma_coeff * compute_group_q(b);
+                return sa > sb;
+            });
+            active.resize(1U);
+        }
+
+        total_puct_sims_ += total_visits;
+
+        std::vector<double> q_hat(n_groups, root_win_prior);
+        for (size_t k = 0; k < n_groups; ++k) {
+            if (visit_count[k] > 0U) {
+                q_hat[k] = compute_group_q(k);
+            }
+        }
+
+        last_policy_target_ = ComputeGumbelCompletedQTarget(
+            group_lse_logits,
+            visit_count,
+            q_hat,
+            static_cast<double>(root_eval.value),
+            group_members,
+            root_eval.logits,
+            cfg_.gumbel_c_visit,
+            cfg_.gumbel_c_scale);
+        last_policy_mask_ = 1.0f;
+
+        const uint32_t best_idx = groups[active[0]].rep_idx;
+        if (penalized && best_idx != raw_top) {
+            ++loop_breaks_;
+        }
+        loop_.Record(ctx, ctx.legal_actions[best_idx]);
+
+        const auto t1 = std::chrono::steady_clock::now();
+        total_search_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return best_idx;
+    }
+
+    // Legacy PUCT branch (100% preserved default behavior)
     std::vector<size_t> group_order(groups.size());
     std::iota(group_order.begin(), group_order.end(), 0U);
     std::sort(group_order.begin(), group_order.end(), [&](size_t a, size_t b) {
@@ -426,20 +892,9 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
         priors[i] = (prior_sum > 0.0) ? (priors[i] / prior_sum) : (1.0 / static_cast<double>(k_cands));
     }
 
-    DuelConfig look_cfg = *bound_cfg_;
-    look_cfg.record_actions = false;
-    look_cfg.fast_rollout_mode = true;
-    look_cfg.eval_belief = false;
-    look_cfg.on_decision = nullptr;
-
     const uint32_t budget = (cfg_.search_budget > 0)
                                 ? cfg_.search_budget
                                 : std::max<uint32_t>(1U, cfg_.determinizations * static_cast<uint32_t>(k_cands));
-    const uint32_t steps = 1U + cfg_.lookahead_steps;
-    const uint32_t cf_ht_code =
-        (ctx.type == DecisionType::IdleCmd) ? PickCounterfactualHandtrap(ctx.belief, 0.35) : 0U;
-    const double cf_w = std::clamp(static_cast<double>(cfg_.counterfactual_weight), 0.0, 0.9);
-    const double root_win_prior = std::clamp(0.5 * (static_cast<double>(root_eval.value) + 1.0), 0.0, 1.0);
 
     std::vector<uint32_t> visits(k_cands, 0);
     std::vector<double> reg_sum(k_cands, 0.0);
@@ -468,6 +923,7 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
             const auto now = std::chrono::steady_clock::now();
             const double elapsed_ms = std::chrono::duration<double, std::milli>(now - t0).count();
             if (elapsed_ms >= cfg_.max_search_ms) {
+                ++full_step_timeouts_;
                 break;
             }
         }
@@ -487,62 +943,8 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
             }
         }
 
-        const uint32_t cand = order[sel];
-        const bool use_cf = (cf_ht_code != 0U) &&
-                            (cf_w > 0.0) &&
-                            (visits[sel] > 0) &&
-                            ((visits[sel] % 2U) == 1U) &&
-                            IsHandtrapVulnerableAction(ctx.legal_actions[cand], ir_db_);
-
-        const uint32_t det_seed = cfg_.seed ^
-                                  (static_cast<uint32_t>(search_calls_) * 2654435761U) ^
-                                  (sim * 40503U) ^ (cand * 12289U) ^
-                                  (use_cf ? 0xC001FACEU : 0U);
-        OnnxPolicyValueAgent sim_p0(model_, ir_db_, 0.0f, det_seed ^ 0x11111111U, false);
-        OnnxPolicyValueAgent sim_p1(model_, ir_db_, 0.0f, det_seed ^ 0x22222222U, false);
-
-        const DuelResult r = DuelRunner::EvaluateAfterReplaySteps(
-            look_cfg,
-            *bound_prefix_,
-            ctx.player,
-            det_seed,
-            cand,
-            steps,
-            sim_p0,
-            sim_p1,
-            ir_db_,
-            ctx.belief,
-            cfg_.quiescent_extra_steps,
-            use_cf ? cf_ht_code : 0U);
-        inferences_run_ += sim_p0.InferencesRun() + sim_p1.InferencesRun();
-        total_infer_ms_ += sim_p0.TotalInferMs() + sim_p1.TotalInferMs();
-        ++leaf_evals_;
-
-        double leaf_val = 0.5;
-        if (r.winner == static_cast<int>(ctx.player)) {
-            leaf_val = 1.0;
-        } else if (r.winner != -1) {
-            leaf_val = 0.0;
-        } else if (r.has_sample_context) {
-            DecisionContext leaf_ctx = r.sample_context;
-            leaf_ctx.public_history = &r.sample_history;
-            const uint64_t leaf_hash = ComputeCanonicalStateHash(leaf_ctx, ctx.belief);
-            auto tt_it = leaf_tt_.find(leaf_hash);
-            if (tt_it != leaf_tt_.end()) {
-                leaf_val = tt_it->second;
-                ++tt_hits_;
-            } else {
-                const TensorObservation leaf_obs = encoder_.Encode(leaf_ctx, ctx.belief);
-                const OnnxEvalResult leaf_eval = model_->Evaluate(leaf_obs);
-                ++inferences_run_;
-                total_infer_ms_ += leaf_eval.infer_ms;
-                leaf_val = std::clamp(0.5 * (static_cast<double>(leaf_eval.value) + 1.0), 0.0, 1.0);
-                if (leaf_tt_.size() >= kMaxLeafTTEntries) {
-                    leaf_tt_.clear();
-                }
-                leaf_tt_.emplace(leaf_hash, leaf_val);
-            }
-        }
+        bool use_cf = false;
+        const double leaf_val = run_single_sim(order[sel], sim, visits[sel], use_cf);
 
         ++visits[sel];
         ++total_visits;
@@ -569,6 +971,9 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
             best_sel = i;
         }
     }
+
+    last_policy_mask_ = 1.0f;
+    last_policy_target_.clear();
 
     const uint32_t best_idx = order[best_sel];
     if (penalized && best_idx != raw_top) {

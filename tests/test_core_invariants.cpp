@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1178,6 +1179,135 @@ void TestPhase0DeckShuffleDiversity(const ygo_ai::CardIRDatabase& ir_db) {
     }
 }
 
+void TestM16PcrAndGumbelInvariants(const ygo_ai::CardIRDatabase& ir_db) {
+    std::cout << "[TEST] test_m16_pcr_and_gumbel_invariants\n";
+
+    // 1. Completed-Q target distribution validity, symmetry split & determinism (zero Gumbel noise leak)
+    {
+        const std::vector<double> group_lse = {1.2, 0.5, -0.3};
+        const std::vector<uint32_t> visits = {4, 2, 0};
+        const std::vector<double> q_hat = {0.75, 0.25, 0.5};
+        const std::vector<std::vector<uint32_t>> members = {{0, 1}, {2}, {3}};
+        const std::vector<float> act_logits = {0.5f, 0.5f, 0.5f, -0.3f};
+
+        const auto t1 = ygo_ai::NeuralSearchAgent::ComputeGumbelCompletedQTarget(
+            group_lse, visits, q_hat, 0.2, members, act_logits, 50.0f, 1.0f);
+        const auto t2 = ygo_ai::NeuralSearchAgent::ComputeGumbelCompletedQTarget(
+            group_lse, visits, q_hat, 0.2, members, act_logits, 50.0f, 1.0f);
+        Expect(t1.size() == 4, "M16 Completed-Q target matches legal action count");
+        Expect(t1 == t2, "M16 Completed-Q target is deterministic (no Gumbel noise leakage)");
+        double sum = 0.0;
+        bool all_ok = true;
+        for (float v : t1) {
+            if (!std::isfinite(v) || v < 0.0f) {
+                all_ok = false;
+            }
+            sum += static_cast<double>(v);
+        }
+        Expect(all_ok, "M16 Completed-Q target entries finite and non-negative");
+        Expect(std::abs(sum - 1.0) < 1e-5, "M16 Completed-Q target sums to 1.0");
+        // Group 0 has higher logit and higher Q than group 1 -> higher probability mass
+        Expect((t1[0] + t1[1]) > t1[2], "M16 Completed-Q favors higher logit/Q group");
+        // Equal intra-group logits split group mass evenly
+        Expect(std::abs(t1[0] - t1[1]) < 1e-5, "M16 Completed-Q splits equal-logit symmetry group evenly");
+
+        // Robustness against NaN / extreme values
+        const std::vector<double> bad_q = {std::numeric_limits<double>::quiet_NaN(), 1.5, -0.5};
+        const auto t_safe = ygo_ai::NeuralSearchAgent::ComputeGumbelCompletedQTarget(
+            group_lse, visits, bad_q, std::numeric_limits<double>::quiet_NaN(), members, act_logits, 50.0f, 1.0f);
+        double safe_sum = 0.0;
+        bool safe_ok = true;
+        for (float v : t_safe) {
+            if (!std::isfinite(v) || v < 0.0f) safe_ok = false;
+            safe_sum += static_cast<double>(v);
+        }
+        Expect(safe_ok && std::abs(safe_sum - 1.0) < 1e-5, "M16 Completed-Q handles NaN/out-of-range safely");
+    }
+
+    // 2. N_legal == 1 fast early exit (0 model forward, 0 sims, policy_mask=0, empty target)
+    {
+        ygo_ai::NeuralSearchConfig ncfg;
+        ncfg.root_search_mode = "gumbel";
+        ncfg.pcr_full_prob = 0.5f;
+        ygo_ai::NeuralSearchAgent agent(nullptr, &ir_db, ncfg);
+        ygo_ai::DecisionContext ctx1;
+        ctx1.type = ygo_ai::DecisionType::IdleCmd;
+        ctx1.player = 0;
+        ctx1.legal_actions.push_back({0, "to_ep", 0, 0, 0, 0, 7, {}, false});
+        const uint32_t chosen = agent.ChooseActionIndex(ctx1);
+        Expect(chosen == 0, "M16 N_legal==1 returns index 0");
+        Expect(agent.InferencesRun() == 0, "M16 N_legal==1 skips model forward (0 inferences)");
+        Expect(agent.LeafEvals() == 0 && agent.PuctSims() == 0, "M16 N_legal==1 runs 0 simulations");
+        Expect(agent.LastPolicyMask() == 0.0f && agent.LastPolicyTarget().empty(),
+               "M16 N_legal==1 sets policy_mask=0 and empty policy_target");
+    }
+
+#if defined(YGO_HAS_ONNXRUNTIME)
+    // 3. End-to-end Gumbel + PCR match FoW safety & target invariants
+    const std::string model_path = "data/selfplay/m13_arch/models/champion.onnx";
+    const std::string fallback_model = "data/selfplay/m95_teacher_4m/models/champion.onnx";
+    const std::string use_model = std::filesystem::exists(model_path) ? model_path : fallback_model;
+    if (std::filesystem::exists(use_model)) {
+        auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+        std::string err;
+        Expect(model->Load(use_model, &err), "M16 Gumbel loads ONNX model");
+
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.deck0_path = "assets/decks/fire_king_p0.ydk";
+        cfg.deck1_path = "assets/decks/fire_king_p0.ydk";
+        cfg.seed = 20261601ULL;
+        cfg.record_actions = true;
+        cfg.max_decisions = 120;
+        cfg.max_turns = 8;
+
+        ygo_ai::NeuralSearchConfig gcfg;
+        gcfg.root_search_mode = "gumbel";
+        gcfg.pcr_full_prob = 0.5f;
+        gcfg.pcr_fast_temp = 0.85f;
+        gcfg.gumbel_max_considered = 8;
+        gcfg.gumbel_c_visit = 50.0f;
+        gcfg.gumbel_c_scale = 1.0f;
+        gcfg.search_budget = 16;
+        gcfg.lookahead_steps = 1;
+        gcfg.quiescent_extra_steps = 2;
+        gcfg.max_search_ms = 120.0;
+        gcfg.seed = 1601;
+
+        ygo_ai::NeuralSearchAgent p0(model, &ir_db, gcfg);
+        ygo_ai::IRHeuristicAgent p1(&ir_db, 1602);
+        uint32_t checked_soft_targets = 0;
+        cfg.on_decision = [&](const ygo_ai::DecisionContext& dctx, uint32_t) {
+            if (dctx.player != 0) return;
+            const auto& pt = p0.LastPolicyTarget();
+            const float pm = p0.LastPolicyMask();
+            if (!pt.empty()) {
+                Expect(pm > 0.5f, "M16 non-empty Gumbel policy_target implies policy_mask=1");
+                Expect(pt.size() == dctx.legal_actions.size(), "M16 policy_target matches legal_actions size");
+                double s = 0.0;
+                for (float v : pt) {
+                    Expect(std::isfinite(v) && v >= 0.0f, "M16 policy_target entry finite and >= 0");
+                    s += static_cast<double>(v);
+                }
+                Expect(std::abs(s - 1.0) < 1e-4, "M16 policy_target sums to 1.0");
+                ++checked_soft_targets;
+            }
+        };
+        const auto r = ygo_ai::DuelRunner(cfg).RunMatch(p0, p1, &ir_db);
+        Expect(r.retry_count == 0, "M16 Gumbel match retry_count == 0");
+        Expect(r.script_errors == 0, "M16 Gumbel match script_errors == 0");
+        Expect(r.fog_of_war_violations == 0, "M16 Gumbel match fog_of_war_violations == 0");
+        Expect(p0.PcrFullSteps() + p0.PcrFastSteps() > 0, "M16 PCR counters advance");
+        std::cout << "[INFO] M16 Gumbel smoke: full=" << p0.PcrFullSteps()
+                  << " fast=" << p0.PcrFastSteps()
+                  << " sims=" << p0.PuctSims()
+                  << " timeouts=" << p0.FullStepTimeouts()
+                  << " soft_targets=" << checked_soft_targets << "\n";
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -1203,6 +1333,7 @@ int main() {
     TestSelectPlaceSpatialGuard(ir_db);
     TestNeuralSearchFoldingAndTT(ir_db);
     TestMoveAdviceInvariants(ir_db);
+    TestM16PcrAndGumbelInvariants(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";

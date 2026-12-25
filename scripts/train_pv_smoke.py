@@ -105,6 +105,8 @@ class YgoDataset(Dataset):
         aux_opp_ht_valid: np.ndarray | None = None,
         aux_resource_delta: np.ndarray | None = None,
         aux_res_valid: np.ndarray | None = None,
+        policy_mask: np.ndarray | None = None,
+        policy_targets_flat: np.ndarray | None = None,
     ) -> None:
         self.globals_arr = globals_arr
         self.entities_flat = entities_flat
@@ -151,6 +153,17 @@ class YgoDataset(Dataset):
             if aux_res_valid is not None
             else np.zeros((n_all,), dtype=np.float32)
         )
+        self.policy_mask = (
+            np.asarray(policy_mask, dtype=np.float32)
+            if policy_mask is not None
+            else np.ones((n_all,), dtype=np.float32)
+        )
+        total_actions = int(action_offsets[-1]) if action_offsets.size > 0 else 0
+        self.policy_targets_flat = (
+            np.asarray(policy_targets_flat, dtype=np.float32)
+            if policy_targets_flat is not None
+            else np.zeros((total_actions,), dtype=np.float32)
+        )
 
     def __len__(self) -> int:
         return int(self.indices.shape[0])
@@ -175,6 +188,8 @@ class YgoDataset(Dataset):
             "aux_opp_ht_valid": float(self.aux_opp_ht_valid[idx]),
             "aux_resource_delta": float(self.aux_resource_delta[idx]),
             "aux_res_valid": float(self.aux_res_valid[idx]),
+            "policy_mask": float(self.policy_mask[idx]),
+            "policy_target": self.policy_targets_flat[a0:a1],
         }
 
 
@@ -202,6 +217,8 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
     aux_ht_v_t = np.zeros((bsz,), dtype=np.float32)
     aux_rd_t = np.zeros((bsz,), dtype=np.float32)
     aux_rd_v_t = np.zeros((bsz,), dtype=np.float32)
+    policy_mask_t = np.ones((bsz,), dtype=np.float32)
+    policy_targets_t = np.zeros((bsz, max_a), dtype=np.float32)
 
     for i, s in enumerate(batch):
         globals_t[i] = s["global"]
@@ -229,6 +246,12 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
         aux_ht_v_t[i] = float(s.get("aux_opp_ht_valid", 0.0))
         aux_rd_t[i] = float(s.get("aux_resource_delta", 0.0))
         aux_rd_v_t[i] = float(s.get("aux_res_valid", 0.0))
+        policy_mask_t[i] = float(s.get("policy_mask", 1.0))
+        pt = s.get("policy_target")
+        if pt is not None and na > 0:
+            pt_arr = np.asarray(pt, dtype=np.float32)
+            if pt_arr.shape[0] == na:
+                policy_targets_t[i, :na] = pt_arr
 
     return {
         "global": torch.from_numpy(globals_t),
@@ -246,6 +269,8 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
         "aux_opp_ht_valid": torch.from_numpy(aux_ht_v_t),
         "aux_resource_delta": torch.from_numpy(aux_rd_t),
         "aux_res_valid": torch.from_numpy(aux_rd_v_t),
+        "policy_mask": torch.from_numpy(policy_mask_t),
+        "policy_targets": torch.from_numpy(policy_targets_t),
     }
 
 
@@ -657,6 +682,15 @@ def _validate_and_summarize_csr(csr: dict, source_label: str, skipped_nonfinite:
     if not (np.all(np.isfinite(g)) and np.all(np.isfinite(e)) and np.all(np.isfinite(a)) and np.all(np.isfinite(z_arr))):
         raise ValueError(f"Non-finite (NaN/Inf) value detected in CSR {source_label}")
 
+    if "policy_mask" in csr:
+        pm = np.asarray(csr["policy_mask"], dtype=np.float32)
+        if pm.shape != (n,) or not np.all(np.isfinite(pm)):
+            raise ValueError(f"Invalid policy_mask shape/values {pm.shape} in {source_label}")
+    if "policy_targets" in csr:
+        pt = np.asarray(csr["policy_targets"], dtype=np.float32)
+        if pt.shape != (int(a.shape[0]),) or not np.all(np.isfinite(pt)):
+            raise ValueError(f"Invalid policy_targets shape/values {pt.shape} (expected ({a.shape[0]},)) in {source_label}")
+
     stats = {
         "total_samples": n,
         "total_matches": int(np.unique(mids).shape[0]),
@@ -705,6 +739,12 @@ def _load_csr_file(path: Path) -> Tuple[dict, dict]:
     for ak in ("aux_opp_handtrap", "aux_opp_ht_valid", "aux_resource_delta", "aux_res_valid"):
         if ak not in csr:
             csr[ak] = np.zeros((n,), dtype=np.float32)
+    # M16: optional soft policy target & PCR policy loss mask (legacy shards default to mask=1, target=0)
+    total_actions = int(np.asarray(csr["action_offsets"])[-1])
+    if "policy_mask" not in csr:
+        csr["policy_mask"] = np.ones((n,), dtype=np.float32)
+    if "policy_targets" not in csr:
+        csr["policy_targets"] = np.zeros((total_actions,), dtype=np.float32)
     stats = _validate_and_summarize_csr(
         csr,
         str(path),
@@ -731,6 +771,8 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
     aux_ht_v_parts: List[np.ndarray] = []
     aux_rd_parts: List[np.ndarray] = []
     aux_rd_v_parts: List[np.ndarray] = []
+    pol_mask_parts: List[np.ndarray] = []
+    pol_tgt_parts: List[np.ndarray] = []
 
     e_base = 0
     a_base = 0
@@ -770,6 +812,8 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
         aux_ht_v_parts.append(np.asarray(csr["aux_opp_ht_valid"], dtype=np.float32))
         aux_rd_parts.append(np.asarray(csr["aux_resource_delta"], dtype=np.float32))
         aux_rd_v_parts.append(np.asarray(csr["aux_res_valid"], dtype=np.float32))
+        pol_mask_parts.append(np.asarray(csr["policy_mask"], dtype=np.float32))
+        pol_tgt_parts.append(np.asarray(csr["policy_targets"], dtype=np.float32))
 
         # Remap match_id per shard to guarantee zero cross-shard collisions
         raw_mids = np.asarray(csr["match_id"], dtype=np.uint64)
@@ -802,6 +846,8 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
         "aux_opp_ht_valid": np.concatenate(aux_ht_v_parts, axis=0),
         "aux_resource_delta": np.concatenate(aux_rd_parts, axis=0),
         "aux_res_valid": np.concatenate(aux_rd_v_parts, axis=0),
+        "policy_mask": np.concatenate(pol_mask_parts, axis=0),
+        "policy_targets": np.concatenate(pol_tgt_parts, axis=0) if a_base > 0 else np.zeros((0,), dtype=np.float32),
     }
 
     raw_total = int(merged["z"].shape[0])
@@ -826,6 +872,8 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
             "aux_opp_ht_valid": merged["aux_opp_ht_valid"][start:],
             "aux_resource_delta": merged["aux_resource_delta"][start:],
             "aux_res_valid": merged["aux_res_valid"][start:],
+            "policy_mask": merged["policy_mask"][start:],
+            "policy_targets": merged["policy_targets"][a_start:],
         }
         truncated = True
 
@@ -862,6 +910,8 @@ def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
     aux_ht_v_list: List[float] = []
     aux_rd_list: List[float] = []
     aux_rd_v_list: List[float] = []
+    pol_mask_list: List[float] = []
+    pol_tgt_list: List[np.ndarray] = []
     skipped_nonfinite = 0
 
     with path.open("r", encoding="utf-8") as f:
@@ -900,6 +950,22 @@ def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
                 skipped_nonfinite += 1
                 continue
 
+            pm_val = float(row.get("policy_mask", 1.0))
+            raw_pt = row.get("policy_target")
+            if raw_pt is not None and isinstance(raw_pt, (list, tuple)) and len(raw_pt) > 0:
+                if len(raw_pt) != a.shape[0]:
+                    skipped_nonfinite += 1
+                    continue
+                pt_arr = np.asarray(raw_pt, dtype=np.float32)
+                if not np.all(np.isfinite(pt_arr)):
+                    skipped_nonfinite += 1
+                    continue
+            else:
+                pt_arr = np.zeros((a.shape[0],), dtype=np.float32)
+            if not math.isfinite(pm_val):
+                skipped_nonfinite += 1
+                continue
+
             g_list.append(g)
             e_list.append(e)
             a_list.append(a)
@@ -917,6 +983,8 @@ def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
             aux_ht_v_list.append(float(row.get("aux_opp_ht_valid", 1.0)) if has_ht else 0.0)
             aux_rd_list.append(float(row.get("aux_resource_delta", 0.0)) if has_rd else 0.0)
             aux_rd_v_list.append(float(row.get("aux_res_valid", 1.0)) if has_rd else 0.0)
+            pol_mask_list.append(pm_val)
+            pol_tgt_list.append(pt_arr)
 
     if not g_list:
         raise RuntimeError(f"No valid samples loaded from {path}")
@@ -940,6 +1008,10 @@ def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
         "aux_opp_ht_valid": np.asarray(aux_ht_v_list, dtype=np.float32),
         "aux_resource_delta": np.asarray(aux_rd_list, dtype=np.float32),
         "aux_res_valid": np.asarray(aux_rd_v_list, dtype=np.float32),
+        "policy_mask": np.asarray(pol_mask_list, dtype=np.float32),
+        "policy_targets": np.concatenate(pol_tgt_list, axis=0).astype(np.float32)
+        if a_offsets[-1] > 0
+        else np.zeros((0,), dtype=np.float32),
     }
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1061,6 +1133,8 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
             "aux_opp_ht_valid": np.zeros((0,), dtype=np.float32),
             "aux_resource_delta": np.zeros((0,), dtype=np.float32),
             "aux_res_valid": np.zeros((0,), dtype=np.float32),
+            "policy_mask": np.zeros((0,), dtype=np.float32),
+            "policy_targets": np.zeros((0,), dtype=np.float32),
         }
     eo = csr["entity_offsets"]
     ao = csr["action_offsets"]
@@ -1073,6 +1147,8 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
     e_parts: List[np.ndarray] = []
     a_parts: List[np.ndarray] = []
     h_parts: List[np.ndarray] = []
+    pt_parts: List[np.ndarray] = []
+    pt_flat = csr.get("policy_targets")
     e_off = np.empty((n + 1,), dtype=np.int64)
     a_off = np.empty((n + 1,), dtype=np.int64)
     h_off = np.empty((n + 1,), dtype=np.int64)
@@ -1088,6 +1164,10 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
             e_parts.append(e_flat[e0:e1])
         if a1 > a0:
             a_parts.append(a_flat[a0:a1])
+            if pt_flat is not None:
+                pt_parts.append(pt_flat[a0:a1])
+            else:
+                pt_parts.append(np.zeros((a1 - a0,), dtype=np.float32))
         if h1 > h0:
             h_parts.append(h_flat[h0:h1])
         e_off[i + 1] = e_off[i] + (e1 - e0)
@@ -1109,6 +1189,8 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
         "aux_opp_ht_valid": np.asarray(csr["aux_opp_ht_valid"][idx_arr], dtype=np.float32) if "aux_opp_ht_valid" in csr else np.zeros((n,), dtype=np.float32),
         "aux_resource_delta": np.asarray(csr["aux_resource_delta"][idx_arr], dtype=np.float32) if "aux_resource_delta" in csr else np.zeros((n,), dtype=np.float32),
         "aux_res_valid": np.asarray(csr["aux_res_valid"][idx_arr], dtype=np.float32) if "aux_res_valid" in csr else np.zeros((n,), dtype=np.float32),
+        "policy_mask": np.asarray(csr["policy_mask"][idx_arr], dtype=np.float32) if "policy_mask" in csr else np.ones((n,), dtype=np.float32),
+        "policy_targets": np.concatenate(pt_parts, axis=0).astype(np.float32) if pt_parts else np.zeros((0,), dtype=np.float32),
     }
 
 
@@ -1143,6 +1225,8 @@ def _merge_train_csr_with_human(
         "aux_opp_ht_valid": np.concatenate([sp_sub["aux_opp_ht_valid"], hu_sub["aux_opp_ht_valid"]], axis=0),
         "aux_resource_delta": np.concatenate([sp_sub["aux_resource_delta"], hu_sub["aux_resource_delta"]], axis=0),
         "aux_res_valid": np.concatenate([sp_sub["aux_res_valid"], hu_sub["aux_res_valid"]], axis=0),
+        "policy_mask": np.concatenate([sp_sub["policy_mask"], hu_sub["policy_mask"]], axis=0),
+        "policy_targets": np.concatenate([sp_sub["policy_targets"], hu_sub["policy_targets"]], axis=0),
     }
     is_human = np.zeros((sp_n + hu_n,), dtype=bool)
     if hu_n > 0:
@@ -1169,12 +1253,31 @@ def compute_losses(
     target_aux_res: torch.Tensor | None = None,
     target_aux_res_valid: torch.Tensor | None = None,
     aux_loss_weight: float = 0.0,
+    policy_mask: torch.Tensor | None = None,
+    target_policy_probs: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    multi_mask = action_counts > 1
-    if multi_mask.any():
-        ce = F.cross_entropy(logits[multi_mask], target_action[multi_mask], reduction="none")
-        tz_m = target_z[multi_mask]
-        v_det = value[multi_mask].detach()
+    pol_valid = action_counts > 1
+    if policy_mask is not None:
+        pol_valid = pol_valid & (policy_mask.to(device=pol_valid.device) > 0.5)
+    if pol_valid.any():
+        logits_v = logits[pol_valid]
+        ta_v = target_action[pol_valid]
+        hard_ce = F.cross_entropy(logits_v, ta_v, reduction="none")
+        if target_policy_probs is not None:
+            tp_v = target_policy_probs[pol_valid].to(dtype=logits_v.dtype, device=logits_v.device).clamp_min(0.0)
+            has_soft = tp_v.sum(dim=-1) > 0.5
+            if has_soft.any():
+                log_probs = F.log_softmax(logits_v, dim=-1)
+                safe_log_probs = torch.where(torch.isfinite(log_probs), log_probs, torch.zeros_like(log_probs))
+                soft_ce = -(tp_v * safe_log_probs).sum(dim=-1)
+                ce = torch.where(has_soft, soft_ce, hard_ce)
+            else:
+                ce = hard_ce
+        else:
+            ce = hard_ce
+
+        tz_m = target_z[pol_valid]
+        v_det = value[pol_valid].detach()
         if weight_mode == "outcome":
             w_sp = torch.clamp(1.0 + 0.6 * tz_m, 0.2, 1.6)
         elif weight_mode == "advantage":
@@ -1184,7 +1287,7 @@ def compute_losses(
             w_sp = torch.ones_like(ce)
 
         if is_human is not None:
-            hm = is_human[multi_mask].to(dtype=torch.bool, device=ce.device)
+            hm = is_human[pol_valid].to(dtype=torch.bool, device=ce.device)
             if hm.any():
                 adv_h = tz_m - v_det
                 beta_safe = max(1e-4, float(human_awr_beta))
@@ -1196,12 +1299,9 @@ def compute_losses(
         else:
             w = w_sp
 
-        if weight_mode == "uniform" and (is_human is None or not is_human[multi_mask].any()):
-            policy_loss = ce.mean()
-        else:
-            policy_loss = (ce * w).mean()
+        policy_loss = (ce * w).sum() / pol_valid.sum().to(dtype=ce.dtype).clamp_min(1.0)
     else:
-        policy_loss = logits.new_tensor(0.0)
+        policy_loss = logits.sum() * 0.0
     value_loss = F.mse_loss(value, target_z)
 
     # Optional training-only auxiliary losses (strictly zero reward shaping on RL target z)
@@ -1256,6 +1356,8 @@ def evaluate(
             ta = batch["target_action"].to(device, non_blocking=True)
             tz = batch["target_z"].to(device, non_blocking=True)
             ac = batch["action_counts"].to(device, non_blocking=True)
+            pm = batch["policy_mask"].to(device, non_blocking=True)
+            tp = batch["policy_targets"].to(device, non_blocking=True)
 
             aux_ht_logit = aux_res_pred = None
             if use_history:
@@ -1279,6 +1381,8 @@ def evaluate(
                 target_aux_res=batch["aux_resource_delta"].to(device, non_blocking=True) if use_aux else None,
                 target_aux_res_valid=batch["aux_res_valid"].to(device, non_blocking=True) if use_aux else None,
                 aux_loss_weight=aux_loss_weight if use_aux else 0.0,
+                policy_mask=pm,
+                target_policy_probs=tp,
             )
             bsz = int(g.shape[0])
             total_loss_sum += total_l.detach().to(torch.float64) * bsz
@@ -2007,6 +2111,8 @@ def main() -> int:
                 "aux_opp_ht_valid": csr["aux_opp_ht_valid"][start:],
                 "aux_resource_delta": csr["aux_resource_delta"][start:],
                 "aux_res_valid": csr["aux_res_valid"][start:],
+                "policy_mask": csr["policy_mask"][start:],
+                "policy_targets": csr["policy_targets"][a_start:],
             }
             ds_stats = _validate_and_summarize_csr(
                 csr,
@@ -2075,6 +2181,8 @@ def main() -> int:
         aux_opp_ht_valid=train_csr.get("aux_opp_ht_valid"),
         aux_resource_delta=train_csr.get("aux_resource_delta"),
         aux_res_valid=train_csr.get("aux_res_valid"),
+        policy_mask=train_csr.get("policy_mask"),
+        policy_targets_flat=train_csr.get("policy_targets"),
     )
     val_ds = YgoDataset(
         csr["globals"], csr["entities"], csr["entity_offsets"],
@@ -2085,6 +2193,8 @@ def main() -> int:
         aux_opp_ht_valid=csr.get("aux_opp_ht_valid"),
         aux_resource_delta=csr.get("aux_resource_delta"),
         aux_res_valid=csr.get("aux_res_valid"),
+        policy_mask=csr.get("policy_mask"),
+        policy_targets_flat=csr.get("policy_targets"),
     )
     loader_common: Dict[str, object] = {
         "batch_size": args.batch_size,
@@ -2183,6 +2293,8 @@ def main() -> int:
         tr_val_sum = 0.0
         tr_aux_sum = 0.0
         tr_n = 0
+        tr_pol_valid_n = 0
+        tr_soft_pol_n = 0
         use_aux_train = bool(getattr(model, "use_aux_heads", False)) and args.aux_loss_weight > 0.0
 
         for step, batch in enumerate(train_loader, start=1):
@@ -2195,6 +2307,8 @@ def main() -> int:
             tz = batch["target_z"].to(device, non_blocking=True)
             ac = batch["action_counts"].to(device, non_blocking=True)
             ih = batch["is_human"].to(device, non_blocking=True)
+            pm = batch["policy_mask"].to(device, non_blocking=True)
+            tp = batch["policy_targets"].to(device, non_blocking=True)
             if model.use_history:
                 h = batch["history"].to(device, non_blocking=True)
                 hm = batch["history_mask"].to(device, non_blocking=True)
@@ -2226,6 +2340,8 @@ def main() -> int:
                     target_aux_res=batch["aux_resource_delta"].to(device, non_blocking=True) if use_aux_train else None,
                     target_aux_res_valid=batch["aux_res_valid"].to(device, non_blocking=True) if use_aux_train else None,
                     aux_loss_weight=args.aux_loss_weight if use_aux_train else 0.0,
+                    policy_mask=pm,
+                    target_policy_probs=tp,
                 )
 
             # Single host-device sync to inspect all scalar losses
@@ -2263,11 +2379,18 @@ def main() -> int:
             tr_val_sum += float(loss_vals[2]) * bsz
             tr_aux_sum += float(loss_vals[3]) * bsz
             tr_n += bsz
+            pol_v = (ac > 1) & (pm > 0.5)
+            pv_cnt = int(pol_v.sum().item())
+            tr_pol_valid_n += pv_cnt
+            if pv_cnt > 0:
+                tr_soft_pol_n += int((tp[pol_v].clamp_min(0.0).sum(dim=-1) > 0.5).sum().item())
 
         train_total = tr_total_sum / max(1, tr_n)
         train_pol = tr_pol_sum / max(1, tr_n)
         train_val = tr_val_sum / max(1, tr_n)
         train_aux = tr_aux_sum / max(1, tr_n)
+        pol_mask_ratio = tr_pol_valid_n / max(1, tr_n)
+        soft_pol_ratio = tr_soft_pol_n / max(1, tr_pol_valid_n)
         val_metrics = evaluate(model, val_loader, device, aux_loss_weight=args.aux_loss_weight if use_aux_train else 0.0)
         ep_s = time.monotonic() - ep_t0
         peak_mb = (torch.cuda.max_memory_allocated(device) / (1024 * 1024)) if use_cuda else 0.0
@@ -2278,6 +2401,8 @@ def main() -> int:
             "train_policy": round(train_pol, 5),
             "train_value": round(train_val, 5),
             "train_aux": round(train_aux, 5),
+            "pol_mask_ratio": round(pol_mask_ratio, 4),
+            "soft_pol_ratio": round(soft_pol_ratio, 4),
             "val_total": round(val_metrics["total_loss"], 5),
             "val_policy": round(val_metrics["policy_loss"], 5),
             "val_value": round(val_metrics["value_loss"], 5),
@@ -2289,7 +2414,8 @@ def main() -> int:
         history.append(rec)
         print(
             f"[epoch {epoch:02d}/{args.epochs:02d}] "
-            f"tr_tot={train_total:.4f} (pol={train_pol:.4f}, val={train_val:.4f}, aux={train_aux:.4f}) | "
+            f"tr_tot={train_total:.4f} (pol={train_pol:.4f}, val={train_val:.4f}, aux={train_aux:.4f}, "
+            f"pol_mask_ratio={pol_mask_ratio:.3f}, soft_pol_ratio={soft_pol_ratio:.3f}) | "
             f"va_tot={val_metrics['total_loss']:.4f} (pol={val_metrics['policy_loss']:.4f}, "
             f"val={val_metrics['value_loss']:.4f}, aux={val_metrics['aux_loss']:.4f}, acc={val_metrics['policy_acc_multi']:.3f}) | "
             f"t={ep_s:.2f}s vram={peak_mb:.1f}MB",

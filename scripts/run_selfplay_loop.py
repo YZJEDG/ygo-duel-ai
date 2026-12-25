@@ -145,6 +145,23 @@ def _atomic_copy(src: Path, dst: Path) -> None:
     os.replace(tmp, dst)
 
 
+def _atomic_copy_pool_model(onnx_src: Path, onnx_dst: Path, pt_src: Optional[Path] = None) -> Optional[Path]:
+    """Atomically copy an ONNX snapshot into models/pool/ and sync its sibling .pt when present."""
+    _atomic_copy(onnx_src, onnx_dst)
+    cand_pt: Optional[Path] = None
+    if pt_src is not None and pt_src.is_file():
+        cand_pt = pt_src
+    else:
+        sibling_pt = onnx_src.with_suffix(".pt")
+        if sibling_pt.is_file():
+            cand_pt = sibling_pt
+    if cand_pt is not None:
+        pt_dst = onnx_dst.with_suffix(".pt")
+        _atomic_copy(cand_pt, pt_dst)
+        return pt_dst
+    return None
+
+
 def _worker_env() -> dict:
     env = os.environ.copy()
     env.setdefault("OMP_NUM_THREADS", "1")
@@ -298,6 +315,12 @@ class _ShmBatchInferSession:
                 continue
             if msg.get("event") == "ready":
                 self.ready_info = msg
+                print(
+                    f"[shm-infer] ready pid={msg.get('pid')} device={msg.get('device')} "
+                    f"precision={msg.get('precision')} cuda_graph={msg.get('cuda_graph')} "
+                    f"target_batch={msg.get('target_batch')} vram={msg.get('vram_mb')}MB",
+                    flush=True,
+                )
                 break
             if msg.get("event") == "error":
                 self.__exit__(None, None, None)
@@ -354,6 +377,12 @@ def _run_collection_batch(
     shm_sess: Optional[_ShmBatchInferSession] = None,
     p0_model_id: int = 0,
     p1_model_id: Optional[int] = None,
+    root_search: str = "puct",
+    pcr_full_prob: float = 1.0,
+    pcr_fast_temp: float = 0.85,
+    gumbel_m: int = 8,
+    gumbel_c_visit: float = 50.0,
+    gumbel_c_scale: float = 1.0,
 ) -> dict:
     cmd = [
         str(harness),
@@ -372,7 +401,16 @@ def _run_collection_batch(
     if max_turns > 0:
         cmd.extend(["--max-turns", str(max_turns)])
     if collect_agent == "neural_search" or p1_kind == "neural_search":
-        cmd.extend(["--search-budget", str(search_budget), "--search-max-ms", f"{search_max_ms:.2f}"])
+        cmd.extend([
+            "--search-budget", str(search_budget),
+            "--search-max-ms", f"{search_max_ms:.2f}",
+            "--root-search", str(root_search),
+            "--pcr-full-prob", f"{pcr_full_prob:.4f}",
+            "--pcr-fast-temp", f"{pcr_fast_temp:.4f}",
+            "--gumbel-m", str(gumbel_m),
+            "--gumbel-c-visit", f"{gumbel_c_visit:.3f}",
+            "--gumbel-c-scale", f"{gumbel_c_scale:.3f}",
+        ])
 
     use_shm_p0 = shm_sess is not None and p0_model_id in shm_sess.model_map
     use_shm_p1 = p1_kind not in ("onnx_pv", "neural_search") or (
@@ -1357,6 +1395,12 @@ def main() -> int:
     parser.add_argument("--collect-agent", type=str, default="onnx_pv", choices=["onnx_pv", "neural_search"])
     parser.add_argument("--search-budget", type=int, default=8)
     parser.add_argument("--search-max-ms", type=float, default=40.0)
+    parser.add_argument("--root-search", type=str, default="puct", choices=["puct", "gumbel"])
+    parser.add_argument("--pcr-full-prob", type=float, default=1.0)
+    parser.add_argument("--pcr-fast-temp", type=float, default=0.85)
+    parser.add_argument("--gumbel-m", type=int, default=8)
+    parser.add_argument("--gumbel-c-visit", type=float, default=50.0)
+    parser.add_argument("--gumbel-c-scale", type=float, default=1.0)
     parser.add_argument("--infer-backend", type=str, default="local", choices=["local", "shm_gpu"])
     parser.add_argument("--infer-precision", type=str, default="fp32", choices=["fp32", "bf16", "fp16"])
     parser.add_argument("--infer-workers", type=int, default=0, help="Override worker count when --infer-backend shm_gpu (0=use --workers)")
@@ -1629,8 +1673,7 @@ def main() -> int:
         )
         base_heur_wr = float(base_eval.get("agent_a_win_rate", 0.0))
         baseline_copy = pool_dir / "baseline_iter_0000.onnx"
-        _atomic_copy(init_onnx, baseline_copy)
-        _atomic_copy(init_pt, pool_dir / "baseline_iter_0000.pt")
+        _atomic_copy_pool_model(init_onnx, baseline_copy, init_pt)
         league.register_checkpoint("baseline_iter_0000", baseline_copy, 0, tag="baseline", elo=1000.0, agent_kind="onnx_pv")
         league.register_checkpoint("ir_heuristic", "", 0, tag="baseline", elo=1000.0, agent_kind="ir_heuristic")
         league_cfg.shuffle_fixed_from_iter = 1
@@ -1826,6 +1869,9 @@ def main() -> int:
                     )
                 rollout_puct_sims = 0
                 rollout_non_elided_calls = 0
+                rollout_pcr_full_steps = 0
+                rollout_pcr_fast_steps = 0
+                rollout_full_step_timeouts = 0
                 rollout_inferences = 0
                 rollout_infer_ms_sum = 0.0
                 from contextlib import nullcontext
@@ -1858,6 +1904,12 @@ def main() -> int:
                                 active_shm,
                                 0,
                                 p1_mid,
+                                args.root_search,
+                                args.pcr_full_prob,
+                                args.pcr_fast_temp,
+                                args.gumbel_m,
+                                args.gumbel_c_visit,
+                                args.gumbel_c_scale,
                             )
                             in_flight[fut] = task
 
@@ -1885,6 +1937,9 @@ def main() -> int:
                                 rollout_gs_wins += int(res.get("going_second_wins_a", 0))
                                 rollout_gs_games += int(res.get("going_second_games_a", 0))
                                 rollout_puct_sims += int(res.get("puct_sims", 0))
+                                rollout_pcr_full_steps += int(res.get("pcr_full_steps", 0))
+                                rollout_pcr_fast_steps += int(res.get("pcr_fast_steps", 0))
+                                rollout_full_step_timeouts += int(res.get("full_step_timeouts", 0))
                                 sc = int(res.get("search_calls", 0))
                                 es = int(res.get("elided_searches", 0))
                                 if sc > es:
@@ -1919,6 +1974,7 @@ def main() -> int:
                                     _submit_one(nxt)
                 league.save()
                 avg_puct = (rollout_puct_sims / rollout_non_elided_calls) if rollout_non_elided_calls > 0 else 0.0
+                full_step_avg_sims = (rollout_puct_sims / rollout_pcr_full_steps) if rollout_pcr_full_steps > 0 else 0.0
                 avg_inf_ms = (rollout_infer_ms_sum / rollout_inferences) if rollout_inferences > 0 else 0.0
                 shm_stat = ""
                 if collect_shm_ctx is not None and collect_shm_ctx.shutdown_info:
@@ -1930,7 +1986,10 @@ def main() -> int:
                 print(
                     f"  [collect-async] backend={args.infer_backend} workers={eff_collect_workers} "
                     f"pairs={next_pair_idx} games={games_collected} draws={draws_total} "
-                    f"stall={rollout_stall_count} avg_puct_sims={avg_puct:.2f} avg_infer_ms={avg_inf_ms:.2f}"
+                    f"stall={rollout_stall_count} avg_puct_sims={avg_puct:.2f} "
+                    f"pcr_full_steps={rollout_pcr_full_steps} pcr_fast_steps={rollout_pcr_fast_steps} "
+                    f"full_step_avg_sims={full_step_avg_sims:.2f} full_step_timeouts={rollout_full_step_timeouts} "
+                    f"avg_infer_ms={avg_inf_ms:.2f}"
                     f"{shm_stat} opp={opp_type_counts} matchup={matchup_type_counts}",
                     flush=True,
                 )
@@ -1963,6 +2022,9 @@ def main() -> int:
                             out_jsonl, f"{iter_tag}:{label}",
                             args.collect_agent, args.search_budget, args.search_max_ms,
                             league_cfg.max_turns,
+                            None, 0, None,
+                            args.root_search, args.pcr_full_prob, args.pcr_fast_temp,
+                            args.gumbel_m, args.gumbel_c_visit, args.gumbel_c_scale,
                         )
                         futs[fut] = (label, p1_kind, p1_onnx, "")
                     for fut in concurrent.futures.as_completed(futs):
@@ -2290,8 +2352,7 @@ def main() -> int:
             _atomic_copy(cand_pt, champion_pt)
             _atomic_copy(cand_onnx, champion_onnx)
             pool_copy = pool_dir / f"champ_{iter_tag}.onnx"
-            _atomic_copy(cand_onnx, pool_copy)
-            _atomic_copy(cand_pt, pool_dir / f"champ_{iter_tag}.pt")
+            _atomic_copy_pool_model(cand_onnx, pool_copy, cand_pt)
             rel_pool = pool_copy.relative_to(work_dir).as_posix()
             pool_list = list(state.get("pool", []))
             if rel_pool not in pool_list:

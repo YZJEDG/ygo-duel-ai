@@ -1679,6 +1679,21 @@ def extract_from_tensor_jsonl(
             if "aux_resource_delta" in row:
                 sample_item["aux_resource_delta"] = float(row.get("aux_resource_delta", 0.0))
                 sample_item["aux_res_valid"] = float(row.get("aux_res_valid", 1.0))
+            if "policy_mask" in row:
+                pm_val = float(row.get("policy_mask", 1.0))
+                if not math.isfinite(pm_val):
+                    skipped_nonfinite += 1
+                    continue
+                sample_item["policy_mask"] = pm_val
+            if "policy_target" in row and row["policy_target"] is not None:
+                raw_pt = row["policy_target"]
+                if isinstance(raw_pt, (list, tuple, np.ndarray)) and len(raw_pt) == a.shape[0]:
+                    pt_arr = np.asarray(raw_pt, dtype=np.float32)
+                    if np.all(np.isfinite(pt_arr)):
+                        sample_item["policy_target"] = pt_arr
+                    else:
+                        skipped_nonfinite += 1
+                        continue
             samples.append(sample_item)
 
     diag = {
@@ -1712,6 +1727,8 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
     aux_ht_v_list: List[float] = []
     aux_rd_list: List[float] = []
     aux_rd_v_list: List[float] = []
+    pol_mask_list: List[float] = []
+    pol_tgt_list: List[np.ndarray] = []
 
     for s in samples:
         g = _normalize_global_48(s["global"])
@@ -1758,6 +1775,17 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
         aux_ht_v_list.append(float(s.get("aux_opp_ht_valid", 0.0)) if "aux_opp_handtrap" in s else 0.0)
         aux_rd_list.append(float(s.get("aux_resource_delta", 0.0)))
         aux_rd_v_list.append(float(s.get("aux_res_valid", 0.0)) if "aux_resource_delta" in s else 0.0)
+        pm_val = float(s.get("policy_mask", 1.0))
+        pol_mask_list.append(pm_val if math.isfinite(pm_val) else 1.0)
+        raw_pt = s.get("policy_target")
+        if raw_pt is not None:
+            pt_arr = np.asarray(raw_pt, dtype=np.float32)
+            if pt_arr.shape == (a.shape[0],) and np.all(np.isfinite(pt_arr)):
+                pol_tgt_list.append(pt_arr)
+            else:
+                pol_tgt_list.append(np.zeros((a.shape[0],), dtype=np.float32))
+        else:
+            pol_tgt_list.append(np.zeros((a.shape[0],), dtype=np.float32))
 
     csr: Dict[str, np.ndarray] = {
         "globals": np.stack(g_list, axis=0).astype(np.float32),
@@ -1778,6 +1806,10 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
         "aux_opp_ht_valid": np.asarray(aux_ht_v_list, dtype=np.float32),
         "aux_resource_delta": np.asarray(aux_rd_list, dtype=np.float32),
         "aux_res_valid": np.asarray(aux_rd_v_list, dtype=np.float32),
+        "policy_mask": np.asarray(pol_mask_list, dtype=np.float32),
+        "policy_targets": np.concatenate(pol_tgt_list, axis=0).astype(np.float32)
+        if a_offsets[-1] > 0
+        else np.zeros((0,), dtype=np.float32),
     }
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
