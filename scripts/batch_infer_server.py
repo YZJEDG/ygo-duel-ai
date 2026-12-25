@@ -29,7 +29,7 @@ import threading
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -348,6 +348,192 @@ def _load_model(path: Path, device: torch.device, fallback_arch: str) -> Tuple[t
     return model, cfg
 
 
+B_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32)
+E_BUCKETS: Tuple[int, ...] = (32, 64, 96)
+A_BUCKETS: Tuple[int, ...] = (32, 64, 128, 256)
+
+
+def _ceil_bucket(n: int, buckets: Tuple[int, ...]) -> int:
+    for b in buckets:
+        if n <= b:
+            return b
+    return buckets[-1]
+
+
+class _GraphBucketEntry:
+    """Static pinned-host + CUDA buffers bound to a single captured CUDAGraph bucket."""
+
+    def __init__(
+        self,
+        b_bkt: int,
+        e_bkt: int,
+        a_bkt: int,
+        h_bkt: int,
+        device: torch.device,
+    ) -> None:
+        self.b_bkt = b_bkt
+        self.e_bkt = e_bkt
+        self.a_bkt = a_bkt
+        self.h_bkt = h_bkt
+
+        # Contiguous pinned host buffers for fast DMA H2D / D2H transfers (zero per-req alloc)
+        self.pin_g = torch.zeros((b_bkt, SHM_GLOBAL_DIM), dtype=torch.float32, pin_memory=True)
+        self.pin_e = torch.zeros((b_bkt, e_bkt, SHM_ENTITY_DIM), dtype=torch.float32, pin_memory=True)
+        self.pin_em = torch.zeros((b_bkt, e_bkt), dtype=torch.bool, pin_memory=True)
+        self.pin_a = torch.zeros((b_bkt, a_bkt, SHM_ACTION_DIM), dtype=torch.float32, pin_memory=True)
+        self.pin_am = torch.zeros((b_bkt, a_bkt), dtype=torch.bool, pin_memory=True)
+        self.pin_h = torch.zeros((b_bkt, h_bkt, SHM_HISTORY_DIM), dtype=torch.float32, pin_memory=True)
+        self.pin_hm = torch.zeros((b_bkt, h_bkt), dtype=torch.bool, pin_memory=True)
+
+        self.pin_g_np = self.pin_g.numpy()
+        self.pin_e_np = self.pin_e.numpy()
+        self.pin_em_np = self.pin_em.numpy()
+        self.pin_a_np = self.pin_a.numpy()
+        self.pin_am_np = self.pin_am.numpy()
+        self.pin_h_np = self.pin_h.numpy()
+        self.pin_hm_np = self.pin_hm.numpy()
+
+        self.pin_logits = torch.zeros((b_bkt, a_bkt), dtype=torch.float32, pin_memory=True)
+        self.pin_val = torch.zeros((b_bkt,), dtype=torch.float32, pin_memory=True)
+        self.pin_logits_np = self.pin_logits.numpy()
+        self.pin_val_np = self.pin_val.numpy()
+
+        # Static GPU tensors captured by CUDAGraph
+        self.gpu_g = torch.zeros((b_bkt, SHM_GLOBAL_DIM), dtype=torch.float32, device=device)
+        self.gpu_e = torch.zeros((b_bkt, e_bkt, SHM_ENTITY_DIM), dtype=torch.float32, device=device)
+        self.gpu_em = torch.ones((b_bkt, e_bkt), dtype=torch.bool, device=device)
+        self.gpu_a = torch.zeros((b_bkt, a_bkt, SHM_ACTION_DIM), dtype=torch.float32, device=device)
+        self.gpu_am = torch.ones((b_bkt, a_bkt), dtype=torch.bool, device=device)
+        self.gpu_h = torch.zeros((b_bkt, h_bkt, SHM_HISTORY_DIM), dtype=torch.float32, device=device)
+        self.gpu_hm = torch.ones((b_bkt, h_bkt), dtype=torch.bool, device=device)
+
+        self.graph: Optional[torch.cuda.CUDAGraph] = None
+        self.gpu_logits: Optional[torch.Tensor] = None
+        self.gpu_val: Optional[torch.Tensor] = None
+
+
+class CudaGraphBucketCache:
+    """Lazy-capture bucketed CUDA Graph runner sharing one graph memory pool."""
+
+    def __init__(self, device: torch.device, precision: str = "fp32") -> None:
+        self.device = device
+        self.precision = precision
+        self.stream = torch.cuda.Stream(device=device)
+        self.pool = torch.cuda.graphs.graph_pool_handle()
+        self.cache: Dict[Tuple[int, int, int, int], _GraphBucketEntry] = {}
+        self.failed_keys: set = set()
+        self.captures = 0
+        self.hits = 0
+        self.misses = 0
+        self.fallbacks = 0
+
+    def _capture(self, key: Tuple[int, int, int, int], model: torch.nn.Module) -> Optional[_GraphBucketEntry]:
+        _mid, b_bkt, e_bkt, a_bkt = key
+        entry = _GraphBucketEntry(b_bkt, e_bkt, a_bkt, SHM_MAX_HISTORY, self.device)
+        try:
+            with torch.inference_mode():
+                with torch.cuda.stream(self.stream):
+                    # Warmup 3x on dedicated stream before capture (required by PyTorch CUDA Graphs)
+                    for _ in range(3):
+                        _forward_batch(
+                            model,
+                            entry.gpu_g,
+                            entry.gpu_e,
+                            entry.gpu_em,
+                            entry.gpu_a,
+                            entry.gpu_am,
+                            entry.gpu_h,
+                            entry.gpu_hm,
+                            self.precision,
+                            self.device,
+                        )
+                    self.stream.synchronize()
+
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, pool=self.pool, stream=self.stream):
+                        logits_out, val_out = _forward_batch(
+                            model,
+                            entry.gpu_g,
+                            entry.gpu_e,
+                            entry.gpu_em,
+                            entry.gpu_a,
+                            entry.gpu_am,
+                            entry.gpu_h,
+                            entry.gpu_hm,
+                            self.precision,
+                            self.device,
+                        )
+                    self.stream.synchronize()
+            entry.graph = graph
+            entry.gpu_logits = logits_out
+            entry.gpu_val = val_out
+            self.cache[key] = entry
+            self.captures += 1
+            return entry
+        except Exception as exc:
+            self.failed_keys.add(key)
+            self.fallbacks += 1
+            print(
+                json.dumps(
+                    {
+                        "event": "graph_capture_fallback",
+                        "key": list(key),
+                        "error": str(exc),
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return None
+
+    def get_entry(self, model_id: int, model: torch.nn.Module, b_act: int, max_e: int, max_a: int) -> Optional[_GraphBucketEntry]:
+        b_bkt = _ceil_bucket(b_act, B_BUCKETS)
+        e_bkt = _ceil_bucket(max_e, E_BUCKETS)
+        a_bkt = _ceil_bucket(max_a, A_BUCKETS)
+        key = (model_id, b_bkt, e_bkt, a_bkt)
+        entry = self.cache.get(key)
+        if entry is not None:
+            self.hits += 1
+            return entry
+        if key in self.failed_keys:
+            self.fallbacks += 1
+            return None
+        self.misses += 1
+        return self._capture(key, model)
+
+    def run_entry(self, entry: _GraphBucketEntry, h2d_and_d2h: bool = True) -> Tuple[np.ndarray, np.ndarray]:
+        assert entry.graph is not None and entry.gpu_logits is not None and entry.gpu_val is not None
+        with torch.cuda.stream(self.stream):
+            if h2d_and_d2h:
+                entry.gpu_g.copy_(entry.pin_g, non_blocking=True)
+                entry.gpu_e.copy_(entry.pin_e, non_blocking=True)
+                entry.gpu_em.copy_(entry.pin_em, non_blocking=True)
+                entry.gpu_a.copy_(entry.pin_a, non_blocking=True)
+                entry.gpu_am.copy_(entry.pin_am, non_blocking=True)
+                entry.gpu_h.copy_(entry.pin_h, non_blocking=True)
+                entry.gpu_hm.copy_(entry.pin_hm, non_blocking=True)
+            entry.graph.replay()
+            if h2d_and_d2h:
+                entry.pin_logits.copy_(entry.gpu_logits, non_blocking=True)
+                entry.pin_val.copy_(entry.gpu_val, non_blocking=True)
+        self.stream.synchronize()
+        return entry.pin_logits_np, entry.pin_val_np
+
+    def stats(self) -> dict:
+        total = self.hits + self.misses + self.fallbacks
+        return {
+            "graph_captures": self.captures,
+            "graph_hits": self.hits,
+            "graph_misses": self.misses,
+            "graph_fallbacks": self.fallbacks,
+            "graph_hit_rate": round(self.hits / total, 4) if total > 0 else 0.0,
+        }
+
+    def clear(self) -> None:
+        self.cache.clear()
+        self.failed_keys.clear()
+
+
 def _forward_batch(
     model: torch.nn.Module,
     g_t: torch.Tensor,
@@ -385,6 +571,19 @@ def main() -> int:
     parser.add_argument("--heartbeat-ms", type=int, default=200, help="Heartbeat update interval in ms")
     parser.add_argument("--exit-on-stdin-eof", action="store_true", help="Exit cleanly if parent closes stdin")
     parser.add_argument("--no-priority-boost", action="store_true")
+    parser.add_argument(
+        "--cuda-graph",
+        dest="cuda_graph",
+        action="store_true",
+        default=True,
+        help="Enable bucketed CUDA Graph replay with pinned host buffers (default on CUDA)",
+    )
+    parser.add_argument(
+        "--no-cuda-graph",
+        dest="cuda_graph",
+        action="store_false",
+        help="Disable CUDA Graph and run eager PyTorch forward (for A/B benchmarks)",
+    )
     args = parser.parse_args()
 
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -392,6 +591,7 @@ def main() -> int:
         return 1
 
     device = torch.device(args.device)
+    use_cuda_graph = bool(args.cuda_graph and device.type == "cuda")
     # Disable TF32 for FP32 mode so outputs match C++ ORT tightly (< 1e-5).
     if args.precision == "fp32":
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -436,6 +636,7 @@ def main() -> int:
             hb_stop.wait(interval_s)
 
     models: Dict[int, torch.nn.Module] = {}
+    cg_cache: Optional[CudaGraphBucketCache] = None
     total_reqs = 0
     total_batches = 0
     total_batch_items = 0
@@ -469,6 +670,8 @@ def main() -> int:
             _forward_batch(mod, wg, we, wem, wa, wam, wh, whm, args.precision, device)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
+            if use_cuda_graph:
+                cg_cache = CudaGraphBucketCache(device=device, precision=args.precision)
             vram_mb = torch.cuda.memory_allocated(device) / (1024.0 * 1024.0)
         else:
             vram_mb = 0.0
@@ -486,6 +689,7 @@ def main() -> int:
                     "models": sorted(models.keys()),
                     "precision": args.precision,
                     "device": str(device),
+                    "cuda_graph": use_cuda_graph,
                     "priority_boost": prio_ok,
                     "batch_wait_us": args.batch_wait_us,
                     "target_batch": args.target_batch,
@@ -570,56 +774,102 @@ def main() -> int:
                 max_a = max(1, max(n_acts))
                 max_h = max(1, max(n_hists))
 
-                em_slice = buf_em[:bsz, :max_e]
-                am_slice = buf_am[:bsz, :max_a]
-                hm_slice = buf_hm[:bsz, :max_h]
-                em_slice.fill(False)
-                am_slice.fill(False)
-                hm_slice.fill(False)
-                e_slice = buf_e[:bsz, :max_e, :]
-                a_slice = buf_a[:bsz, :max_a, :]
-                h_slice = buf_h[:bsz, :max_h, :]
-                e_slice.fill(0.0)
-                a_slice.fill(0.0)
-                h_slice.fill(0.0)
-                g_slice = buf_g[:bsz, :]
-
-                for row, sid in enumerate(valid_sids):
-                    g_slice[row] = shm.slot_g[sid]
-                    ne = n_ents[row]
-                    na = n_acts[row]
-                    nh = n_hists[row]
-                    if ne > 0:
-                        e_slice[row, :ne] = shm.slot_e[sid][:ne]
-                        em_slice[row, :ne] = True
-                    if na > 0:
-                        a_slice[row, :na] = shm.slot_a[sid][:na]
-                        am_slice[row, :na] = True
-                    if nh > 0:
-                        h_slice[row, :nh] = shm.slot_h[sid][:nh]
-                        hm_slice[row, :nh] = True
-
                 tg0 = time.perf_counter_ns()
-                try:
-                    g_t = torch.from_numpy(g_slice).to(device)
-                    e_t = torch.from_numpy(e_slice).to(device)
-                    em_t = torch.from_numpy(em_slice).to(device)
-                    a_t = torch.from_numpy(a_slice).to(device)
-                    am_t = torch.from_numpy(am_slice).to(device)
-                    h_t = torch.from_numpy(h_slice).to(device)
-                    hm_t = torch.from_numpy(hm_slice).to(device)
-                    logits_t, val_t = _forward_batch(
-                        mod, g_t, e_t, em_t, a_t, am_t, h_t, hm_t, args.precision, device
-                    )
-                    logits_np = logits_t.cpu().numpy()
-                    val_np = val_t.cpu().numpy()
-                except Exception as exc:
-                    for sid in valid_sids:
-                        shm.slot_err[sid].value = ERR_INFER
-                        shm.slot_state[sid].value = SLOT_ERROR
-                        shm.signal_slot(sid)
-                    print(json.dumps({"event": "infer_error", "error": str(exc)}), flush=True)
-                    continue
+                entry: Optional[_GraphBucketEntry] = None
+                if cg_cache is not None:
+                    entry = cg_cache.get_entry(mid, mod, bsz, max_e, max_a)
+
+                if entry is not None:
+                    em_np = entry.pin_em_np
+                    am_np = entry.pin_am_np
+                    hm_np = entry.pin_hm_np
+                    em_np.fill(False)
+                    am_np.fill(False)
+                    hm_np.fill(False)
+                    g_np = entry.pin_g_np
+                    e_np = entry.pin_e_np
+                    a_np = entry.pin_a_np
+                    h_np = entry.pin_h_np
+
+                    for row, sid in enumerate(valid_sids):
+                        g_np[row] = shm.slot_g[sid]
+                        ne = n_ents[row]
+                        na = n_acts[row]
+                        nh = n_hists[row]
+                        if ne > 0:
+                            e_np[row, :ne] = shm.slot_e[sid][:ne]
+                            em_np[row, :ne] = True
+                        if na > 0:
+                            a_np[row, :na] = shm.slot_a[sid][:na]
+                            am_np[row, :na] = True
+                        if nh > 0:
+                            h_np[row, :nh] = shm.slot_h[sid][:nh]
+                            hm_np[row, :nh] = True
+                    # Keep padded batch rows finite (outputs beyond [:bsz] are discarded)
+                    if bsz < entry.b_bkt:
+                        em_np[bsz:, 0] = True
+                        am_np[bsz:, 0] = True
+                        hm_np[bsz:, 0] = True
+
+                    try:
+                        logits_np, val_np = cg_cache.run_entry(entry, h2d_and_d2h=True)
+                    except Exception as exc:
+                        for sid in valid_sids:
+                            shm.slot_err[sid].value = ERR_INFER
+                            shm.slot_state[sid].value = SLOT_ERROR
+                            shm.signal_slot(sid)
+                        print(json.dumps({"event": "infer_error", "error": str(exc)}), flush=True)
+                        continue
+                else:
+                    em_slice = buf_em[:bsz, :max_e]
+                    am_slice = buf_am[:bsz, :max_a]
+                    hm_slice = buf_hm[:bsz, :max_h]
+                    em_slice.fill(False)
+                    am_slice.fill(False)
+                    hm_slice.fill(False)
+                    e_slice = buf_e[:bsz, :max_e, :]
+                    a_slice = buf_a[:bsz, :max_a, :]
+                    h_slice = buf_h[:bsz, :max_h, :]
+                    e_slice.fill(0.0)
+                    a_slice.fill(0.0)
+                    h_slice.fill(0.0)
+                    g_slice = buf_g[:bsz, :]
+
+                    for row, sid in enumerate(valid_sids):
+                        g_slice[row] = shm.slot_g[sid]
+                        ne = n_ents[row]
+                        na = n_acts[row]
+                        nh = n_hists[row]
+                        if ne > 0:
+                            e_slice[row, :ne] = shm.slot_e[sid][:ne]
+                            em_slice[row, :ne] = True
+                        if na > 0:
+                            a_slice[row, :na] = shm.slot_a[sid][:na]
+                            am_slice[row, :na] = True
+                        if nh > 0:
+                            h_slice[row, :nh] = shm.slot_h[sid][:nh]
+                            hm_slice[row, :nh] = True
+
+                    try:
+                        g_t = torch.from_numpy(g_slice).to(device)
+                        e_t = torch.from_numpy(e_slice).to(device)
+                        em_t = torch.from_numpy(em_slice).to(device)
+                        a_t = torch.from_numpy(a_slice).to(device)
+                        am_t = torch.from_numpy(am_slice).to(device)
+                        h_t = torch.from_numpy(h_slice).to(device)
+                        hm_t = torch.from_numpy(hm_slice).to(device)
+                        logits_t, val_t = _forward_batch(
+                            mod, g_t, e_t, em_t, a_t, am_t, h_t, hm_t, args.precision, device
+                        )
+                        logits_np = logits_t.cpu().numpy()
+                        val_np = val_t.cpu().numpy()
+                    except Exception as exc:
+                        for sid in valid_sids:
+                            shm.slot_err[sid].value = ERR_INFER
+                            shm.slot_state[sid].value = SLOT_ERROR
+                            shm.signal_slot(sid)
+                        print(json.dumps({"event": "infer_error", "error": str(exc)}), flush=True)
+                        continue
                 gpu_ms = (time.perf_counter_ns() - tg0) / 1e6
 
                 total_reqs += bsz
@@ -643,21 +893,32 @@ def main() -> int:
         shm.set_alive(False)
         shm.wake_all_error(ERR_SHUTDOWN)
         shm.close()
+        cg_stats = cg_cache.stats() if cg_cache is not None else {
+            "graph_captures": 0,
+            "graph_hits": 0,
+            "graph_misses": 0,
+            "graph_fallbacks": 0,
+            "graph_hit_rate": 0.0,
+        }
+        if cg_cache is not None:
+            cg_cache.clear()
+            cg_cache = None
         models.clear()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-
     p95_wait_ms = float(np.percentile(wait_samples_ms, 95)) if wait_samples_ms else 0.0
     summary = {
         "event": "shutdown",
         "shm_name": args.shm_name,
         "precision": args.precision,
+        "cuda_graph": use_cuda_graph,
         "total_reqs": total_reqs,
         "total_batches": total_batches,
         "avg_batch_size": round(total_batch_items / total_batches, 3) if total_batches > 0 else 0.0,
         "avg_gpu_ms": round(total_gpu_ms / total_batches, 4) if total_batches > 0 else 0.0,
         "p95_wait_ms": round(p95_wait_ms, 4),
         "peak_vram_mb": round(peak_vram_mb, 2),
+        **cg_stats,
     }
     print(json.dumps(summary, ensure_ascii=False), flush=True)
     return 0
