@@ -437,10 +437,14 @@ try {
         }
         $runStart = Get-Date
         $LogWriter.WriteLine("=== START $(Get-Date -Format o) | Attempt=$Attempt | Continuous=$Continuous | Mode=$(if ($CurAutoResume) { 'RESUME' } else { 'FRESH' }) | Arch=$ArchPreset | Agent=$CollectAgent | Workers=$Workers ===")
+        $LockConflict = $false
         # Avoid PS 5.1 turning native stderr warnings into terminating RemoteException
         $ErrorActionPreference = "Continue"
         & $PythonExe @CurPyArgs 2>&1 | ForEach-Object {
             $line = "$_"
+            if ($line -like "*[lock]*is already owned by live PID=*") {
+                $LockConflict = $true
+            }
             Write-Host $line
             $LogWriter.WriteLine($line)
         }
@@ -450,6 +454,13 @@ try {
         $LogWriter.WriteLine("=== END $(Get-Date -Format o) | Attempt=$Attempt | RunSec=$runSec | ExitCode=$ExitCode ===")
 
         if (-not $Continuous) {
+            break
+        }
+        if ($LockConflict -and $ExitCode -eq 0) {
+            $msg = "=== LOCK CONFLICT DETECTED (work_dir owned by another live trainer), exiting continuous guard cleanly ==="
+            Write-Host $msg -ForegroundColor Yellow
+            $LogWriter.WriteLine($msg)
+            $ExitCode = 0
             break
         }
         if (Test-Path -LiteralPath $StopFile -PathType Leaf) {

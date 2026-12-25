@@ -12,6 +12,7 @@ Loop per iteration:
 from __future__ import annotations
 
 import argparse
+import atexit
 import concurrent.futures
 import csv
 import datetime as dt
@@ -23,6 +24,7 @@ import queue
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1369,6 +1371,127 @@ def _merge_arena_results(r1: dict, r2: dict) -> dict:
     }
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if a process with the given PID is currently alive."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == 5:  # ERROR_ACCESS_DENIED => process exists
+                    return True
+                handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+                if not handle:
+                    return ctypes.get_last_error() == 5
+                try:
+                    WAIT_TIMEOUT = 0x00000102
+                    return bool(kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT)
+                finally:
+                    kernel32.CloseHandle(handle)
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_train_lock(lock_path: Path) -> Optional[Dict[str, Any]]:
+    if not lock_path.is_file():
+        return None
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _acquire_train_lock(work_dir: Path, arch: str = "") -> Tuple[bool, Optional[int]]:
+    """Acquire exclusive work_dir/.train.lock for this process.
+
+    Returns (True, None) on success, or (False, owner_pid) if another live PID holds the lock.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = work_dir / ".train.lock"
+    my_pid = os.getpid()
+
+    existing = _read_train_lock(lock_path)
+    if existing is not None:
+        try:
+            owner_pid = int(existing.get("pid", 0) or 0)
+        except (TypeError, ValueError):
+            owner_pid = 0
+        if owner_pid > 0 and owner_pid != my_pid and _is_pid_alive(owner_pid):
+            return False, owner_pid
+
+    payload = {
+        "pid": my_pid,
+        "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "arch": str(arch or ""),
+    }
+    tmp_path = work_dir / f".train.lock.tmp.{my_pid}.{uuid.uuid4().hex[:8]}"
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, lock_path)
+
+    def _release_train_lock() -> None:
+        try:
+            cur = _read_train_lock(lock_path)
+            if cur is not None:
+                try:
+                    if int(cur.get("pid", 0) or 0) != my_pid:
+                        return
+                except (TypeError, ValueError):
+                    pass
+            if lock_path.exists():
+                lock_path.unlink()
+        except OSError:
+            pass
+
+    atexit.register(_release_train_lock)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            prev_handler = signal.getsignal(sig)
+
+            def _make_handler(s: Any, prev: Any) -> Any:
+                def _handler(signum: int, frame: Any) -> None:
+                    _release_train_lock()
+                    if callable(prev):
+                        prev(signum, frame)
+                        return
+                    if s == getattr(signal, "SIGINT", None):
+                        raise KeyboardInterrupt
+                    raise SystemExit(0)
+
+                return _handler
+
+            signal.signal(sig, _make_handler(sig, prev_handler))
+        except (ValueError, OSError, AttributeError):
+            pass
+
+    return True, None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Unattended self-play training loop for ygo-duel-ai.")
     parser.add_argument("--harness", type=str, default="build/headless_harness.exe")
@@ -1496,6 +1619,15 @@ def main() -> int:
         parser.error("--onnx-rtol must be >= 0.")
     if not (0.0 <= args.mirror_ratio <= 1.0):
         parser.error("--mirror-ratio must be in [0.0, 1.0].")
+
+    work_dir_early = Path(args.work_dir)
+    lock_ok, owner_pid = _acquire_train_lock(work_dir_early, arch=args.arch_preset)
+    if not lock_ok:
+        print(
+            f"[lock] work_dir={work_dir_early} is already owned by live PID={owner_pid}, exiting to prevent duplicate trainer.",
+            flush=True,
+        )
+        return 0
 
     harness = Path(args.harness)
     train_script = Path(__file__).resolve().parent / "train_pv_smoke.py"

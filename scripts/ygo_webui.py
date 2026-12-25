@@ -1375,12 +1375,21 @@ class WebUIState:
         if os.name == "nt":
             try:
                 import ctypes
-                kernel32 = ctypes.windll.kernel32
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 SYNCHRONIZE = 0x00100000
                 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
                 handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
                 if not handle:
-                    return False
+                    if ctypes.get_last_error() == 5:  # ERROR_ACCESS_DENIED => process exists
+                        return True
+                    handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+                    if not handle:
+                        return ctypes.get_last_error() == 5
+                    try:
+                        WAIT_TIMEOUT = 0x00000102
+                        return bool(kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT)
+                    finally:
+                        kernel32.CloseHandle(handle)
                 try:
                     exit_code = ctypes.c_ulong(0)
                     ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
@@ -1390,7 +1399,9 @@ class WebUIState:
             except Exception:
                 return False
         try:
-            os.kill(pid, 0)
+            os.kill(int(pid), 0)
+            return True
+        except PermissionError:
             return True
         except OSError:
             return False
@@ -1459,10 +1470,28 @@ class WebUIState:
 
         train_pid = 0
         train_alive = False
-        if train_pid_path.is_file():
+        train_pid_source = ""
+        train_lock_arch = ""
+        train_lock_path = work_dir / ".train.lock"
+        if train_lock_path.is_file():
             try:
-                train_pid = int(train_pid_path.read_text(encoding="utf-8").strip())
-                train_alive = self._is_pid_alive(train_pid)
+                lock_data = json.loads(train_lock_path.read_text(encoding="utf-8"))
+                if isinstance(lock_data, dict):
+                    lock_pid = int(lock_data.get("pid", 0) or 0)
+                    if lock_pid > 0 and self._is_pid_alive(lock_pid):
+                        train_pid = lock_pid
+                        train_alive = True
+                        train_pid_source = "train_lock"
+                        train_lock_arch = str(lock_data.get("arch", "") or "")
+            except Exception:
+                pass
+        if not train_alive and train_pid_path.is_file():
+            try:
+                pid_val = int(train_pid_path.read_text(encoding="utf-8").strip())
+                if pid_val > 0 and self._is_pid_alive(pid_val):
+                    train_pid = pid_val
+                    train_alive = True
+                    train_pid_source = "live_train_pid"
             except Exception:
                 train_pid = 0
                 train_alive = False
@@ -1612,6 +1641,8 @@ class WebUIState:
             "serve_last_reload_at": str(serve_state.get("last_reload_at", "") or ""),
             "train_pid": train_pid,
             "train_alive": train_alive,
+            "train_pid_source": train_pid_source,
+            "train_lock_arch": train_lock_arch,
             "stop_requested": (work_dir / "STOP").is_file(),
             "current_iter_hint": current_iter_hint,
             "current_stage": current_stage,
@@ -1634,12 +1665,14 @@ class WebUIState:
         }
 
     def start_live_rl_loop(self, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Launch start_overnight_train.ps1 -LiveLoop as a strictly detached background process."""
+        """Launch start_overnight_train.ps1 with M18.5 recipe as a strictly detached background process."""
         cur = self.get_live_rl_status()
         if cur.get("train_alive"):
             return {
                 "ok": False,
-                "error": f"后台 Live RL 训练已在运行 (PID={cur.get('train_pid')})",
+                "reused": True,
+                "pid": cur.get("train_pid"),
+                "error": f"后台 Live RL 训练已在运行 (PID={cur.get('train_pid')}, source={cur.get('train_pid_source') or 'unknown'})",
                 "status": cur,
             }
         ps_script = REPO_ROOT / "scripts" / "start_overnight_train.ps1"
@@ -1664,6 +1697,26 @@ class WebUIState:
             "-ExecutionPolicy", "Bypass",
             "-File", str(ps_script),
             "-WorkDir", self._train_work_dir_rel,
+            "-ArchPreset", "entity_crossattn_v1",
+            "-AuxLossWeight", "0.15",
+            "-ValueLossWeight", "2.5",
+            "-CollectAgent", "neural_search",
+            "-RootSearch", "gumbel",
+            "-GumbelM", "4",
+            "-SearchBudget", "12",
+            "-SearchMaxMs", "350",
+            "-PcrFullProb", "0.25",
+            "-PcrFastTemp", "0.35",
+            "-WindowShards", "8",
+            "-KeepShards", "12",
+            "-Epochs", "3",
+            "-InferBackend", "shm_gpu",
+            "-InferPrecision", "fp32",
+            "-InferWorkers", "12",
+            "-CorrectionShard", "data/annotations/corrections.csr.npz",
+            "-CorrectionMixRatio", "0.04",
+            "-CorrectionMaxRepeats", "5",
+            "-CorrectionLabelSmoothing", "0.05",
             "-LiveLoop",
             "-Continuous",
         ]
