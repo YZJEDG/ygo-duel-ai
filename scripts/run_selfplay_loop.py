@@ -953,6 +953,10 @@ def _run_training(
     human_max_repeats: int = 3,
     human_awr_beta: float = 0.5,
     human_awr_clip: str = "0.05,4.0",
+    correction_shard: str = "",
+    correction_mix_ratio: float = 0.04,
+    correction_max_repeats: int = 5,
+    correction_label_smoothing: float = 0.05,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "train.log"
@@ -988,6 +992,15 @@ def _run_training(
                 "--human-awr-beta", f"{human_awr_beta:g}",
                 "--human-awr-clip", str(human_awr_clip),
             ])
+    if correction_shard and correction_mix_ratio > 0.0 and correction_max_repeats > 0:
+        cpath = Path(correction_shard)
+        if cpath.is_file():
+            cmd.extend([
+                "--correction-shard", str(cpath.as_posix()),
+                "--correction-mix-ratio", f"{correction_mix_ratio:g}",
+                "--correction-max-repeats", str(correction_max_repeats),
+                "--correction-label-smoothing", f"{correction_label_smoothing:g}",
+            ])
 
     t0 = time.monotonic()
     with log_path.open("w", encoding="utf-8") as lf:
@@ -1002,7 +1015,7 @@ def _run_training(
         assert proc.stdout is not None
         for line in proc.stdout:
             lf.write(line)
-            if line.startswith(("[train]", "[dataset]", "[human-mix]", "[epoch", "[early-stop]", "[onnx]", "[watchdog]", "[done]", "[init]")):
+            if line.startswith(("[train]", "[dataset]", "[human-mix]", "[correction-mix]", "[epoch", "[early-stop]", "[onnx]", "[watchdog]", "[done]", "[init]")):
                 print(f"  {line.rstrip()}", flush=True)
         rc = proc.wait()
     wall_s = round(time.monotonic() - t0, 2)
@@ -1438,6 +1451,10 @@ def main() -> int:
     parser.add_argument("--human-max-repeats", type=int, default=3, help="Live RL: max repeats per human sample")
     parser.add_argument("--human-awr-beta", type=float, default=0.5, help="Live RL: AWR beta for human samples")
     parser.add_argument("--human-awr-clip", type=str, default="0.05,4.0", help="Live RL: AWR weight clip bounds")
+    parser.add_argument("--correction-shard", type=str, default="", help="M17: optional Policy-Only corrections.csr.npz path")
+    parser.add_argument("--correction-mix-ratio", type=float, default=0.04, help="M17: max ratio of correction samples per iter")
+    parser.add_argument("--correction-max-repeats", type=int, default=5, help="M17: max repeats per correction sample per iter")
+    parser.add_argument("--correction-label-smoothing", type=float, default=0.05, help="M17: legal-action label smoothing eps")
     parser.add_argument("--l1-human-deck-ratio", type=float, default=0.20, help="Live RL: L1 free self-play fraction using human decks")
     parser.add_argument("--l2-max-replays-per-game", type=int, default=2, help="Live RL: max L2 same-seed counterfactual replays per human game")
     parser.add_argument("--l2-temp", type=float, default=0.45, help="Live RL: exploration temperature for L2 counterfactual replays")
@@ -2149,6 +2166,10 @@ def main() -> int:
                 human_max_repeats=args.human_max_repeats,
                 human_awr_beta=args.human_awr_beta,
                 human_awr_clip=args.human_awr_clip,
+                correction_shard=args.correction_shard,
+                correction_mix_ratio=args.correction_mix_ratio,
+                correction_max_repeats=args.correction_max_repeats,
+                correction_label_smoothing=args.correction_label_smoothing,
             )
         except Exception as exc:
             print(f"  [error] Step 2 training failed for {iter_tag}: {exc}", flush=True)

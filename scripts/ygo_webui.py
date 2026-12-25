@@ -1744,6 +1744,233 @@ class WebUIState:
             "error": "" if analysis.get("ok", False) else str(analysis.get("error", "深度分析失败")),
         }
 
+    def _annotations_paths(self) -> Tuple[Path, Path, Path]:
+        ann_p = Path(getattr(self, "annotations_jsonl", REPO_ROOT / "data" / "annotations" / "annotations.jsonl"))
+        corr_p = Path(getattr(self, "corrections_shard", REPO_ROOT / "data" / "annotations" / "corrections.csr.npz"))
+        harness_p = Path(getattr(self, "harness_path", REPO_ROOT / "build" / "headless_harness.exe"))
+        return ann_p, corr_p, harness_p
+
+    def _compute_annotations_mastery(
+        self,
+        rows: List[Dict[str, Any]],
+        corr_npz: Path,
+        model_path: str,
+    ) -> Tuple[Dict[int, Dict[str, Any]], bool, int]:
+        """Compute champion mastery P(X) on CPU EP only (zero GPU contention)."""
+        if not corr_npz.is_file():
+            return {}, False, 0
+        try:
+            import numpy as np
+            with np.load(corr_npz, allow_pickle=False) as d:
+                n = int(np.asarray(d["z"]).shape[0])
+                if n <= 0:
+                    return {}, False, 0
+                g_all = np.asarray(d["globals"], dtype=np.float32)
+                e_all = np.asarray(d["entities"], dtype=np.float32)
+                eo = np.asarray(d["entity_offsets"], dtype=np.int64)
+                a_all = np.asarray(d["actions"], dtype=np.float32)
+                ao = np.asarray(d["action_offsets"], dtype=np.int64)
+                h_all = np.asarray(d["histories"], dtype=np.float32) if "histories" in d else np.zeros((0, 24), dtype=np.float32)
+                ho = np.asarray(d["history_offsets"], dtype=np.int64) if "history_offsets" in d else np.zeros((n + 1,), dtype=np.int64)
+                ta = np.asarray(d["action_idx"], dtype=np.int64)
+        except Exception:
+            return {}, False, 0
+
+        mp = Path(model_path) if model_path else (REPO_ROOT / "data" / "selfplay" / "m13_arch" / "models" / "champion.onnx")
+        if not mp.is_absolute():
+            mp = REPO_ROOT / mp
+        if not mp.is_file():
+            return {}, False, n
+
+        try:
+            import numpy as np
+            import onnxruntime as ort
+            sess = ort.InferenceSession(str(mp), providers=["CPUExecutionProvider"])
+            in_names = {inp.name for inp in sess.get_inputs()}
+            in_shapes = {inp.name: inp.shape for inp in sess.get_inputs()}
+            out_scores: Dict[int, Dict[str, Any]] = {}
+            g_dim = int(in_shapes["global"][-1]) if "global" in in_shapes and isinstance(in_shapes["global"][-1], int) else g_all.shape[1]
+            e_dim = int(in_shapes["entities"][-1]) if "entities" in in_shapes and isinstance(in_shapes["entities"][-1], int) else e_all.shape[1]
+            a_dim = int(in_shapes["actions"][-1]) if "actions" in in_shapes and isinstance(in_shapes["actions"][-1], int) else a_all.shape[1]
+            for i in range(n):
+                g_row = np.zeros((1, g_dim), dtype=np.float32)
+                gw = min(g_dim, g_all.shape[1])
+                g_row[0, :gw] = g_all[i, :gw]
+
+                e0, e1 = int(eo[i]), int(eo[i + 1])
+                ne = max(1, e1 - e0)
+                e_row = np.zeros((1, ne, e_dim), dtype=np.float32)
+                em_row = np.zeros((1, ne), dtype=np.bool_)
+                if e1 > e0:
+                    ew = min(e_dim, e_all.shape[1])
+                    e_row[0, : e1 - e0, :ew] = e_all[e0:e1, :ew]
+                    em_row[0, : e1 - e0] = True
+
+                a0, a1 = int(ao[i]), int(ao[i + 1])
+                na = max(1, a1 - a0)
+                a_row = np.zeros((1, na, a_dim), dtype=np.float32)
+                am_row = np.zeros((1, na), dtype=np.bool_)
+                if a1 > a0:
+                    aw = min(a_dim, a_all.shape[1])
+                    a_row[0, : a1 - a0, :aw] = a_all[a0:a1, :aw]
+                    am_row[0, : a1 - a0] = True
+
+                feed: Dict[str, Any] = {
+                    "global": g_row,
+                    "entities": e_row,
+                    "entity_mask": em_row,
+                    "actions": a_row,
+                    "action_mask": am_row,
+                }
+                if "history" in in_names:
+                    h0, h1 = int(ho[i]), int(ho[i + 1])
+                    nh = max(1, min(16, h1 - h0))
+                    h_row = np.zeros((1, nh, 24), dtype=np.float32)
+                    hm_row = np.zeros((1, nh), dtype=np.bool_)
+                    if h1 > h0:
+                        seg = h_all[h0:h1][-16:]
+                        hw = min(24, seg.shape[1])
+                        h_row[0, : seg.shape[0], :hw] = seg[:, :hw]
+                        hm_row[0, : seg.shape[0]] = True
+                    feed["history"] = h_row
+                    feed["history_mask"] = hm_row
+
+                logits = np.asarray(sess.run(None, feed)[0], dtype=np.float64).reshape(-1)
+                valid_na = min(max(1, a1 - a0), logits.shape[0])
+                lv = logits[:valid_na]
+                lv_shift = lv - float(np.max(lv))
+                ex = np.exp(np.clip(lv_shift, -50.0, 50.0))
+                probs = ex / max(1e-12, float(np.sum(ex)))
+                t_idx = int(ta[i])
+                p_x = float(probs[t_idx]) if 0 <= t_idx < probs.shape[0] else 0.0
+                top1_i = int(np.argmax(probs))
+                out_scores[i] = {
+                    "mastery_prob": round(p_x, 4),
+                    "model_top1_idx": top1_i,
+                    "model_top1_prob": round(float(probs[top1_i]), 4),
+                }
+            return out_scores, True, n
+        except Exception:
+            return {}, False, n
+
+    def get_annotations_snapshot(self) -> Dict[str, Any]:
+        import yrp_to_shard
+        ann_p, corr_p, _ = self._annotations_paths()
+        rows = yrp_to_shard.load_annotations(ann_p)
+        with self._lock:
+            model_path = str(self.cfg.get("model", ygo_tui.DEFAULT_MODEL) or ygo_tui.DEFAULT_MODEL)
+        scores, mastery_ok, valid_n = self._compute_annotations_mastery(rows, corr_p, model_path)
+        enriched: List[Dict[str, Any]] = []
+        valid_cursor = 0
+        for r in rows:
+            item = dict(r)
+            if valid_cursor < valid_n and valid_cursor in scores:
+                item.update(scores[valid_cursor])
+            else:
+                item.setdefault("mastery_prob", None)
+                item.setdefault("model_top1_idx", None)
+                item.setdefault("model_top1_prob", None)
+            # Only advance when shard row count matches or scores exist
+            if valid_n == len(rows):
+                valid_cursor += 1
+            enriched.append(item)
+        updated_at = ""
+        if corr_p.is_file():
+            updated_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(corr_p.stat().st_mtime))
+        return {
+            "ok": True,
+            "annotations": enriched,
+            "summary": {
+                "total": len(rows),
+                "valid_samples": valid_n,
+                "updated_at": updated_at,
+                "shard_path": str(corr_p),
+                "model_path": model_path,
+                "mastery_available": bool(mastery_ok),
+            },
+        }
+
+    def add_annotation(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        import yrp_to_shard
+        raw_src = str(body.get("source_replay", "") or "").strip()
+        if not raw_src:
+            return 400, {"ok": False, "error": "缺少 source_replay 参数"}
+        allowed_dirs = self._allowed_replay_dirs()
+        y_path, err = _validate_whitelisted_path(raw_src, allowed_dirs, (".yrp", ".yrp2", ".yrp3d"))
+        if y_path is None:
+            return 400, {"ok": False, "error": f"录像路径非法: {err}"}
+        if not _safe_is_file(y_path):
+            return 404, {"ok": False, "error": f"录像文件不存在: {y_path.name}"}
+        try:
+            step = int(body["step"])
+            target_idx = int(body["target_action_idx"])
+        except Exception:
+            return 400, {"ok": False, "error": "step 与 target_action_idx 必须为整数"}
+        if step < 0 or target_idx < 0:
+            return 400, {"ok": False, "error": "step 与 target_action_idx 必须 >= 0"}
+
+        ann_p, corr_p, harness_p = self._annotations_paths()
+        with self._lock:
+            model_path = str(self.cfg.get("model", ygo_tui.DEFAULT_MODEL) or ygo_tui.DEFAULT_MODEL)
+        try:
+            rec = yrp_to_shard.save_annotation(
+                {
+                    "source_replay": str(y_path),
+                    "step": step,
+                    "player": int(body.get("player", 0)) & 1,
+                    "decision_type": str(body.get("decision_type", "IdleCmd") or "IdleCmd"),
+                    "orig_action_idx": int(body.get("orig_action_idx", -1)),
+                    "orig_label": str(body.get("orig_label", "") or ""),
+                    "target_action_idx": target_idx,
+                    "target_label": str(body.get("target_label", "") or ""),
+                    "note": str(body.get("note", "") or ""),
+                },
+                jsonl_path=ann_p,
+            )
+            rebuild = yrp_to_shard.rebuild_corrections_shard(
+                jsonl_path=ann_p,
+                out_csr_npz=corr_p,
+                harness=harness_p,
+                model=Path(model_path) if model_path else None,
+            )
+            return 200, {"ok": True, "annotation": rec, "rebuild": rebuild}
+        except Exception as exc:
+            return 500, {"ok": False, "error": f"写入纠错失败: {exc}"}
+
+    def delete_annotation_api(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        import yrp_to_shard
+        ann_id = str(body.get("id", "") or "").strip()
+        if not ann_id:
+            return 400, {"ok": False, "error": "缺少 id 参数"}
+        ann_p, corr_p, harness_p = self._annotations_paths()
+        with self._lock:
+            model_path = str(self.cfg.get("model", ygo_tui.DEFAULT_MODEL) or ygo_tui.DEFAULT_MODEL)
+        ok = yrp_to_shard.delete_annotation(ann_id, jsonl_path=ann_p)
+        if not ok:
+            return 404, {"ok": False, "error": f"未找到错题 id: {ann_id}"}
+        rebuild = yrp_to_shard.rebuild_corrections_shard(
+            jsonl_path=ann_p,
+            out_csr_npz=corr_p,
+            harness=harness_p,
+            model=Path(model_path) if model_path else None,
+        )
+        return 200, {"ok": True, "deleted": True, "id": ann_id, "rebuild": rebuild}
+
+    def rebuild_annotations_api(self) -> Tuple[int, Dict[str, Any]]:
+        import yrp_to_shard
+        ann_p, corr_p, harness_p = self._annotations_paths()
+        with self._lock:
+            model_path = str(self.cfg.get("model", ygo_tui.DEFAULT_MODEL) or ygo_tui.DEFAULT_MODEL)
+        rebuild = yrp_to_shard.rebuild_corrections_shard(
+            jsonl_path=ann_p,
+            out_csr_npz=corr_p,
+            harness=harness_p,
+            model=Path(model_path) if model_path else None,
+        )
+        snap = self.get_annotations_snapshot()
+        snap["rebuild"] = rebuild
+        return 200, snap
+
     def get_mcp_config_snapshot(self) -> Dict[str, Any]:
         snippet = ygo_tui.build_mcp_config_snippet()
         return {
@@ -2972,6 +3199,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button class="tab active" data-tab="monitor">对局监控</button>
     <button class="tab" data-tab="decks">卡组池（只读）</button>
     <button class="tab" data-tab="replays">复盘回看</button>
+    <button class="tab" data-tab="annotations">错题本</button>
     <button class="tab" data-tab="remote">远程联机</button>
     <button class="tab" data-tab="settings">设置与 MCP</button>
   </div>
@@ -3149,6 +3377,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <h3>复盘详情</h3>
         <div id="replay-detail" class="muted">请在左侧选择一条录像或实战复盘记录。</div>
       </div>
+    </div>
+  </div>
+
+  <!-- Annotations (M17 Mistake Notebook) Tab -->
+  <div id="tab-annotations" class="pane">
+    <div class="card">
+      <div class="row" style="margin-bottom:12px">
+        <h3 style="margin:0">轻量错题本（Policy-Only 正向指路）</h3>
+        <span class="spacer"></span>
+        <span id="ann-summary-badges" class="row"></span>
+        <button id="btn-rebuild-annotations" class="small tonal">重新打包分片</button>
+        <button id="btn-refresh-annotations" class="small tonal">刷新</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">
+        说明：每条错题仅对 policy 头生效（<code>val_mask=0</code>, <code>aux_valid=0</code>），训练期启用 4% 占比上限、5x 单条上限、合法动作内 Label Smoothing 与 champion 掌握度 P(X) 动态降权。
+      </div>
+      <div id="annotations-list"><div class="muted">点击加载错题本...</div></div>
     </div>
   </div>
 
@@ -3448,6 +3693,7 @@ document.querySelectorAll('.tab').forEach(btn => {
     updateTabIndicator();
     if (btn.dataset.tab === 'decks' && !allDecks.length) loadAssets();
     if (btn.dataset.tab === 'replays') loadReplays();
+    if (btn.dataset.tab === 'annotations') loadAnnotations();
     if (btn.dataset.tab === 'remote') loadRemoteStatus();
     if (btn.dataset.tab === 'settings') { loadMcp(); if (!allModels.length) loadAssets(); }
   });
@@ -3802,6 +4048,40 @@ window.openReplay = async function(idx, deep = false) {
       </div>`).join('');
     }
     const warnHtml = an.warning ? `<div class="badge warn" style="margin:6px 0;white-space:normal">${esc(an.warning)}</div>` : '';
+    const srcReplayPath = r.replay_yrp || an.source_yrp || '';
+    window._currentReplayReview = { source_replay: srcReplayPath, analysis: an, idx };
+    let annByStep = {};
+    try {
+      const aRes = await api('/api/annotations');
+      if (aRes && aRes.data && aRes.data.ok) {
+        for (const row of (aRes.data.annotations || [])) {
+          if (String(row.source_replay || '').endsWith(r.name || srcReplayPath.split(/[\\/]/).pop()) || String(row.source_replay || '') === srcReplayPath) {
+            annByStep[Number(row.step)] = row;
+          }
+        }
+      }
+    } catch (_) {}
+    const stepRows = curve.slice(0, 120).map((c, ci) => {
+      const legal = Array.isArray(c.legal_actions) ? c.legal_actions : [];
+      if (legal.length < 2) return '';
+      const stNum = Number(c.step);
+      const marked = annByStep[stNum];
+      const topk = Array.isArray(c.top_k) ? c.top_k.map(t => `${t.label}(${(Number(t.prob||0)*100).toFixed(0)}%)`).join(' / ') : '';
+      const opts = legal.map(a => `<option value="${esc(a.idx)}" ${Number(a.idx) === Number(marked ? marked.target_action_idx : (c.chosen_action_idx ?? 0)) ? 'selected' : ''}>#${esc(a.idx)} ${esc(a.label)}</option>`).join('');
+      return `<div class="list-item" style="cursor:default;${marked ? 'border:1px solid var(--md-primary,#a8c7fa);' : ''}">
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <strong>Step#${stNum} T${esc(c.turn)} P${esc(c.player)} ${esc(c.decision_type || '')}</strong>
+          <span class="badge info tabular">Win ${(Number(c.win_prob||0)*100).toFixed(1)}%</span>
+          ${marked ? `<span class="badge ok">已标错题 → ${esc(marked.target_label || '#' + marked.target_action_idx)}</span>` : ''}
+        </div>
+        <div class="muted" style="font-size:11px;margin:3px 0">实走: ${esc(c.chosen_action || '')} · Top-1: ${esc(c.top1_action || '')} ${topk ? `· Top-K: ${esc(topk)}` : ''}</div>
+        <div class="row" style="gap:6px;margin-top:4px">
+          <select id="corr-sel-${ci}" style="max-width:240px;font-size:12px">${opts}</select>
+          <input id="corr-note-${ci}" type="text" placeholder="可选备注..." value="${marked ? esc(marked.note || '') : ''}" style="max-width:180px;font-size:12px">
+          <button class="small tonal" onclick="submitStepCorrection(${ci})">一键纠错</button>
+        </div>
+      </div>`;
+    }).join('');
     detail.innerHTML = `<div class="row" style="margin-bottom:8px">
       <span class="badge ok">深度分析完成</span>
       <span class="badge info">${esc(srcFmt)}</span>
@@ -3810,8 +4090,103 @@ window.openReplay = async function(idx, deep = false) {
       <span class="badge info">胜方 ${an.winner >= 0 ? 'P' + an.winner : '未知'}</span>
       <span class="badge warn">失误/转折 ${blunders.length}</span>
     </div>${warnHtml}${svgHtml}${tpHtml}
+    ${stepRows ? `<details style="margin-top:10px" open><summary class="muted" style="cursor:pointer;font-size:12px">逐帧动作与一键纠错（仅显示多分支步）</summary><div style="max-height:360px;overflow-y:auto;margin-top:6px">${stepRows}</div></details>` : ''}
     <details style="margin-top:10px"><summary class="muted" style="cursor:pointer;font-size:12px">查看原始 JSON</summary>
     <pre class="code" style="margin-top:6px">${esc(JSON.stringify(an, null, 2).slice(0, 6000))}</pre></details>`;
+  }
+};
+
+window.submitStepCorrection = async function(curveIdx) {
+  const ctx = window._currentReplayReview;
+  if (!ctx || !ctx.analysis) return;
+  const c = (ctx.analysis.win_prob_curve || [])[curveIdx];
+  if (!c) return;
+  const sel = $('corr-sel-' + curveIdx);
+  const noteEl = $('corr-note-' + curveIdx);
+  if (!sel) return;
+  const tIdx = Number(sel.value);
+  const legal = Array.isArray(c.legal_actions) ? c.legal_actions : [];
+  const tObj = legal.find(a => Number(a.idx) === tIdx);
+  const { data } = await api('/api/annotations/add', 'POST', {
+    source_replay: ctx.source_replay,
+    step: Number(c.step),
+    player: Number(c.player || 0),
+    decision_type: c.decision_type || 'IdleCmd',
+    orig_action_idx: Number(c.chosen_action_idx ?? -1),
+    orig_label: String(c.chosen_action || ''),
+    target_action_idx: tIdx,
+    target_label: tObj ? String(tObj.label || '') : '',
+    note: noteEl ? noteEl.value : '',
+  });
+  if (data && data.ok) {
+    toast(`已保存错题 Step#${c.step} 并更新 corrections.csr.npz`);
+    openReplay(ctx.idx, true);
+  } else {
+    toast((data && data.error) || '保存纠错失败');
+  }
+};
+
+async function loadAnnotations() {
+  const box = $('annotations-list');
+  const badges = $('ann-summary-badges');
+  if (!box) return;
+  const { data } = await api('/api/annotations');
+  if (!data || !data.ok) {
+    box.innerHTML = `<div class="muted">${esc((data && data.error) || '加载失败')}</div>`;
+    return;
+  }
+  const s = data.summary || {};
+  if (badges) {
+    badges.innerHTML = `
+      <span class="badge info">总错题 ${s.total || 0}</span>
+      <span class="badge ok">有效样本 ${s.valid_samples || 0}</span>
+      <span class="badge ${s.mastery_available ? 'ok' : 'warn'}">${s.mastery_available ? 'P(X) 已计算' : 'P(X) 暂不可用'}</span>
+      ${s.updated_at ? `<span class="badge info">更新 ${esc(s.updated_at)}</span>` : ''}
+    `;
+  }
+  const rows = data.annotations || [];
+  if (!rows.length) {
+    box.innerHTML = '<div class="muted">暂无错题。可在「复盘回看」深度分析后点击「一键纠错」添加。</div>';
+    return;
+  }
+  box.innerHTML = rows.map(r => {
+    const px = r.mastery_prob;
+    const pxBadge = (px === null || px === undefined)
+      ? '<span class="badge info">P(X) -</span>'
+      : `<span class="badge ${px >= 0.8 ? 'ok' : (px >= 0.4 ? 'warn' : 'err')} tabular">P(X) ${(Number(px)*100).toFixed(1)}%</span>`;
+    const base = String(r.source_replay || '').split(/[\\/]/).pop();
+    return `<div class="list-item" style="cursor:default">
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <strong>${esc(base)} · Step#${esc(r.step)} · ${esc(r.decision_type || '')}</strong>
+        ${pxBadge}
+        ${r.model_top1_idx !== null && r.model_top1_idx !== undefined ? `<span class="badge info tabular">Top1 #${esc(r.model_top1_idx)}</span>` : ''}
+        <span class="spacer"></span>
+        <button class="small tonal" onclick="deleteAnnotationItem('${esc(r.id)}')">撤销/删除</button>
+      </div>
+      <div style="font-size:12px;margin-top:4px">原动作: <code>${esc(r.orig_label || '#' + r.orig_action_idx)}</code> → 指路: <strong><code>${esc(r.target_label || '#' + r.target_action_idx)}</code></strong></div>
+      ${r.note ? `<div class="muted" style="font-size:11px;margin-top:2px">备注: ${esc(r.note)}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+window.deleteAnnotationItem = async function(id) {
+  const { data } = await api('/api/annotations/delete', 'POST', { id });
+  if (data && data.ok) {
+    toast('已撤销错题并重建分片');
+    loadAnnotations();
+  } else {
+    toast((data && data.error) || '删除失败');
+  }
+};
+
+if ($('btn-refresh-annotations')) $('btn-refresh-annotations').onclick = loadAnnotations;
+if ($('btn-rebuild-annotations')) $('btn-rebuild-annotations').onclick = async () => {
+  const { data } = await api('/api/annotations/rebuild', 'POST', {});
+  if (data && data.ok) {
+    toast(`分片已重打包：有效 ${((data.rebuild||{}).valid_samples) || 0} 条`);
+    loadAnnotations();
+  } else {
+    toast((data && data.error) || '重建失败');
   }
 };
 
@@ -4399,6 +4774,10 @@ def make_handler(state: WebUIState):
                 if not self._require_auth():
                     return
                 self._send_json(200, state.get_replays_snapshot())
+            elif path == "/api/annotations":
+                if not self._require_auth():
+                    return
+                self._send_json(200, state.get_annotations_snapshot())
             elif path == "/api/mcp-config":
                 if not self._require_auth():
                     return
@@ -4482,6 +4861,15 @@ def make_handler(state: WebUIState):
                 self._send_json(code, res)
             elif path == "/api/replays/review":
                 code, res = state.review_replay(body)
+                self._send_json(code, res)
+            elif path == "/api/annotations/add":
+                code, res = state.add_annotation(body)
+                self._send_json(code, res)
+            elif path == "/api/annotations/delete":
+                code, res = state.delete_annotation_api(body)
+                self._send_json(code, res)
+            elif path == "/api/annotations/rebuild":
+                code, res = state.rebuild_annotations_api()
                 self._send_json(code, res)
             elif path == "/api/live-rl/start":
                 res = state.start_live_rl_loop(body)

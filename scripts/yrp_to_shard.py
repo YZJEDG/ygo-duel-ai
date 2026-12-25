@@ -1190,12 +1190,30 @@ def _analyze_yrp3d_msg_stream(
             delta = (wp - prev_wp[p]) if has_prev_wp[p] else 0.0
 
             rec_id = int(advice.get("recommended_action_id", legal_actions[0].get("action_id", 0)))
-            top1_idx = 0
+            action_id_to_idx: Dict[int, int] = {}
+            legal_actions_out: List[Dict[str, Any]] = []
             for ai, act in enumerate(legal_actions):
-                if int(act.get("action_id", -1)) == rec_id:
-                    top1_idx = ai
-                    break
+                aid = int(act.get("action_id", ai))
+                action_id_to_idx[aid] = ai
+                legal_actions_out.append({
+                    "idx": ai,
+                    "label": _format_action_label(act),
+                    "category": str(act.get("category", "")),
+                    "card_code": int(act.get("card_code", 0) or 0),
+                })
+            top1_idx = action_id_to_idx.get(rec_id, 0)
             top1_label = _format_action_label(legal_actions[top1_idx])
+
+            top_k_out: List[Dict[str, Any]] = []
+            for cand in (advice.get("candidates") or []):
+                cid = int(cand.get("action_id", -1))
+                cidx = action_id_to_idx.get(cid, -1)
+                if cidx >= 0:
+                    top_k_out.append({
+                        "idx": cidx,
+                        "label": _format_action_label(legal_actions[cidx]),
+                        "prob": round(float(cand.get("prior", 0.0) or 0.0), 6),
+                    })
 
             chosen_idx = _match_response_to_action_idx(resp, legal_actions, raw_responses)
             if 0 <= chosen_idx < len(legal_actions):
@@ -1210,10 +1228,14 @@ def _analyze_yrp3d_msg_stream(
                 "turn": int(board.turn_count),
                 "phase": int(board.phase),
                 "player": p,
+                "decision_type": str(dec.get("decision_type", "IdleCmd")),
+                "chosen_action_idx": int(chosen_idx),
                 "win_prob": round(wp, 6),
                 "chosen_action": chosen_label,
                 "top1_action": top1_label,
                 "delta_win_prob": round(delta, 6),
+                "legal_actions": legal_actions_out,
+                "top_k": top_k_out,
             }
             curve.append(entry)
             prev_snapshots.append((p, prev_wp[p], has_prev_wp[p]))
@@ -1443,6 +1465,7 @@ def extract_from_yrp_via_harness(
     model: Optional[Path],
     gamma: float = 0.995,
     winner_only: bool = False,
+    allow_unresolved: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Extract C++ native tensor samples for .yrp/.yrp2 via --analyze-yrp-json + stdio --dump-dataset."""
     source_name = str(parsed.get("source", "<memory>"))
@@ -1470,7 +1493,7 @@ def extract_from_yrp_via_harness(
     diag["blunders"] = len(analysis.get("blunders", []) or [])
     diag["fog_of_war_violations"] = int(analysis.get("fog_of_war_violations", 0))
 
-    if winner not in (0, 1) or not curve:
+    if (not allow_unresolved and winner not in (0, 1)) or not curve:
         diag["skipped_reason"] = "unresolved_or_diverged_in_harness"
         return [], diag
 
@@ -1491,6 +1514,7 @@ def extract_from_yrp_via_harness(
             str(harness),
             "--matches",
             "1",
+            "--no-shuffle-on-start",
             "--seed",
             str(int(parsed.get("seed", 42))),
             "--deck0",
@@ -1532,11 +1556,17 @@ def extract_from_yrp_via_harness(
                 legal = msg.get("encoded_state", {}).get("legal_actions", [])
                 chosen_idx = 0
                 if step_cursor < len(curve):
-                    target_label = str(curve[step_cursor].get("chosen_action", ""))
-                    found = _match_action_label_idx(target_label, legal)
-                    if found >= 0:
-                        chosen_idx = found
+                    c_entry = curve[step_cursor]
+                    raw_cidx = c_entry.get("chosen_action_idx")
+                    if isinstance(raw_cidx, int) and 0 <= raw_cidx < len(legal):
+                        chosen_idx = raw_cidx
                         matched_steps += 1
+                    else:
+                        target_label = str(c_entry.get("chosen_action", ""))
+                        found = _match_action_label_idx(target_label, legal)
+                        if found >= 0:
+                            chosen_idx = found
+                            matched_steps += 1
                 step_cursor += 1
                 proc.stdin.write(json.dumps({"action_index": chosen_idx}) + "\n")
                 proc.stdin.flush()
@@ -1708,7 +1738,11 @@ def extract_from_tensor_jsonl(
     return samples, diag
 
 
-def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+def pack_samples_to_csr_npz(
+    samples: Sequence[Dict[str, Any]],
+    out_npz: Path,
+    include_correction_keys: bool = False,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
     """Pack sample dicts into an atomic, train_pv_smoke-compatible CSR .npz shard."""
     if not samples:
         raise RuntimeError("No valid training samples collected; cannot write empty CSR shard.")
@@ -1728,7 +1762,10 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
     aux_rd_list: List[float] = []
     aux_rd_v_list: List[float] = []
     pol_mask_list: List[float] = []
+    val_mask_list: List[float] = []
+    is_corr_list: List[float] = []
     pol_tgt_list: List[np.ndarray] = []
+    has_corr_meta = bool(include_correction_keys)
 
     for s in samples:
         g = _normalize_global_48(s["global"])
@@ -1777,6 +1814,12 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
         aux_rd_v_list.append(float(s.get("aux_res_valid", 0.0)) if "aux_resource_delta" in s else 0.0)
         pm_val = float(s.get("policy_mask", 1.0))
         pol_mask_list.append(pm_val if math.isfinite(pm_val) else 1.0)
+        if "val_mask" in s or "is_correction" in s:
+            has_corr_meta = True
+        vm_val = float(s.get("val_mask", 1.0))
+        val_mask_list.append(vm_val if math.isfinite(vm_val) else 1.0)
+        ic_val = float(s.get("is_correction", 0.0))
+        is_corr_list.append(ic_val if math.isfinite(ic_val) else 0.0)
         raw_pt = s.get("policy_target")
         if raw_pt is not None:
             pt_arr = np.asarray(raw_pt, dtype=np.float32)
@@ -1811,6 +1854,9 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
         if a_offsets[-1] > 0
         else np.zeros((0,), dtype=np.float32),
     }
+    if has_corr_meta:
+        csr["val_mask"] = np.asarray(val_mask_list, dtype=np.float32)
+        csr["is_correction"] = np.asarray(is_corr_list, dtype=np.float32)
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
     tmp_npz = out_npz.with_suffix(".tmp.npz")
@@ -2581,6 +2627,267 @@ def main() -> int:
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
+
+
+# ---------------------------------------------------------------------------
+# M17: Thin annotation ledger & Policy-Only corrections.csr.npz builder
+# ---------------------------------------------------------------------------
+
+DEFAULT_ANNOTATIONS_JSONL = Path("data/annotations/annotations.jsonl")
+DEFAULT_CORRECTIONS_SHARD = Path("data/annotations/corrections.csr.npz")
+
+
+def _utc_now_iso() -> str:
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _write_annotations_atomic(rows: Sequence[Dict[str, Any]], jsonl_path: Path) -> None:
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = jsonl_path.with_suffix(jsonl_path.suffix + ".tmp")
+    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, jsonl_path)
+
+
+def load_annotations(jsonl_path: Path = DEFAULT_ANNOTATIONS_JSONL) -> List[Dict[str, Any]]:
+    p = Path(jsonl_path)
+    if not p.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict) and obj.get("id"):
+                out.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def save_annotation(
+    entry: Dict[str, Any],
+    jsonl_path: Path = DEFAULT_ANNOTATIONS_JSONL,
+) -> Dict[str, Any]:
+    import uuid
+
+    src = str(entry.get("source_replay", "") or "").strip()
+    if not src:
+        raise ValueError("source_replay is required")
+    step = int(entry["step"])
+    target_idx = int(entry["target_action_idx"])
+    if step < 0 or target_idx < 0:
+        raise ValueError("step and target_action_idx must be >= 0")
+
+    rec: Dict[str, Any] = {
+        "id": str(entry.get("id") or uuid.uuid4().hex[:16]),
+        "source_replay": src,
+        "step": step,
+        "player": int(entry.get("player", 0)) & 1,
+        "decision_type": str(entry.get("decision_type", "IdleCmd") or "IdleCmd"),
+        "orig_action_idx": int(entry.get("orig_action_idx", -1)),
+        "orig_label": str(entry.get("orig_label", "") or ""),
+        "target_action_idx": target_idx,
+        "target_label": str(entry.get("target_label", "") or ""),
+        "created_at": str(entry.get("created_at") or _utc_now_iso()),
+        "note": str(entry.get("note", "") or "")[:300],
+    }
+
+    p = Path(jsonl_path)
+    existing = load_annotations(p)
+    # Upsert on identical (source_replay, step) so re-annotating the same step replaces cleanly.
+    src_norm = os.path.normcase(os.path.normpath(src))
+    replaced = False
+    new_rows: List[Dict[str, Any]] = []
+    for old in existing:
+        old_src_norm = os.path.normcase(os.path.normpath(str(old.get("source_replay", ""))))
+        if old_src_norm == src_norm and int(old.get("step", -1)) == step:
+            rec["id"] = str(old.get("id") or rec["id"])
+            new_rows.append(rec)
+            replaced = True
+        else:
+            new_rows.append(old)
+    if not replaced:
+        new_rows.append(rec)
+    _write_annotations_atomic(new_rows, p)
+    return rec
+
+
+def delete_annotation(
+    ann_id: str,
+    jsonl_path: Path = DEFAULT_ANNOTATIONS_JSONL,
+) -> bool:
+    target = str(ann_id or "").strip()
+    if not target:
+        return False
+    p = Path(jsonl_path)
+    existing = load_annotations(p)
+    kept = [r for r in existing if str(r.get("id", "")) != target]
+    if len(kept) == len(existing):
+        return False
+    _write_annotations_atomic(kept, p)
+    return True
+
+
+def _extract_replay_step_map(
+    replay_path: Path,
+    encoder: PythonTensorEncoder,
+    harness: Path,
+    model: Optional[Path],
+    gamma: float = 0.995,
+) -> Dict[int, Dict[str, Any]]:
+    """Extract ALL decision samples from a replay indexed by decision step (winner_only=False)."""
+    raw = replay_path.read_bytes()
+    parsed = parse_yrp_bytes(raw, source_name=replay_path.name)
+    fmt = parsed.get("format")
+    step_map: Dict[int, Dict[str, Any]] = {}
+    if fmt == "yrp3d":
+        samples, _ = extract_from_yrp3d_bytes(
+            raw=raw,
+            source_name=replay_path.name,
+            encoder=encoder,
+            gamma=gamma,
+            winner_only=False,
+        )
+        for s in samples:
+            step_map[int(s.get("step_pos", -1))] = s
+        if not step_map and parsed.get("yrp3d_meta", {}).get("has_embedded_yrp") and harness.exists():
+            fb_samples, _ = extract_from_yrp_via_harness(
+                parsed=parsed, harness=harness, model=model, gamma=gamma, winner_only=False, allow_unresolved=True
+            )
+            for i, s in enumerate(fb_samples):
+                step_map[int(s.get("step_pos", i))] = s
+    else:
+        samples, _ = extract_from_yrp_via_harness(
+            parsed=parsed, harness=harness, model=model, gamma=gamma, winner_only=False, allow_unresolved=True
+        )
+        for i, s in enumerate(samples):
+            step_map[int(s.get("step_pos", i))] = s
+    return step_map
+
+
+def rebuild_corrections_shard(
+    jsonl_path: Path = DEFAULT_ANNOTATIONS_JSONL,
+    out_csr_npz: Path = DEFAULT_CORRECTIONS_SHARD,
+    ir_path: Optional[Path] = None,
+    harness: Optional[Path] = None,
+    model: Optional[Path] = None,
+    gamma: float = 0.995,
+) -> Dict[str, Any]:
+    """Rebuild Policy-Only corrections.csr.npz atomically from annotations.jsonl."""
+    p_jsonl = Path(jsonl_path)
+    p_out = Path(out_csr_npz)
+    rows = load_annotations(p_jsonl)
+    updated_at = _utc_now_iso()
+    if not rows:
+        if p_out.exists():
+            try:
+                p_out.unlink()
+            except OSError:
+                pass
+        return {
+            "ok": True,
+            "jsonl_path": str(p_jsonl),
+            "out_npz": str(p_out),
+            "total_annotations": 0,
+            "valid_samples": 0,
+            "skipped": [],
+            "updated_at": updated_at,
+        }
+
+    repo_root = Path(__file__).resolve().parent.parent
+    eff_ir = Path(ir_path) if ir_path else (repo_root / "data" / "card_ir" / "cards_ir.json")
+    eff_harness = Path(harness) if harness else (repo_root / "build" / "headless_harness.exe")
+    eff_model = Path(model) if model else None
+    ir_cache = CardIRCache(eff_ir if eff_ir.is_file() else None)
+    encoder = PythonTensorEncoder(ir_cache)
+
+    replay_cache: Dict[str, Dict[int, Dict[str, Any]]] = {}
+    corr_samples: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+
+    for ann in rows:
+        ann_id = str(ann.get("id", ""))
+        raw_src = str(ann.get("source_replay", "") or "").strip()
+        src_path = Path(raw_src)
+        if not src_path.is_absolute():
+            src_path = (repo_root / src_path)
+        if not src_path.is_file():
+            skipped.append({"id": ann_id, "reason": f"replay_not_found:{raw_src}"})
+            continue
+        cache_key = str(src_path.resolve())
+        if cache_key not in replay_cache:
+            try:
+                replay_cache[cache_key] = _extract_replay_step_map(
+                    src_path, encoder=encoder, harness=eff_harness, model=eff_model, gamma=gamma
+                )
+            except Exception as exc:
+                replay_cache[cache_key] = {}
+                skipped.append({"id": ann_id, "reason": f"replay_parse_error:{exc}"})
+                continue
+
+        step = int(ann.get("step", -1))
+        base_sample = replay_cache[cache_key].get(step)
+        if base_sample is None:
+            skipped.append({"id": ann_id, "reason": f"step_not_found:{step}"})
+            continue
+
+        actions_arr = _normalize_actions(base_sample["actions"])
+        num_actions = int(actions_arr.shape[0])
+        target_idx = int(ann.get("target_action_idx", -1))
+        if target_idx < 0 or target_idx >= num_actions:
+            skipped.append({"id": ann_id, "reason": f"target_action_idx_oob:{target_idx}/{num_actions}"})
+            continue
+
+        # Strict Policy-Only contract: zero gradient to value_head and both aux_heads.
+        corr_samples.append({
+            "match_id": int(base_sample["match_id"]),
+            "player": int(base_sample.get("player", ann.get("player", 0))) & 1,
+            "global": base_sample["global"],
+            "entities": base_sample["entities"],
+            "actions": actions_arr,
+            "history": base_sample["history"],
+            "action_idx": target_idx,
+            "z": 0.0,
+            "policy_mask": 1.0,
+            "val_mask": 0.0,
+            "aux_opp_handtrap": 0.0,
+            "aux_opp_ht_valid": 0.0,
+            "aux_resource_delta": 0.0,
+            "aux_res_valid": 0.0,
+            "is_correction": 1.0,
+            "policy_target": np.zeros((num_actions,), dtype=np.float32),
+        })
+
+    if not corr_samples:
+        if p_out.exists():
+            try:
+                p_out.unlink()
+            except OSError:
+                pass
+        return {
+            "ok": True,
+            "jsonl_path": str(p_jsonl),
+            "out_npz": str(p_out),
+            "total_annotations": len(rows),
+            "valid_samples": 0,
+            "skipped": skipped,
+            "updated_at": updated_at,
+        }
+
+    pack_samples_to_csr_npz(corr_samples, p_out, include_correction_keys=True)
+    return {
+        "ok": True,
+        "jsonl_path": str(p_jsonl),
+        "out_npz": str(p_out),
+        "total_annotations": len(rows),
+        "valid_samples": len(corr_samples),
+        "skipped": skipped,
+        "updated_at": updated_at,
+    }
 
 
 if __name__ == "__main__":

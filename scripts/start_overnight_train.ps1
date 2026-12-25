@@ -49,6 +49,10 @@ param(
     [double]$HumanMixRatio = 0.15,
     [int]$HumanMaxRepeats = 3,
     [double]$HumanAwrBeta = 0.5,
+    [string]$CorrectionShard = "",
+    [double]$CorrectionMixRatio = 0.04,
+    [int]$CorrectionMaxRepeats = 5,
+    [double]$CorrectionLabelSmoothing = 0.05,
     [double]$L1HumanDeckRatio = 0.20,
     [int]$L2MaxReplaysPerGame = 2,
     [double]$L2Temp = 0.45,
@@ -300,6 +304,14 @@ if ($HasHoldout) {
 if ($SeedShardArgs.Count -gt 0) {
     $PyArgs += "--seed-shards"
     $PyArgs += $SeedShardArgs
+}
+if ($CorrectionShard -ne "") {
+    $PyArgs += @(
+        "--correction-shard", (To-ArgPath $CorrectionShard),
+        "--correction-mix-ratio", "$CorrectionMixRatio",
+        "--correction-max-repeats", "$CorrectionMaxRepeats",
+        "--correction-label-smoothing", "$CorrectionLabelSmoothing"
+    )
 }
 if ($LiveLoop) {
     $PyArgs += @(

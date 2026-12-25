@@ -89,6 +89,31 @@ ygo_ai::DecisionType DecisionTypeFromString(const std::string& s) {
     return ygo_ai::DecisionType::IdleCmd;
 }
 
+const char* DecisionTypeToString(ygo_ai::DecisionType t) {
+    switch (t) {
+    case ygo_ai::DecisionType::IdleCmd: return "IdleCmd";
+    case ygo_ai::DecisionType::BattleCmd: return "BattleCmd";
+    case ygo_ai::DecisionType::SelectChain: return "SelectChain";
+    case ygo_ai::DecisionType::SelectEffectYN: return "SelectEffectYN";
+    case ygo_ai::DecisionType::SelectYesNo: return "SelectYesNo";
+    case ygo_ai::DecisionType::SelectOption: return "SelectOption";
+    case ygo_ai::DecisionType::SelectCard: return "SelectCard";
+    case ygo_ai::DecisionType::SelectTribute: return "SelectTribute";
+    case ygo_ai::DecisionType::SelectPosition: return "SelectPosition";
+    case ygo_ai::DecisionType::SelectPlace: return "SelectPlace";
+    case ygo_ai::DecisionType::SelectDisfield: return "SelectDisfield";
+    case ygo_ai::DecisionType::SelectUnselectCard: return "SelectUnselectCard";
+    case ygo_ai::DecisionType::SortCard: return "SortCard";
+    case ygo_ai::DecisionType::SelectSum: return "SelectSum";
+    case ygo_ai::DecisionType::SelectCounter: return "SelectCounter";
+    case ygo_ai::DecisionType::AnnounceRace: return "AnnounceRace";
+    case ygo_ai::DecisionType::AnnounceAttrib: return "AnnounceAttrib";
+    case ygo_ai::DecisionType::AnnounceCard: return "AnnounceCard";
+    case ygo_ai::DecisionType::AnnounceNumber: return "AnnounceNumber";
+    default: return "IdleCmd";
+    }
+}
+
 bool CheckJsonStateFoW(const ygo_ai::FullDuelState& st, std::string* err_out) {
     constexpr uint8_t kLocHand = 0x02U;
     constexpr uint8_t kLocMZone = 0x04U;
@@ -778,23 +803,52 @@ int RunAnalyzeYrpJsonMode(
         raw_responses,
         [&](size_t step_idx, const ygo_ai::DecisionContext& ctx, const ygo_ai::RecordedAction& chosen_rec) {
             const uint8_t p = ctx.player & 1U;
-            const ygo_ai::MoveAdvice adv = advisor.EvaluateAdvice(ctx, 1);
+            const ygo_ai::MoveAdvice adv = advisor.EvaluateAdvice(ctx, 3);
             const double wp = adv.root_win_prob;
             const double delta = has_prev_wp[p] ? (wp - prev_wp[p]) : 0.0;
 
             std::string chosen_label = "raw_response";
             std::string top1_label = "none";
+            int32_t chosen_idx = -1;
             bool matched_top1 = false;
+            nlohmann::json legal_arr = nlohmann::json::array();
+            nlohmann::json top_k_arr = nlohmann::json::array();
             if (!ctx.legal_actions.empty()) {
                 const uint32_t top1_idx = adv.recommended_index < ctx.legal_actions.size() ? adv.recommended_index : 0U;
                 top1_label = FormatActionLabel(ctx.legal_actions[top1_idx]);
                 for (size_t ai = 0; ai < ctx.legal_actions.size(); ++ai) {
-                    if (ResponseMatchesAction(chosen_rec, ctx.legal_actions[ai])) {
-                        chosen_label = FormatActionLabel(ctx.legal_actions[ai]);
+                    const auto& act = ctx.legal_actions[ai];
+                    const std::string lbl = FormatActionLabel(act);
+                    legal_arr.push_back({
+                        {"idx", ai},
+                        {"label", lbl},
+                        {"category", act.category},
+                        {"card_code", act.card_code}
+                    });
+                    if (chosen_idx < 0 && ResponseMatchesAction(chosen_rec, act)) {
+                        chosen_idx = static_cast<int32_t>(ai);
+                        chosen_label = lbl;
                         if (ai == top1_idx) {
                             matched_top1 = true;
                         }
-                        break;
+                    }
+                }
+                for (const auto& tc : adv.top_candidates) {
+                    int32_t tc_idx = -1;
+                    std::string tc_lbl;
+                    for (size_t ai = 0; ai < ctx.legal_actions.size(); ++ai) {
+                        if (ctx.legal_actions[ai].action_id == tc.action_id) {
+                            tc_idx = static_cast<int32_t>(ai);
+                            tc_lbl = FormatActionLabel(ctx.legal_actions[ai]);
+                            break;
+                        }
+                    }
+                    if (tc_idx >= 0) {
+                        top_k_arr.push_back({
+                            {"idx", tc_idx},
+                            {"label", tc_lbl},
+                            {"prob", std::round(tc.prior * 1000000.0) / 1000000.0}
+                        });
                     }
                 }
             }
@@ -804,10 +858,14 @@ int RunAnalyzeYrpJsonMode(
                 {"turn", ctx.state.turn_count},
                 {"phase", ctx.state.phase},
                 {"player", p},
+                {"decision_type", DecisionTypeToString(ctx.type)},
+                {"chosen_action_idx", chosen_idx},
                 {"win_prob", std::round(wp * 1000000.0) / 1000000.0},
                 {"chosen_action", chosen_label},
                 {"top1_action", top1_label},
-                {"delta_win_prob", std::round(delta * 1000000.0) / 1000000.0}
+                {"delta_win_prob", std::round(delta * 1000000.0) / 1000000.0},
+                {"legal_actions", std::move(legal_arr)},
+                {"top_k", std::move(top_k_arr)}
             };
             curve.push_back(entry);
 

@@ -107,6 +107,9 @@ class YgoDataset(Dataset):
         aux_res_valid: np.ndarray | None = None,
         policy_mask: np.ndarray | None = None,
         policy_targets_flat: np.ndarray | None = None,
+        val_mask: np.ndarray | None = None,
+        is_correction: np.ndarray | None = None,
+        sample_weight: np.ndarray | None = None,
     ) -> None:
         self.globals_arr = globals_arr
         self.entities_flat = entities_flat
@@ -158,6 +161,21 @@ class YgoDataset(Dataset):
             if policy_mask is not None
             else np.ones((n_all,), dtype=np.float32)
         )
+        self.val_mask = (
+            np.asarray(val_mask, dtype=np.float32)
+            if val_mask is not None
+            else np.ones((n_all,), dtype=np.float32)
+        )
+        self.is_correction = (
+            np.asarray(is_correction, dtype=np.float32)
+            if is_correction is not None
+            else np.zeros((n_all,), dtype=np.float32)
+        )
+        self.sample_weight = (
+            np.asarray(sample_weight, dtype=np.float32)
+            if sample_weight is not None
+            else np.ones((n_all,), dtype=np.float32)
+        )
         total_actions = int(action_offsets[-1]) if action_offsets.size > 0 else 0
         self.policy_targets_flat = (
             np.asarray(policy_targets_flat, dtype=np.float32)
@@ -190,6 +208,9 @@ class YgoDataset(Dataset):
             "aux_res_valid": float(self.aux_res_valid[idx]),
             "policy_mask": float(self.policy_mask[idx]),
             "policy_target": self.policy_targets_flat[a0:a1],
+            "val_mask": float(self.val_mask[idx]),
+            "is_correction": float(self.is_correction[idx]),
+            "sample_weight": float(self.sample_weight[idx]),
         }
 
 
@@ -219,6 +240,9 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
     aux_rd_v_t = np.zeros((bsz,), dtype=np.float32)
     policy_mask_t = np.ones((bsz,), dtype=np.float32)
     policy_targets_t = np.zeros((bsz, max_a), dtype=np.float32)
+    val_mask_t = np.ones((bsz,), dtype=np.float32)
+    is_correction_t = np.zeros((bsz,), dtype=np.float32)
+    sample_weight_t = np.ones((bsz,), dtype=np.float32)
 
     for i, s in enumerate(batch):
         globals_t[i] = s["global"]
@@ -247,6 +271,9 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
         aux_rd_t[i] = float(s.get("aux_resource_delta", 0.0))
         aux_rd_v_t[i] = float(s.get("aux_res_valid", 0.0))
         policy_mask_t[i] = float(s.get("policy_mask", 1.0))
+        val_mask_t[i] = float(s.get("val_mask", 1.0))
+        is_correction_t[i] = float(s.get("is_correction", 0.0))
+        sample_weight_t[i] = float(s.get("sample_weight", 1.0))
         pt = s.get("policy_target")
         if pt is not None and na > 0:
             pt_arr = np.asarray(pt, dtype=np.float32)
@@ -271,6 +298,9 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
         "aux_res_valid": torch.from_numpy(aux_rd_v_t),
         "policy_mask": torch.from_numpy(policy_mask_t),
         "policy_targets": torch.from_numpy(policy_targets_t),
+        "val_mask": torch.from_numpy(val_mask_t),
+        "is_correction": torch.from_numpy(is_correction_t),
+        "sample_weight": torch.from_numpy(sample_weight_t),
     }
 
 
@@ -745,6 +775,11 @@ def _load_csr_file(path: Path) -> Tuple[dict, dict]:
         csr["policy_mask"] = np.ones((n,), dtype=np.float32)
     if "policy_targets" not in csr:
         csr["policy_targets"] = np.zeros((total_actions,), dtype=np.float32)
+    # M17: optional Policy-Only correction flags (legacy shards default to val_mask=1, is_correction=0)
+    if "val_mask" not in csr:
+        csr["val_mask"] = np.ones((n,), dtype=np.float32)
+    if "is_correction" not in csr:
+        csr["is_correction"] = np.zeros((n,), dtype=np.float32)
     stats = _validate_and_summarize_csr(
         csr,
         str(path),
@@ -773,6 +808,8 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
     aux_rd_v_parts: List[np.ndarray] = []
     pol_mask_parts: List[np.ndarray] = []
     pol_tgt_parts: List[np.ndarray] = []
+    val_mask_parts: List[np.ndarray] = []
+    is_corr_parts: List[np.ndarray] = []
 
     e_base = 0
     a_base = 0
@@ -814,6 +851,8 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
         aux_rd_v_parts.append(np.asarray(csr["aux_res_valid"], dtype=np.float32))
         pol_mask_parts.append(np.asarray(csr["policy_mask"], dtype=np.float32))
         pol_tgt_parts.append(np.asarray(csr["policy_targets"], dtype=np.float32))
+        val_mask_parts.append(np.asarray(csr.get("val_mask", np.ones((int(csr["z"].shape[0]),), dtype=np.float32)), dtype=np.float32))
+        is_corr_parts.append(np.asarray(csr.get("is_correction", np.zeros((int(csr["z"].shape[0]),), dtype=np.float32)), dtype=np.float32))
 
         # Remap match_id per shard to guarantee zero cross-shard collisions
         raw_mids = np.asarray(csr["match_id"], dtype=np.uint64)
@@ -848,6 +887,8 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
         "aux_res_valid": np.concatenate(aux_rd_v_parts, axis=0),
         "policy_mask": np.concatenate(pol_mask_parts, axis=0),
         "policy_targets": np.concatenate(pol_tgt_parts, axis=0) if a_base > 0 else np.zeros((0,), dtype=np.float32),
+        "val_mask": np.concatenate(val_mask_parts, axis=0),
+        "is_correction": np.concatenate(is_corr_parts, axis=0),
     }
 
     raw_total = int(merged["z"].shape[0])
@@ -874,6 +915,8 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
             "aux_res_valid": merged["aux_res_valid"][start:],
             "policy_mask": merged["policy_mask"][start:],
             "policy_targets": merged["policy_targets"][a_start:],
+            "val_mask": merged["val_mask"][start:],
+            "is_correction": merged["is_correction"][start:],
         }
         truncated = True
 
@@ -1135,6 +1178,8 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
             "aux_res_valid": np.zeros((0,), dtype=np.float32),
             "policy_mask": np.zeros((0,), dtype=np.float32),
             "policy_targets": np.zeros((0,), dtype=np.float32),
+            "val_mask": np.zeros((0,), dtype=np.float32),
+            "is_correction": np.zeros((0,), dtype=np.float32),
         }
     eo = csr["entity_offsets"]
     ao = csr["action_offsets"]
@@ -1191,6 +1236,8 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
         "aux_res_valid": np.asarray(csr["aux_res_valid"][idx_arr], dtype=np.float32) if "aux_res_valid" in csr else np.zeros((n,), dtype=np.float32),
         "policy_mask": np.asarray(csr["policy_mask"][idx_arr], dtype=np.float32) if "policy_mask" in csr else np.ones((n,), dtype=np.float32),
         "policy_targets": np.concatenate(pt_parts, axis=0).astype(np.float32) if pt_parts else np.zeros((0,), dtype=np.float32),
+        "val_mask": np.asarray(csr["val_mask"][idx_arr], dtype=np.float32) if "val_mask" in csr else np.ones((n,), dtype=np.float32),
+        "is_correction": np.asarray(csr["is_correction"][idx_arr], dtype=np.float32) if "is_correction" in csr else np.zeros((n,), dtype=np.float32),
     }
 
 
@@ -1227,12 +1274,152 @@ def _merge_train_csr_with_human(
         "aux_res_valid": np.concatenate([sp_sub["aux_res_valid"], hu_sub["aux_res_valid"]], axis=0),
         "policy_mask": np.concatenate([sp_sub["policy_mask"], hu_sub["policy_mask"]], axis=0),
         "policy_targets": np.concatenate([sp_sub["policy_targets"], hu_sub["policy_targets"]], axis=0),
+        "val_mask": np.concatenate([sp_sub["val_mask"], hu_sub["val_mask"]], axis=0),
+        "is_correction": np.concatenate([sp_sub["is_correction"], hu_sub["is_correction"]], axis=0),
     }
     is_human = np.zeros((sp_n + hu_n,), dtype=bool)
     if hu_n > 0:
         is_human[sp_n:] = True
     train_indices = np.arange(sp_n + hu_n, dtype=np.int64)
     return merged, train_indices, is_human
+
+
+def select_correction_sample_indices(
+    n_base: int,
+    n_corr_total: int,
+    mix_ratio: float = 0.04,
+    max_repeats: int = 5,
+    seed: int = 20261701,
+) -> Tuple[np.ndarray, dict]:
+    """Select correction sample indices under hard ratio cap and per-sample repeat cap."""
+    eff_ratio = max(0.0, min(0.5, float(mix_ratio)))
+    eff_max_rep = max(0, int(max_repeats))
+    if n_base <= 0 or n_corr_total <= 0 or eff_ratio <= 0.0 or eff_max_rep <= 0:
+        return np.zeros((0,), dtype=np.int64), {
+            "corr_loaded": int(n_corr_total),
+            "corr_effective": 0,
+            "mix_ratio_cap": eff_ratio,
+            "max_sample_repeats": eff_max_rep,
+        }
+    cap_by_ratio = int(math.floor(float(n_base) * eff_ratio / max(1e-6, 1.0 - eff_ratio)))
+    cap_by_repeat = int(n_corr_total) * eff_max_rep
+    n_eff = max(0, min(cap_by_ratio, cap_by_repeat))
+    if n_eff == 0:
+        return np.zeros((0,), dtype=np.int64), {
+            "corr_loaded": int(n_corr_total),
+            "corr_effective": 0,
+            "mix_ratio_cap": eff_ratio,
+            "max_sample_repeats": eff_max_rep,
+        }
+    rng = np.random.default_rng(int(seed))
+    full_reps = n_eff // n_corr_total
+    rem = n_eff % n_corr_total
+    chunks = [np.arange(n_corr_total, dtype=np.int64) for _ in range(full_reps)]
+    if rem > 0:
+        perm = rng.permutation(n_corr_total).astype(np.int64)
+        chunks.append(perm[:rem])
+    sel = np.concatenate(chunks, axis=0)
+    return sel, {
+        "corr_loaded": int(n_corr_total),
+        "corr_effective": int(sel.shape[0]),
+        "mix_ratio_cap": eff_ratio,
+        "max_sample_repeats": eff_max_rep,
+    }
+
+
+def compute_correction_mastery_weights(
+    model: nn.Module,
+    corr_csr: dict,
+    device: torch.device,
+    batch_size: int = 64,
+    floor_w: float = 0.05,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute P(X) = P_model(target_action_idx | X) and dynamic weight clip((1-P(X))/0.5, 0.05, 1.0)."""
+    n_corr = int(corr_csr["z"].shape[0])
+    if n_corr == 0:
+        return np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    was_training = model.training
+    model.eval()
+    ds = YgoDataset(
+        corr_csr["globals"], corr_csr["entities"], corr_csr["entity_offsets"],
+        corr_csr["actions"], corr_csr["action_offsets"], corr_csr["action_idx"],
+        corr_csr["z"], corr_csr["match_id"], np.arange(n_corr, dtype=np.int64),
+        corr_csr.get("histories"), corr_csr.get("history_offsets"),
+        val_mask=corr_csr.get("val_mask"),
+        is_correction=corr_csr.get("is_correction"),
+    )
+    loader = DataLoader(ds, batch_size=max(1, int(batch_size)), shuffle=False, collate_fn=collate_batch)
+    px_parts: List[np.ndarray] = []
+    with torch.no_grad():
+        for batch in loader:
+            g = batch["global"].to(device)
+            e = batch["entities"].to(device)
+            em = batch["entity_mask"].to(device)
+            a = batch["actions"].to(device)
+            am = batch["action_mask"].to(device)
+            ta = batch["target_action"].to(device)
+            if getattr(model, "use_history", False):
+                h = batch["history"].to(device)
+                hm = batch["history_mask"].to(device)
+                logits, _ = model(g, e, em, a, am, h, hm)
+            else:
+                logits, _ = model(g, e, em, a, am)
+            logits_f = logits.float().masked_fill(~am, -1e9)
+            probs = F.softmax(logits_f, dim=-1)
+            px_b = probs.gather(1, ta.clamp(0, probs.shape[-1] - 1).unsqueeze(1)).squeeze(1)
+            px_parts.append(px_b.cpu().numpy().astype(np.float32))
+    if was_training:
+        model.train()
+    px = np.concatenate(px_parts, axis=0) if px_parts else np.zeros((0,), dtype=np.float32)
+    px = np.nan_to_num(px, nan=0.0, posinf=1.0, neginf=0.0)
+    w = np.clip((1.0 - px) / 0.5, float(floor_w), 1.0).astype(np.float32)
+    return px, w
+
+
+def _merge_train_csr_with_corrections(
+    base_csr: dict,
+    base_indices: np.ndarray,
+    base_is_human: np.ndarray,
+    corr_csr: dict,
+    corr_sel_idx: np.ndarray,
+    corr_sel_weights: np.ndarray,
+) -> Tuple[dict, np.ndarray, np.ndarray, np.ndarray]:
+    b_sub = _gather_csr_by_indices(base_csr, base_indices)
+    c_sub = _gather_csr_by_indices(corr_csr, corr_sel_idx)
+    e_base = int(b_sub["entities"].shape[0])
+    a_base = int(b_sub["actions"].shape[0])
+    h_base = int(b_sub["histories"].shape[0])
+    b_n = int(b_sub["z"].shape[0])
+    c_n = int(c_sub["z"].shape[0])
+    mid_offset = np.uint64(int(np.max(b_sub["match_id"])) + 1) if b_n > 0 else np.uint64(1)
+
+    merged = {
+        "globals": np.concatenate([b_sub["globals"], c_sub["globals"]], axis=0),
+        "entities": np.concatenate([b_sub["entities"], c_sub["entities"]], axis=0),
+        "entity_offsets": np.concatenate([b_sub["entity_offsets"], c_sub["entity_offsets"][1:] + e_base], axis=0),
+        "actions": np.concatenate([b_sub["actions"], c_sub["actions"]], axis=0),
+        "action_offsets": np.concatenate([b_sub["action_offsets"], c_sub["action_offsets"][1:] + a_base], axis=0),
+        "histories": np.concatenate([b_sub["histories"], c_sub["histories"]], axis=0),
+        "history_offsets": np.concatenate([b_sub["history_offsets"], c_sub["history_offsets"][1:] + h_base], axis=0),
+        "action_idx": np.concatenate([b_sub["action_idx"], c_sub["action_idx"]], axis=0),
+        "z": np.concatenate([b_sub["z"], np.zeros((c_n,), dtype=np.float32)], axis=0),
+        "match_id": np.concatenate([b_sub["match_id"], c_sub["match_id"] + mid_offset], axis=0),
+        "aux_opp_handtrap": np.concatenate([b_sub["aux_opp_handtrap"], np.zeros((c_n,), dtype=np.float32)], axis=0),
+        "aux_opp_ht_valid": np.concatenate([b_sub["aux_opp_ht_valid"], np.zeros((c_n,), dtype=np.float32)], axis=0),
+        "aux_resource_delta": np.concatenate([b_sub["aux_resource_delta"], np.zeros((c_n,), dtype=np.float32)], axis=0),
+        "aux_res_valid": np.concatenate([b_sub["aux_res_valid"], np.zeros((c_n,), dtype=np.float32)], axis=0),
+        "policy_mask": np.concatenate([b_sub["policy_mask"], np.ones((c_n,), dtype=np.float32)], axis=0),
+        "policy_targets": np.concatenate([b_sub["policy_targets"], np.zeros((int(c_sub["actions"].shape[0]),), dtype=np.float32)], axis=0),
+        "val_mask": np.concatenate([b_sub["val_mask"], np.zeros((c_n,), dtype=np.float32)], axis=0),
+        "is_correction": np.concatenate([b_sub["is_correction"], np.ones((c_n,), dtype=np.float32)], axis=0),
+    }
+    is_human_out = np.zeros((b_n + c_n,), dtype=bool)
+    if base_is_human is not None and base_is_human.shape[0] == b_n:
+        is_human_out[:b_n] = base_is_human
+    sample_weight_out = np.ones((b_n + c_n,), dtype=np.float32)
+    if c_n > 0:
+        sample_weight_out[b_n:] = np.asarray(corr_sel_weights, dtype=np.float32)
+    return merged, np.arange(b_n + c_n, dtype=np.int64), is_human_out, sample_weight_out
 
 
 def compute_losses(
@@ -1255,6 +1442,11 @@ def compute_losses(
     aux_loss_weight: float = 0.0,
     policy_mask: torch.Tensor | None = None,
     target_policy_probs: torch.Tensor | None = None,
+    val_mask: torch.Tensor | None = None,
+    is_correction: torch.Tensor | None = None,
+    action_mask: torch.Tensor | None = None,
+    sample_weight: torch.Tensor | None = None,
+    correction_label_smoothing: float = 0.05,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     pol_valid = action_counts > 1
     if policy_mask is not None:
@@ -1275,6 +1467,33 @@ def compute_losses(
                 ce = hard_ce
         else:
             ce = hard_ce
+
+        # M17: legal-action-only label smoothing for correction samples (zero probability mass on padding).
+        ic_v = None
+        if is_correction is not None:
+            ic_v = is_correction[pol_valid].to(device=logits_v.device) > 0.5
+            if ic_v.any():
+                eps = max(0.0, min(0.5, float(correction_label_smoothing)))
+                if eps > 0.0:
+                    if action_mask is not None:
+                        av_v = (action_mask[pol_valid].to(device=logits_v.device) > 0.5).to(dtype=logits_v.dtype)
+                    else:
+                        ac_v = action_counts[pol_valid].to(device=logits_v.device)
+                        pos = torch.arange(logits_v.shape[-1], device=logits_v.device).unsqueeze(0)
+                        av_v = (pos < ac_v.unsqueeze(1)).to(dtype=logits_v.dtype)
+                    valid_cnt = av_v.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                    oh = F.one_hot(ta_v.clamp(0, logits_v.shape[-1] - 1), num_classes=logits_v.shape[-1]).to(dtype=logits_v.dtype)
+                    smooth_pi = ((1.0 - eps) * oh + eps * (av_v / valid_cnt)) * av_v
+                    lp_c = F.log_softmax(logits_v, dim=-1)
+                    safe_lp_c = torch.where(
+                        (av_v > 0.5) & torch.isfinite(lp_c),
+                        lp_c,
+                        torch.zeros_like(lp_c),
+                    )
+                    corr_ce = -(smooth_pi * safe_lp_c).sum(dim=-1)
+                    ce = torch.where(ic_v, corr_ce, ce)
+                else:
+                    ce = torch.where(ic_v, hard_ce, ce)
 
         tz_m = target_z[pol_valid]
         v_det = value[pol_valid].detach()
@@ -1299,10 +1518,24 @@ def compute_losses(
         else:
             w = w_sp
 
+        # M17: override weight with champion mastery P(X) dynamic weight for correction samples.
+        if ic_v is not None and ic_v.any() and sample_weight is not None:
+            sw_v = sample_weight[pol_valid].to(dtype=w.dtype, device=w.device).clamp_min(0.0)
+            w = torch.where(ic_v, sw_v, w)
+
         policy_loss = (ce * w).sum() / pol_valid.sum().to(dtype=ce.dtype).clamp_min(1.0)
     else:
         policy_loss = logits.sum() * 0.0
-    value_loss = F.mse_loss(value, target_z)
+
+    if val_mask is not None:
+        vm = val_mask.to(dtype=value.dtype, device=value.device).clamp(0.0, 1.0)
+        vm_sum = vm.sum()
+        if vm_sum > 0.0:
+            value_loss = (((value - target_z) ** 2) * vm).sum() / vm_sum.clamp_min(1.0)
+        else:
+            value_loss = value.sum() * 0.0
+    else:
+        value_loss = F.mse_loss(value, target_z)
 
     # Optional training-only auxiliary losses (strictly zero reward shaping on RL target z)
     aux_loss = logits.new_tensor(0.0)
@@ -2003,6 +2236,10 @@ def main() -> int:
     parser.add_argument("--human-max-repeats", type=int, default=3, help="Max repeats per human sample per iteration")
     parser.add_argument("--human-awr-beta", type=float, default=0.5, help="AWR temperature beta for human policy loss")
     parser.add_argument("--human-awr-clip", type=str, default="0.05,4.0", help="AWR weight clip bounds 'min,max'")
+    parser.add_argument("--correction-shard", type=str, default="", help="Optional Policy-Only corrections.csr.npz path")
+    parser.add_argument("--correction-mix-ratio", type=float, default=0.04, help="Hard max ratio of correction samples per iter")
+    parser.add_argument("--correction-max-repeats", type=int, default=5, help="Hard max repeats per correction sample per iter")
+    parser.add_argument("--correction-label-smoothing", type=float, default=0.05, help="Legal-action-only label smoothing eps for corrections")
     parser.add_argument("--aux-loss-weight", type=float, default=0.15, help="Weight for training-only auxiliary heads (0=off)")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--cpu", action="store_true")
@@ -2276,6 +2513,63 @@ def main() -> int:
     if use_cuda:
         torch.cuda.reset_peak_memory_stats(device)
 
+    # M17: Merge Policy-Only correction shard with triple guardrails & champion P(X) mastery gating.
+    corr_stats: dict = {"enabled": False, "corr_loaded": 0, "corr_effective": 0, "corr_avg_px": 0.0, "corr_avg_w": 0.0}
+    train_sample_weight: np.ndarray | None = None
+    if args.correction_shard and args.correction_mix_ratio > 0.0 and args.correction_max_repeats > 0:
+        c_path = Path(args.correction_shard)
+        if c_path.is_file():
+            try:
+                corr_csr, _ = _load_csr_file(c_path)
+                n_corr_total = int(corr_csr["z"].shape[0])
+                c_sel, c_sel_st = select_correction_sample_indices(
+                    n_base=int(train_ds_indices.size),
+                    n_corr_total=n_corr_total,
+                    mix_ratio=args.correction_mix_ratio,
+                    max_repeats=args.correction_max_repeats,
+                    seed=args.seed + 17003,
+                )
+                corr_stats.update(c_sel_st)
+                if c_sel.size > 0:
+                    px_all, w_all = compute_correction_mastery_weights(
+                        model, corr_csr, device=device, batch_size=min(64, max(1, args.batch_size)), floor_w=0.05
+                    )
+                    sel_w = w_all[c_sel]
+                    sel_px = px_all[c_sel]
+                    train_csr, train_ds_indices, train_is_human, train_sample_weight = _merge_train_csr_with_corrections(
+                        train_csr, train_ds_indices, train_is_human, corr_csr, c_sel, sel_w
+                    )
+                    corr_stats["enabled"] = True
+                    corr_stats["corr_avg_px"] = round(float(sel_px.mean()), 4)
+                    corr_stats["corr_avg_w"] = round(float(sel_w.mean()), 4)
+                    train_ds = YgoDataset(
+                        train_csr["globals"], train_csr["entities"], train_csr["entity_offsets"],
+                        train_csr["actions"], train_csr["action_offsets"], train_csr["action_idx"],
+                        train_csr["z"], train_csr["match_id"], train_ds_indices,
+                        train_csr["histories"], train_csr["history_offsets"],
+                        is_human=train_is_human,
+                        aux_opp_handtrap=train_csr.get("aux_opp_handtrap"),
+                        aux_opp_ht_valid=train_csr.get("aux_opp_ht_valid"),
+                        aux_resource_delta=train_csr.get("aux_resource_delta"),
+                        aux_res_valid=train_csr.get("aux_res_valid"),
+                        policy_mask=train_csr.get("policy_mask"),
+                        policy_targets_flat=train_csr.get("policy_targets"),
+                        val_mask=train_csr.get("val_mask"),
+                        is_correction=train_csr.get("is_correction"),
+                        sample_weight=train_sample_weight,
+                    )
+                    train_loader = DataLoader(train_ds, shuffle=True, **loader_common)
+                print(
+                    f"[correction-mix] corr_loaded={corr_stats['corr_loaded']} "
+                    f"corr_effective={corr_stats['corr_effective']} "
+                    f"corr_avg_px={corr_stats['corr_avg_px']:.4f} "
+                    f"corr_avg_w={corr_stats['corr_avg_w']:.4f} "
+                    f"enabled={corr_stats['enabled']}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[correction-mix] WARNING: skipped {c_path}: {exc}", flush=True)
+
     t_start = time.monotonic()
     aborted_reason = ""
 
@@ -2342,6 +2636,11 @@ def main() -> int:
                     aux_loss_weight=args.aux_loss_weight if use_aux_train else 0.0,
                     policy_mask=pm,
                     target_policy_probs=tp,
+                    val_mask=batch["val_mask"].to(device, non_blocking=True),
+                    is_correction=batch["is_correction"].to(device, non_blocking=True),
+                    action_mask=am,
+                    sample_weight=batch["sample_weight"].to(device, non_blocking=True),
+                    correction_label_smoothing=args.correction_label_smoothing,
                 )
 
             # Single host-device sync to inspect all scalar losses
