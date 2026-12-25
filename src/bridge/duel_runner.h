@@ -1,5 +1,6 @@
 #pragma once
 
+#include "belief/belief_engine.h"
 #include "bridge/decision_agent.h"
 
 #include <cstdint>
@@ -11,6 +12,7 @@
 namespace ygo_ai {
 
 class CardIRDatabase;
+class IPolicyValueEvaluator;
 
 using DecisionCallback = std::function<void(const DecisionContext&, uint32_t)>;
 using ReplayDecisionCallback = std::function<void(size_t step_idx, const DecisionContext& ctx, const RecordedAction& chosen_rec)>;
@@ -159,5 +161,63 @@ private:
     DuelConfig config_;
     intptr_t pduel_ = 0;
 };
+
+struct ShadowSnapshotSpec {
+    DecisionType decision_type = DecisionType::IdleCmd;
+    uint8_t player = 0;
+    uint32_t turn_summon_count = 0;
+    FullDuelState state;
+    std::vector<PublicHistoryEvent> public_history;
+    std::vector<LegalAction> legal_actions;
+    std::vector<uint32_t> opp_revealed_codes;
+    BeliefSnapshot belief;
+    bool has_belief = false;
+    std::string cdb_path = "assets/cards.cdb";
+    std::string script_dir = "third_party/ygopro-scripts";
+    std::string extra_script_dir;
+    uint32_t shadow_k = 3;
+    double shadow_max_ms = 200.0;
+    uint32_t lookahead_steps = 2;
+    uint32_t quiescent_extra_steps = 2;
+    std::string root_search_mode = "puct"; // "puct" or "gumbel"
+    float c_puct = 1.25f;
+    float gumbel_c_visit = 50.0f;
+    float gumbel_c_scale = 1.0f;
+    uint32_t gumbel_max_considered = 8;
+    uint32_t seed = 42;
+};
+
+struct ShadowLookaheadCandidate {
+    uint32_t auth_action_index = 0;
+    uint32_t auth_action_id = 0;
+    uint32_t shadow_action_index = 0;
+    double prior = 0.0;
+    double q_value = 0.5;
+    uint32_t visits = 0;
+};
+
+struct ShadowLookaheadResult {
+    bool shadow_used = false;
+    uint32_t shadow_k = 0;
+    uint32_t shadow_worlds_run = 0;
+    uint32_t shadow_intersect_count = 0;
+    double shadow_ms = 0.0;
+    std::string fallback_reason;
+    uint32_t recommended_auth_index = 0;
+    uint32_t recommended_action_id = 0;
+    float root_value = 0.0f;
+    double root_win_prob = 0.5;
+    std::vector<ShadowLookaheadCandidate> candidates;
+    std::vector<double> auth_q_values;
+    std::vector<uint32_t> auth_visits;
+};
+
+ShadowLookaheadResult EvaluateShadowLookahead(
+    const ShadowSnapshotSpec& spec,
+    const IPolicyValueEvaluator* evaluator,
+    const CardIRDatabase* ir_db,
+    const std::vector<float>* root_logits_opt = nullptr,
+    float root_value_opt = 0.0f,
+    bool has_root_eval = false);
 
 } // namespace ygo_ai

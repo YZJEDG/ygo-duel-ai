@@ -228,6 +228,8 @@ PERSONA_PRESETS: Dict[str, Dict[str, Any]] = {
         "agent_mode": "onnx_pv",
         "search_budget": 0,
         "search_max_ms": 0.0,
+        "shadow_lookahead": False,
+        "shadow_max_ms": 0.0,
         "temperature": 0.0,
         "max_prob_drop": 0.0,
         "min_delay_s": 0.0,
@@ -241,6 +243,8 @@ PERSONA_PRESETS: Dict[str, Dict[str, Any]] = {
         "agent_mode": "onnx_pv",
         "search_budget": 0,
         "search_max_ms": 0.0,
+        "shadow_lookahead": False,
+        "shadow_max_ms": 0.0,
         "temperature": 0.55,
         "max_prob_drop": 0.08,
         "min_delay_s": 0.3,
@@ -254,6 +258,8 @@ PERSONA_PRESETS: Dict[str, Dict[str, Any]] = {
         "agent_mode": "neural_search",
         "search_budget": 8,
         "search_max_ms": 40.0,
+        "shadow_lookahead": False,
+        "shadow_max_ms": 0.0,
         "temperature": 0.25,
         "max_prob_drop": 0.03,
         "min_delay_s": 0.3,
@@ -263,10 +269,12 @@ PERSONA_PRESETS: Dict[str, Dict[str, Any]] = {
         "key": "serious",
         "label": "认真 (高强对局)",
         "short_label": "认真",
-        "description": "NeuralSearch(budget=24, 150ms) 贪心读牌，思考 0.3-3.5s",
+        "description": "NeuralSearch(budget=24, 150ms) + 影子前瞻(200ms) 贪心读牌，思考 0.3-3.5s",
         "agent_mode": "neural_search",
         "search_budget": 24,
         "search_max_ms": 150.0,
+        "shadow_lookahead": True,
+        "shadow_max_ms": 200.0,
         "temperature": 0.0,
         "max_prob_drop": 0.0,
         "min_delay_s": 0.3,
@@ -276,10 +284,12 @@ PERSONA_PRESETS: Dict[str, Dict[str, Any]] = {
         "key": "tryhard",
         "label": "全力 (深度搜索)",
         "short_label": "全力",
-        "description": "NeuralSearch(budget=48, 400ms) 贪心深算，思考 0.4-4.0s",
+        "description": "NeuralSearch(budget=48, 400ms) + 影子前瞻(400ms) 贪心深算，思考 0.4-4.0s",
         "agent_mode": "neural_search",
         "search_budget": 48,
         "search_max_ms": 400.0,
+        "shadow_lookahead": True,
+        "shadow_max_ms": 400.0,
         "temperature": 0.0,
         "max_prob_drop": 0.0,
         "min_delay_s": 0.4,
@@ -296,6 +306,8 @@ def resolve_persona_config(
     search_budget: Optional[int] = None,
     search_max_ms: Optional[float] = None,
     no_human_delay: bool = False,
+    shadow_lookahead: Optional[bool] = None,
+    shadow_max_ms: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build effective persona config dict by merging preset with optional CLI overrides."""
     key = (persona or "instant").strip().lower()
@@ -308,6 +320,15 @@ def resolve_persona_config(
         cfg["search_budget"] = max(0, int(search_budget))
     if search_max_ms is not None:
         cfg["search_max_ms"] = max(0.0, float(search_max_ms))
+    if shadow_lookahead is not None:
+        cfg["shadow_lookahead"] = bool(shadow_lookahead)
+    if shadow_max_ms is not None:
+        cfg["shadow_max_ms"] = float(shadow_max_ms)
+    if bool(cfg.get("shadow_lookahead", False)):
+        ms = float(cfg.get("shadow_max_ms", 200.0) or 200.0)
+        cfg["shadow_max_ms"] = min(500.0, max(50.0, ms))
+    else:
+        cfg["shadow_max_ms"] = 0.0
     if no_human_delay:
         cfg["min_delay_s"] = 0.0
         cfg["max_delay_s"] = 0.0
@@ -989,6 +1010,29 @@ class FoWBoardState:
 
     def export_state_json(self) -> Dict[str, Any]:
         opp = 1 - self.perspective_player
+        revealed: set[int] = set()
+        for c in self.zones.values():
+            if (int(c.get("controller", -1)) & 1) != opp:
+                continue
+            if c.get("is_masked", False):
+                continue
+            if self._is_hidden(opp, int(c.get("location", 0)), int(c.get("position", 0))):
+                continue
+            code = int(c.get("code", 0)) & 0x7FFFFFFF
+            if code > 0:
+                revealed.add(code)
+        for ev in self.public_history:
+            if (int(ev.get("actor", -1)) & 1) != opp:
+                continue
+            if int(ev.get("event_kind", 4)) == 4:
+                continue
+            code = int(ev.get("card_code", 0)) & 0x7FFFFFFF
+            if code > 0:
+                revealed.add(code)
+        for code in self.used_hopt_codes[opp]:
+            clean = int(code) & 0x7FFFFFFF
+            if clean > 0:
+                revealed.add(clean)
         return {
             "perspective_player": self.perspective_player,
             "turn_player": self.turn_player,
@@ -998,6 +1042,7 @@ class FoWBoardState:
             "my_deck_multiset": list(self.my_deck_multiset),
             "my_deck_sorted": True,
             "opp_deck_count": int(self.deck_counts[opp]),
+            "opp_revealed_codes": sorted(revealed),
             "field_cards": list(self.zones.values()),
             "current_chain": list(self.current_chain),
             "active_locks": [],
@@ -2171,6 +2216,9 @@ class HarnessAdvisor:
         agent_mode: str = "onnx_pv",
         search_budget: int = 12,
         search_max_ms: float = 60.0,
+        shadow_lookahead: bool = False,
+        shadow_k: int = 3,
+        shadow_max_ms: float = 200.0,
         live_serve_dir: str = "data/selfplay/m11_local/tmp",
         serve_state_path: str = "data/replays/live_serve_state.json",
     ) -> None:
@@ -2183,6 +2231,9 @@ class HarnessAdvisor:
         self.agent_mode = agent_mode if agent_mode in ("onnx_pv", "neural_search") else "onnx_pv"
         self.search_budget = max(0, int(search_budget))
         self.search_max_ms = max(0.0, float(search_max_ms))
+        self.shadow_lookahead = bool(shadow_lookahead)
+        self.shadow_k = max(1, min(16, int(shadow_k)))
+        self.shadow_max_ms = min(500.0, max(50.0, float(shadow_max_ms or 200.0)))
         self.live_serve_dir = Path(live_serve_dir) if live_serve_dir else Path("data/selfplay/m11_local/tmp")
         self.serve_state_path = Path(serve_state_path) if serve_state_path else None
         self._active_model_sig: Optional[Tuple[int, int, str]] = None
@@ -2315,6 +2366,12 @@ class HarnessAdvisor:
                 cmd += ["--search-budget", str(self.search_budget)]
             if self.search_max_ms > 0.0:
                 cmd += ["--search-max-ms", f"{self.search_max_ms:g}"]
+        if self.shadow_lookahead:
+            cmd += [
+                "--shadow-lookahead",
+                "--shadow-k", str(self.shadow_k),
+                "--shadow-max-ms", f"{self.shadow_max_ms:g}",
+            ]
         if self.cdb_path:
             cmd += ["--cdb", self.cdb_path]
         if self.extra_script_dir:
@@ -2699,6 +2756,8 @@ def run_bridge_client(
     search_budget: Optional[int] = None,
     search_max_ms: Optional[float] = None,
     no_human_delay: bool = False,
+    shadow_lookahead: Optional[bool] = None,
+    shadow_max_ms: Optional[float] = None,
 ) -> Dict[str, Any]:
     if mode not in ("auto", "copilot"):
         raise ValueError(f"Unsupported mode: {mode}")
@@ -2719,6 +2778,8 @@ def run_bridge_client(
         search_budget=search_budget,
         search_max_ms=search_max_ms,
         no_human_delay=no_human_delay,
+        shadow_lookahead=shadow_lookahead,
+        shadow_max_ms=shadow_max_ms,
     )
 
     active_mode = mode
@@ -2732,6 +2793,9 @@ def run_bridge_client(
         agent_mode=str(persona_cfg["agent_mode"]),
         search_budget=int(persona_cfg["search_budget"]),
         search_max_ms=float(persona_cfg["search_max_ms"]),
+        shadow_lookahead=bool(persona_cfg.get("shadow_lookahead", False)),
+        shadow_k=3,
+        shadow_max_ms=float(persona_cfg.get("shadow_max_ms", 200.0) or 200.0),
     )
     init_reload = advisor.maybe_reload_model()
     card_names = load_card_names(eff_cdb)
@@ -2841,6 +2905,11 @@ def run_bridge_client(
         "agent_mode": persona_cfg["agent_mode"],
         "search_budget": int(persona_cfg["search_budget"]),
         "search_max_ms": float(persona_cfg["search_max_ms"]),
+        "shadow_lookahead": bool(persona_cfg.get("shadow_lookahead", False)),
+        "shadow_max_ms": float(persona_cfg.get("shadow_max_ms", 0.0)),
+        "shadow_used_count": 0,
+        "shadow_fallback_count": 0,
+        "last_shadow": {},
         "no_human_delay": bool(no_human_delay),
         "persona_sampled_count": 0,
         "last_think_delay_s": 0.0,
@@ -3289,6 +3358,19 @@ def run_bridge_client(
                             if advice.get("battle_guard_veto"):
                                 status["battle_guard_vetoes"] += 1
                                 _note_event(f"battle_guard_veto: {advice['battle_guard_veto']}")
+                            telem = advice.get("telemetry") if isinstance(advice.get("telemetry"), dict) else {}
+                            shadow_log = {
+                                "shadow_used": bool(telem.get("shadow_used", False)),
+                                "shadow_intersect_count": int(telem.get("shadow_intersect_count", 0) or 0),
+                                "shadow_ms": float(telem.get("shadow_ms", 0.0) or 0.0),
+                                "shadow_fallback_reason": str(telem.get("shadow_fallback_reason", "") or ""),
+                            }
+                            if advisor.shadow_lookahead and decision.get("decision_type") in ("IdleCmd", "BattleCmd"):
+                                if shadow_log["shadow_used"]:
+                                    status["shadow_used_count"] += 1
+                                elif shadow_log["shadow_fallback_reason"]:
+                                    status["shadow_fallback_count"] += 1
+                                status["last_shadow"] = shadow_log
                             rec_id = int(advice.get("recommended_action_id", 0))
                             advice_record = {
                                 "ts": round(time.time(), 3),
@@ -3298,6 +3380,7 @@ def run_bridge_client(
                                 "player": decision.get("player"),
                                 "perspective_player": board.perspective_player,
                                 "lp": list(board.lp),
+                                "shadow": shadow_log,
                                 "advice": advice,
                             }
                             status["advice_count"] += 1
@@ -3582,6 +3665,18 @@ def _unit_test_msg_parsers() -> Dict[str, Any]:
     assert st_dk.my_deck_multiset == [1000, 2000, 3000]
     exported = st_dk.export_state_json()
     assert exported["my_deck_multiset"] == [1000, 2000, 3000] and exported["my_deck_sorted"] is True
+    assert "opp_revealed_codes" in exported and isinstance(exported["opp_revealed_codes"], list)
+    # FoW check on opp_revealed_codes: hidden opponent hand must NOT appear, public opp grave/HOPT/history MUST appear
+    st_fow = FoWBoardState(0)
+    st_fow.set_card(1, LOCATION_HAND, 0, POS_FACEDOWN_DEFENSE, 14558127)
+    st_fow.set_card(1, LOCATION_GRAVE, 0, POS_FACEUP_ATTACK, 23434538)
+    st_fow.record_used_hopt(1, 10045474)
+    st_fow.push_history(1, 0, 24224830, 1)
+    st_fow.push_history(1, 4, 65681983, 0)  # set/facedown MUST stay masked out
+    exp_fow = st_fow.export_state_json()
+    assert 14558127 not in exp_fow["opp_revealed_codes"]
+    assert 65681983 not in exp_fow["opp_revealed_codes"]
+    assert exp_fow["opp_revealed_codes"] == [10045474, 23434538, 24224830]
 
     # MSG_CHAINING(70) / MSG_CHAIN_END(74)
     ch_body = struct.pack("<IIBBBIB", 14558127, 0, 0, LOCATION_HAND, 0, 42, 1)
@@ -3701,9 +3796,15 @@ def _unit_test_persona_and_delay(harness_path: str, model_path: str) -> Dict[str
     assert resolve_persona_config("normal")["agent_mode"] == "neural_search"
     assert resolve_persona_config("normal")["search_budget"] == 8
     assert resolve_persona_config("serious")["search_budget"] == 24
+    assert resolve_persona_config("serious")["shadow_lookahead"] is True
+    assert resolve_persona_config("serious")["shadow_max_ms"] == 200.0
     assert resolve_persona_config("tryhard")["search_budget"] == 48
-    ov = resolve_persona_config("casual", agent_mode="neural_search", search_budget=16, search_max_ms=90.0, no_human_delay=True)
+    assert resolve_persona_config("tryhard")["shadow_lookahead"] is True
+    assert resolve_persona_config("tryhard")["shadow_max_ms"] == 400.0
+    assert resolve_persona_config("normal")["shadow_lookahead"] is False
+    ov = resolve_persona_config("casual", agent_mode="neural_search", search_budget=16, search_max_ms=90.0, no_human_delay=True, shadow_lookahead=True, shadow_max_ms=650.0)
     assert ov["agent_mode"] == "neural_search" and ov["search_budget"] == 16 and ov["search_max_ms"] == 90.0 and ov["max_delay_s"] == 0.0
+    assert ov["shadow_lookahead"] is True and ov["shadow_max_ms"] == 500.0
 
     # 2) HarnessAdvisor command passthrough check (plus live neural_search query if binary+model exist)
     adv_ns = HarnessAdvisor(
@@ -3718,6 +3819,23 @@ def _unit_test_persona_and_delay(harness_path: str, model_path: str) -> Dict[str
     assert "--p0-agent" in cmd_ns and cmd_ns[cmd_ns.index("--p0-agent") + 1] == "neural_search"
     assert "--search-budget" in cmd_ns and cmd_ns[cmd_ns.index("--search-budget") + 1] == "8"
     assert "--search-max-ms" in cmd_ns and cmd_ns[cmd_ns.index("--search-max-ms") + 1] == "40"
+    assert "--shadow-lookahead" not in cmd_ns
+
+    adv_sh = HarnessAdvisor(
+        harness_path=harness_path,
+        model_path=model_path,
+        top_k=3,
+        agent_mode="neural_search",
+        search_budget=24,
+        search_max_ms=150.0,
+        shadow_lookahead=True,
+        shadow_k=3,
+        shadow_max_ms=200.0,
+    )
+    cmd_sh = adv_sh.build_cmd()
+    assert "--shadow-lookahead" in cmd_sh
+    assert "--shadow-k" in cmd_sh and cmd_sh[cmd_sh.index("--shadow-k") + 1] == "3"
+    assert "--shadow-max-ms" in cmd_sh and cmd_sh[cmd_sh.index("--shadow-max-ms") + 1] == "200"
 
     live_ns_mode = "skipped"
     if Path(harness_path).exists() and Path(model_path).exists():
@@ -4244,6 +4362,25 @@ def main() -> int:
     parser.add_argument("--search-budget", type=int, default=None, help="Optional override for NeuralSearch budget")
     parser.add_argument("--search-max-ms", type=float, default=None, help="Optional override for NeuralSearch max ms")
     parser.add_argument(
+        "--shadow-lookahead",
+        dest="shadow_lookahead",
+        action="store_true",
+        default=None,
+        help="Enable M15 shadow ygopro-core lookahead on macro IdleCmd/BattleCmd (default: preset)",
+    )
+    parser.add_argument(
+        "--no-shadow-lookahead",
+        dest="shadow_lookahead",
+        action="store_false",
+        help="Disable M15 shadow ygopro-core lookahead even on serious/tryhard presets",
+    )
+    parser.add_argument(
+        "--shadow-max-ms",
+        type=float,
+        default=None,
+        help="Optional override for M15 shadow lookahead budget in ms (50.0~500.0)",
+    )
+    parser.add_argument(
         "--no-human-delay",
         action="store_true",
         default=False,
@@ -4298,6 +4435,8 @@ def main() -> int:
         search_budget=args.search_budget,
         search_max_ms=args.search_max_ms,
         no_human_delay=bool(args.no_human_delay),
+        shadow_lookahead=args.shadow_lookahead,
+        shadow_max_ms=args.shadow_max_ms,
     )
     print(json.dumps(st, ensure_ascii=False, indent=2))
     return 0

@@ -1,6 +1,9 @@
 #include "bridge/duel_runner.h"
 #include "belief/belief_engine.h"
 #include "bridge/random_agent.h"
+#include "decision/onnx_pv_agent.h"
+#include "decision/pv_evaluator.h"
+#include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
 
 #include "card.h"
@@ -12,12 +15,19 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <map>
+#include <numeric>
 #include <random>
+#include <set>
 #include <stack>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2189,6 +2199,1071 @@ int ApplySideDeckSwap(
     const int main_swaps = swap_zone(out_deck.main, false, max_swaps);
     const int extra_swaps = swap_zone(out_deck.extra, true, max_swaps - main_swaps);
     return main_swaps + extra_swaps;
+}
+
+namespace {
+
+inline bool ShadowIsExtraType(uint32_t type) {
+    return (type & (TYPE_FUSION | TYPE_SYNCHRO | TYPE_XYZ | TYPE_LINK)) != 0;
+}
+
+struct ShadowDummyPools {
+    std::string cdb_tag;
+    std::vector<uint32_t> main_monsters;
+    std::vector<uint32_t> extra_monsters;
+};
+
+ShadowDummyPools g_shadow_dummies;
+
+const ShadowDummyPools& GetShadowDummyPools() {
+    if (g_shadow_dummies.cdb_tag == g_env.loaded_cdb &&
+        !g_shadow_dummies.main_monsters.empty()) {
+        return g_shadow_dummies;
+    }
+    g_shadow_dummies.cdb_tag = g_env.loaded_cdb;
+    g_shadow_dummies.main_monsters.clear();
+    g_shadow_dummies.extra_monsters.clear();
+
+    std::vector<uint32_t> codes;
+    codes.reserve(g_env.cards.size());
+    for (const auto& kv : g_env.cards) {
+        codes.push_back(kv.first);
+    }
+    std::sort(codes.begin(), codes.end());
+
+    for (uint32_t code : codes) {
+        const auto& cd = g_env.cards.at(code);
+        if (ShadowIsExtraType(cd.type)) {
+            if (g_shadow_dummies.extra_monsters.size() < 16) {
+                g_shadow_dummies.extra_monsters.push_back(code);
+            }
+        } else if ((cd.type & TYPE_MONSTER) && (cd.type & TYPE_NORMAL) && !(cd.type & TYPE_TOKEN)) {
+            if (g_shadow_dummies.main_monsters.size() < 64) {
+                g_shadow_dummies.main_monsters.push_back(code);
+            }
+        }
+        if (g_shadow_dummies.main_monsters.size() >= 64 &&
+            g_shadow_dummies.extra_monsters.size() >= 16) {
+            break;
+        }
+    }
+    if (g_shadow_dummies.main_monsters.empty()) {
+        for (uint32_t code : codes) {
+            const auto& cd = g_env.cards.at(code);
+            if (!ShadowIsExtraType(cd.type) && (cd.type & TYPE_MONSTER) && !(cd.type & TYPE_TOKEN)) {
+                g_shadow_dummies.main_monsters.push_back(code);
+                if (g_shadow_dummies.main_monsters.size() >= 32) break;
+            }
+        }
+    }
+    return g_shadow_dummies;
+}
+
+uint32_t ShadowHandtrapTagToCode(const std::string& tag) {
+    if (tag == "ASH_BLOSSOM_TYPE") return 14558127U;
+    if (tag == "MAXX_C_TYPE") return 23434538U;
+    if (tag == "IMPERM_VEILER_TYPE") return 10045474U;
+    if (tag == "NIBIRU_TYPE") return 27204311U;
+    if (tag == "DESTROY_HANDTRAP_TYPE") return 59438930U;
+    return 0U;
+}
+
+std::string ValidateShadowSpecStatic(const ShadowSnapshotSpec& spec) {
+    if (spec.decision_type != DecisionType::IdleCmd &&
+        spec.decision_type != DecisionType::BattleCmd) {
+        return "unsupported_decision_type";
+    }
+    if (spec.legal_actions.size() < 2) {
+        return "insufficient_legal_actions";
+    }
+    if (spec.player > 1 || spec.state.perspective_player > 1 ||
+        spec.player != spec.state.perspective_player) {
+        return "invalid_player";
+    }
+    if (spec.state.turn_player > 1 || spec.state.turn_player != spec.player) {
+        return "turn_player_mismatch";
+    }
+    if (spec.state.lp[0] <= 0 || spec.state.lp[1] <= 0) {
+        return "invalid_lp";
+    }
+    if (CheckFogOfWar(spec.state) != 0) {
+        return "fow_violation";
+    }
+    for (const auto& c : spec.state.field_cards) {
+        if (c.controller == spec.state.perspective_player) {
+            continue;
+        }
+        const bool hidden_hand = (c.location == LOCATION_HAND) && ((c.position & POS_FACEUP) == 0);
+        const bool hidden_zone =
+            (c.location == LOCATION_MZONE || c.location == LOCATION_SZONE ||
+             c.location == LOCATION_REMOVED || c.location == LOCATION_EXTRA) &&
+            ((c.position & POS_FACEDOWN) != 0);
+        if ((hidden_hand || hidden_zone || c.is_masked) && c.code != 0) {
+            return "fow_violation";
+        }
+    }
+    const uint16_t ph = spec.state.phase;
+    if (spec.decision_type == DecisionType::IdleCmd) {
+        if (ph != 0 && ph != PHASE_MAIN1 && ph != PHASE_MAIN2) {
+            return "phase_decision_mismatch";
+        }
+    } else {
+        if (ph != 0 && ph != PHASE_BATTLE_START && ph != PHASE_BATTLE_STEP && ph != PHASE_BATTLE) {
+            return "phase_decision_mismatch";
+        }
+    }
+    return "";
+}
+
+intptr_t BuildShadowDuelWorld(
+    const ShadowSnapshotSpec& spec,
+    uint32_t det_seed,
+    std::string* err_out) {
+    const uint8_t me = spec.player;
+    const uint8_t opp = static_cast<uint8_t>(1U - me);
+    const auto& dummies = GetShadowDummyPools();
+    if (dummies.main_monsters.empty()) {
+        if (err_out) *err_out = "no_dummy_cards_in_cdb";
+        return 0;
+    }
+
+    // Track occupied on-field slots and verify no conflicts / out-of-range zones.
+    std::set<std::tuple<uint8_t, uint8_t, uint8_t>> occupied_onfield;
+    bool emz_owner[2][2] = {{false, false}, {false, false}}; // [player][0=seq5,1=seq6]
+
+    std::vector<CardInstanceState> onfield_known;
+    std::vector<CardInstanceState> my_hand, my_grave, my_removed, my_extra;
+    std::vector<CardInstanceState> opp_pub_hand, opp_grave, opp_pub_removed;
+    std::vector<uint8_t> opp_fd_mzone_seqs;
+    std::vector<uint8_t> opp_fd_szone_seqs;
+    uint32_t opp_hidden_hand_count = 0;
+    uint32_t opp_fd_removed_count = 0;
+    uint32_t opp_extra_count = 0;
+
+    std::unordered_map<uint32_t, uint32_t> opp_visible_counts;
+
+    for (const auto& c : spec.state.field_cards) {
+        if (c.controller > 1) {
+            if (err_out) *err_out = "invalid_controller";
+            return 0;
+        }
+        const uint8_t loc = c.location;
+        if (loc == LOCATION_DECK || (loc & LOCATION_OVERLAY)) {
+            continue;
+        }
+        if (loc == LOCATION_MZONE || loc == LOCATION_SZONE) {
+            if (loc == LOCATION_MZONE && c.sequence >= 7) {
+                if (err_out) *err_out = "invalid_zone_sequence";
+                return 0;
+            }
+            if (loc == LOCATION_SZONE && c.sequence >= 6) {
+                if (err_out) *err_out = "invalid_zone_sequence";
+                return 0;
+            }
+            const auto key = std::make_tuple(c.controller, loc, c.sequence);
+            if (!occupied_onfield.insert(key).second) {
+                if (err_out) *err_out = "conflicting_field_slot";
+                return 0;
+            }
+            if (loc == LOCATION_MZONE && (c.sequence == 5 || c.sequence == 6)) {
+                const uint8_t emz_idx = static_cast<uint8_t>(c.sequence - 5);
+                if (emz_owner[1U - c.controller][1U - emz_idx]) {
+                    if (err_out) *err_out = "conflicting_emz_slot";
+                    return 0;
+                }
+                emz_owner[c.controller][emz_idx] = true;
+            }
+        }
+
+        const uint32_t clean_code = c.code & 0x7FFFFFFFU;
+        if (c.controller == me) {
+            if (clean_code != 0 && g_env.cards.find(clean_code) == g_env.cards.end()) {
+                if (err_out) *err_out = "missing_card_data";
+                return 0;
+            }
+            if (loc == LOCATION_MZONE || loc == LOCATION_SZONE) {
+                if (clean_code != 0) {
+                    onfield_known.push_back(c);
+                } else {
+                    if (err_out) *err_out = "missing_self_field_code";
+                    return 0;
+                }
+            } else if (loc == LOCATION_HAND) {
+                if (clean_code != 0) my_hand.push_back(c);
+            } else if (loc == LOCATION_GRAVE) {
+                if (clean_code != 0) my_grave.push_back(c);
+            } else if (loc == LOCATION_REMOVED) {
+                if (clean_code != 0) my_removed.push_back(c);
+            } else if (loc == LOCATION_EXTRA) {
+                if (clean_code != 0) my_extra.push_back(c);
+            }
+        } else {
+            const bool is_hidden_opp = c.is_masked || clean_code == 0;
+            if (loc == LOCATION_MZONE) {
+                if (is_hidden_opp) {
+                    opp_fd_mzone_seqs.push_back(c.sequence);
+                } else {
+                    if (g_env.cards.find(clean_code) == g_env.cards.end()) {
+                        if (err_out) *err_out = "missing_card_data";
+                        return 0;
+                    }
+                    onfield_known.push_back(c);
+                    ++opp_visible_counts[clean_code];
+                }
+            } else if (loc == LOCATION_SZONE) {
+                if (is_hidden_opp) {
+                    opp_fd_szone_seqs.push_back(c.sequence);
+                } else {
+                    if (g_env.cards.find(clean_code) == g_env.cards.end()) {
+                        if (err_out) *err_out = "missing_card_data";
+                        return 0;
+                    }
+                    onfield_known.push_back(c);
+                    ++opp_visible_counts[clean_code];
+                }
+            } else if (loc == LOCATION_HAND) {
+                if (is_hidden_opp) {
+                    ++opp_hidden_hand_count;
+                } else if (g_env.cards.find(clean_code) != g_env.cards.end()) {
+                    opp_pub_hand.push_back(c);
+                    ++opp_visible_counts[clean_code];
+                } else {
+                    ++opp_hidden_hand_count;
+                }
+            } else if (loc == LOCATION_GRAVE) {
+                if (!is_hidden_opp && g_env.cards.find(clean_code) != g_env.cards.end()) {
+                    opp_grave.push_back(c);
+                    ++opp_visible_counts[clean_code];
+                }
+            } else if (loc == LOCATION_REMOVED) {
+                if (is_hidden_opp) {
+                    ++opp_fd_removed_count;
+                } else if (g_env.cards.find(clean_code) != g_env.cards.end()) {
+                    opp_pub_removed.push_back(c);
+                    ++opp_visible_counts[clean_code];
+                }
+            } else if (loc == LOCATION_EXTRA) {
+                ++opp_extra_count;
+            }
+        }
+    }
+
+    // Self remaining main deck (fair-view shuffled).
+    std::vector<uint32_t> self_deck;
+    self_deck.reserve(spec.state.my_deck_multiset.size());
+    std::mt19937 rng(det_seed);
+    for (size_t i = 0; i < spec.state.my_deck_multiset.size(); ++i) {
+        const uint32_t clean = spec.state.my_deck_multiset[i] & 0x7FFFFFFFU;
+        if (clean == 0) {
+            self_deck.push_back(dummies.main_monsters[i % dummies.main_monsters.size()]);
+        } else if (g_env.cards.find(clean) != g_env.cards.end()) {
+            if (!ShadowIsExtraType(g_env.cards.at(clean).type)) {
+                self_deck.push_back(clean);
+            }
+        } else {
+            if (err_out) *err_out = "missing_card_data";
+            return 0;
+        }
+    }
+    if (self_deck.size() > 1) {
+        std::shuffle(self_deck.begin(), self_deck.end(), rng);
+    }
+
+    // Opponent hidden pool: STRICTLY from public info + BeliefEngine (zero ground-truth leak!).
+    const uint32_t opp_deck_cnt = std::min<uint32_t>(spec.state.opp_deck_count, 60U);
+    const size_t total_opp_hidden =
+        static_cast<size_t>(opp_hidden_hand_count) +
+        opp_fd_mzone_seqs.size() +
+        opp_fd_szone_seqs.size() +
+        static_cast<size_t>(opp_fd_removed_count) +
+        static_cast<size_t>(opp_deck_cnt);
+
+    std::unordered_map<uint32_t, uint32_t> opp_known_total;
+    auto register_opp_known = [&](uint32_t raw_code, uint32_t count) {
+        const uint32_t code = raw_code & 0x7FFFFFFFU;
+        if (code == 0 || count == 0) return;
+        auto it = g_env.cards.find(code);
+        if (it == g_env.cards.end() || ShadowIsExtraType(it->second.type)) return;
+        uint32_t& slot = opp_known_total[code];
+        slot = std::min<uint32_t>(3U, std::max(slot, count));
+    };
+    for (const auto& kv : opp_visible_counts) {
+        register_opp_known(kv.first, kv.second);
+    }
+    for (uint32_t code : spec.opp_revealed_codes) {
+        register_opp_known(code, 1U);
+    }
+    for (uint32_t code : spec.state.used_hopt_codes[opp]) {
+        register_opp_known(code, 1U);
+    }
+    for (const auto& ev : spec.public_history) {
+        if (ev.actor == opp && ev.event_kind != 4 && ev.card_code != 0) {
+            register_opp_known(ev.card_code, 1U);
+        }
+    }
+    if (spec.has_belief) {
+        for (const auto& kv : spec.belief.opp_known_card_counts) {
+            register_opp_known(kv.first, kv.second);
+        }
+    }
+
+    std::vector<uint32_t> opp_hidden_pool;
+    opp_hidden_pool.reserve(std::max<size_t>(total_opp_hidden, 16));
+    std::unordered_map<uint32_t, uint32_t> pool_counts = opp_visible_counts;
+
+    // 1) Add revealed non-visible copies first (up to 3 copies total).
+    for (const auto& kv : opp_known_total) {
+        const uint32_t code = kv.first;
+        const uint32_t vis = opp_visible_counts.count(code) ? opp_visible_counts.at(code) : 0U;
+        if (kv.second > vis) {
+            const uint32_t add = kv.second - vis;
+            for (uint32_t k = 0; k < add && opp_hidden_pool.size() < total_opp_hidden; ++k) {
+                opp_hidden_pool.push_back(code);
+                ++pool_counts[code];
+            }
+        }
+    }
+
+    // 2) Sample handtrap staples according to BeliefEngine posterior probabilities.
+    if (spec.has_belief && opp_hidden_pool.size() < total_opp_hidden) {
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        for (const auto& hb : spec.belief.handtrap_beliefs) {
+            if (opp_hidden_pool.size() >= total_opp_hidden) break;
+            const uint32_t code = ShadowHandtrapTagToCode(hb.archetype_tag);
+            if (code == 0 || g_env.cards.find(code) == g_env.cards.end()) continue;
+            const double p = std::clamp(hb.probability, 0.0, 1.0);
+            if (p <= 0.05) continue;
+            if (uni(rng) < p && pool_counts[code] < 3U) {
+                opp_hidden_pool.push_back(code);
+                ++pool_counts[code];
+            }
+        }
+    }
+
+    // 3) Fill remaining hidden slots with neutral main-deck vanilla monsters (zero script errors).
+    size_t filler_idx = 0;
+    while (opp_hidden_pool.size() < total_opp_hidden) {
+        opp_hidden_pool.push_back(dummies.main_monsters[filler_idx % dummies.main_monsters.size()]);
+        ++filler_idx;
+    }
+    if (opp_hidden_pool.size() > 1) {
+        std::shuffle(opp_hidden_pool.begin(), opp_hidden_pool.end(), rng);
+    }
+
+    // Partition opponent hidden pool cleanly for facedown SZone vs MZone vs hand/removed/deck.
+    auto pop_matching = [&](bool want_st) -> uint32_t {
+        for (size_t i = 0; i < opp_hidden_pool.size(); ++i) {
+            const auto it = g_env.cards.find(opp_hidden_pool[i]);
+            if (it == g_env.cards.end()) continue;
+            const bool is_st = (it->second.type & (TYPE_SPELL | TYPE_TRAP)) != 0;
+            const bool is_mon = (it->second.type & TYPE_MONSTER) != 0;
+            if ((want_st && is_st) || (!want_st && is_mon)) {
+                const uint32_t code = opp_hidden_pool[i];
+                opp_hidden_pool[i] = opp_hidden_pool.back();
+                opp_hidden_pool.pop_back();
+                return code;
+            }
+        }
+        if (!opp_hidden_pool.empty()) {
+            const uint32_t code = opp_hidden_pool.back();
+            opp_hidden_pool.pop_back();
+            return code;
+        }
+        return dummies.main_monsters[0];
+    };
+
+    uint64_t sm_state = static_cast<uint64_t>(det_seed) ^ 0x9E3779B97F4A7C15ULL;
+    uint32_t seed_seq[SEED_COUNT]{};
+    for (int i = 0; i < SEED_COUNT; i += 2) {
+        const uint64_t w = SplitMix64(sm_state);
+        seed_seq[i] = static_cast<uint32_t>(w & 0xFFFFFFFFULL);
+        if (i + 1 < SEED_COUNT) {
+            seed_seq[i + 1] = static_cast<uint32_t>((w >> 32) & 0xFFFFFFFFULL);
+        }
+    }
+
+    intptr_t pd_raw = create_duel_v2(seed_seq);
+    if (pd_raw == 0) {
+        if (err_out) *err_out = "create_duel_failed";
+        return 0;
+    }
+    set_player_info(pd_raw, 0, spec.state.lp[0], 0, 1);
+    set_player_info(pd_raw, 1, spec.state.lp[1], 0, 1);
+
+    duel* pd = reinterpret_cast<duel*>(pd_raw);
+    field* gf = pd->game_field;
+    gf->core.duel_rule = 5;
+
+    auto sort_by_seq = [](std::vector<CardInstanceState>& vec) {
+        std::sort(vec.begin(), vec.end(), [](const CardInstanceState& a, const CardInstanceState& b) {
+            return a.sequence < b.sequence;
+        });
+    };
+    sort_by_seq(my_hand);
+    sort_by_seq(my_grave);
+    sort_by_seq(my_removed);
+    sort_by_seq(my_extra);
+    sort_by_seq(opp_pub_hand);
+    sort_by_seq(opp_grave);
+    sort_by_seq(opp_pub_removed);
+
+    // 1. Place known on-field cards at exact controller/location/sequence/position.
+    for (const auto& c : onfield_known) {
+        const uint32_t clean = c.code & 0x7FFFFFFFU;
+        uint8_t pos = c.position;
+        if (pos == 0) {
+            pos = (c.location == LOCATION_MZONE) ? POS_FACEUP_ATTACK : POS_FACEUP;
+        }
+        new_card(pd_raw, clean, c.controller, c.controller, c.location, c.sequence, pos);
+    }
+
+    // 2. Place opponent facedown on-field slots from determinized pool.
+    for (uint8_t seq : opp_fd_mzone_seqs) {
+        const uint32_t code = pop_matching(false);
+        new_card(pd_raw, code, opp, opp, LOCATION_MZONE, seq, POS_FACEDOWN_DEFENSE);
+    }
+    for (uint8_t seq : opp_fd_szone_seqs) {
+        const uint32_t code = pop_matching(true);
+        new_card(pd_raw, code, opp, opp, LOCATION_SZONE, seq, POS_FACEDOWN);
+    }
+
+    // 3. Place self non-deck zones.
+    for (const auto& c : my_hand) {
+        new_card(pd_raw, c.code & 0x7FFFFFFFU, me, me, LOCATION_HAND, 0,
+                 c.position ? c.position : POS_FACEUP_ATTACK);
+    }
+    for (const auto& c : my_grave) {
+        new_card(pd_raw, c.code & 0x7FFFFFFFU, me, me, LOCATION_GRAVE, 0, POS_FACEUP_ATTACK);
+    }
+    for (const auto& c : my_removed) {
+        new_card(pd_raw, c.code & 0x7FFFFFFFU, me, me, LOCATION_REMOVED, 0,
+                 c.position ? c.position : POS_FACEUP_ATTACK);
+    }
+    for (auto it = my_extra.rbegin(); it != my_extra.rend(); ++it) {
+        const uint8_t pos = it->position ? it->position : POS_FACEDOWN_DEFENSE;
+        new_card(pd_raw, it->code & 0x7FFFFFFFU, me, me, LOCATION_EXTRA, 0, pos);
+    }
+
+    // 4. Place opponent public & determinized hidden non-deck zones.
+    for (const auto& c : opp_pub_hand) {
+        new_card(pd_raw, c.code & 0x7FFFFFFFU, opp, opp, LOCATION_HAND, 0,
+                 c.position ? c.position : POS_FACEUP_ATTACK);
+    }
+    for (uint32_t i = 0; i < opp_hidden_hand_count; ++i) {
+        const uint32_t code = pop_matching(false);
+        new_card(pd_raw, code, opp, opp, LOCATION_HAND, 0, POS_FACEDOWN);
+    }
+    for (const auto& c : opp_grave) {
+        new_card(pd_raw, c.code & 0x7FFFFFFFU, opp, opp, LOCATION_GRAVE, 0, POS_FACEUP_ATTACK);
+    }
+    for (const auto& c : opp_pub_removed) {
+        new_card(pd_raw, c.code & 0x7FFFFFFFU, opp, opp, LOCATION_REMOVED, 0,
+                 c.position ? c.position : POS_FACEUP_ATTACK);
+    }
+    for (uint32_t i = 0; i < opp_fd_removed_count; ++i) {
+        const uint32_t code = pop_matching(false);
+        new_card(pd_raw, code, opp, opp, LOCATION_REMOVED, 0, POS_FACEDOWN);
+    }
+    if (!dummies.extra_monsters.empty()) {
+        for (uint32_t i = 0; i < opp_extra_count; ++i) {
+            new_card(pd_raw, dummies.extra_monsters[i % dummies.extra_monsters.size()],
+                     opp, opp, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
+        }
+    }
+
+    // 5. Place main decks (both shuffled/fair-view).
+    for (auto it = self_deck.rbegin(); it != self_deck.rend(); ++it) {
+        new_card(pd_raw, *it, me, me, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
+    }
+    for (uint32_t i = 0; i < opp_deck_cnt && !opp_hidden_pool.empty(); ++i) {
+        const uint32_t code = opp_hidden_pool.back();
+        opp_hidden_pool.pop_back();
+        new_card(pd_raw, code, opp, opp, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
+    }
+
+    // Start shadow duel with DUEL_PSEUDO_SHUFFLE as specified for deterministic shadow simulation.
+    const uint32_t shadow_duel_opt = (5U << 16) | static_cast<uint32_t>(DUEL_PSEUDO_SHUFFLE);
+    start_duel(pd_raw, shadow_duel_opt);
+
+    // Jump turn processor directly to target macro phase (no extra start draws).
+    // Note: field::add_process appends to core.subunits, so clear BOTH units and subunits!
+    gf->core.units.clear();
+    gf->core.subunits.clear();
+    const uint16_t turn_id = static_cast<uint16_t>(std::max<uint32_t>(1U, spec.state.turn_count));
+    gf->infos.turn_id = turn_id;
+    gf->infos.turn_player = spec.state.turn_player;
+    gf->infos.turn_id_by_player[0] = static_cast<uint16_t>((turn_id + 1U) / 2U);
+    gf->infos.turn_id_by_player[1] = static_cast<uint16_t>(turn_id / 2U);
+    if (spec.state.turn_player == 1 && turn_id == 1) {
+        gf->infos.turn_id_by_player[0] = 0;
+        gf->infos.turn_id_by_player[1] = 1;
+    }
+
+    uint16_t target_step = 8; // PHASE_MAIN1 -> PROCESSOR_IDLE_COMMAND
+    uint16_t target_phase = PHASE_MAIN1;
+    if (spec.decision_type == DecisionType::BattleCmd) {
+        target_step = 11; // PHASE_BATTLE_STEP -> PROCESSOR_BATTLE_COMMAND
+        target_phase = PHASE_BATTLE_STEP;
+    } else if (spec.state.phase == PHASE_MAIN2) {
+        target_step = 14; // PHASE_MAIN2 -> PROCESSOR_IDLE_COMMAND
+        target_phase = PHASE_MAIN2;
+    }
+    gf->infos.phase = target_phase;
+    gf->core.phase_action = FALSE;
+    gf->core.battle_phase_count[spec.player] = (target_phase == PHASE_MAIN2) ? 1U : 0U;
+    gf->core.summon_count[spec.player] = std::min<uint32_t>(spec.turn_summon_count, 10U);
+    gf->add_process(PROCESSOR_TURN, target_step, nullptr, nullptr, spec.state.turn_player, 0);
+    pd->clear_buffer();
+    return pd_raw;
+}
+
+bool AdvanceShadowToPrompt(
+    intptr_t pduel,
+    DecisionType target_type,
+    uint8_t target_player,
+    DecisionContext& out_ctx,
+    std::string* err_out) {
+    const uint32_t err_before = g_env.script_errors;
+    std::vector<uint8_t> msg_buf(0x20000);
+
+    for (int iter = 0; iter < 32; ++iter) {
+        const uint32_t res = process(pduel);
+        if (g_env.script_errors > err_before) {
+            if (err_out) *err_out = "script_error";
+            return false;
+        }
+        const int32_t len = static_cast<int32_t>(res & PROCESSOR_BUFFER_LEN);
+        if (len <= 0) {
+            if (res & PROCESSOR_END) {
+                if (err_out) *err_out = "shadow_ended_early";
+                return false;
+            }
+            continue;
+        }
+        const int32_t got = get_message(pduel, msg_buf.data());
+        BufReader r(msg_buf.data(), got);
+        while (r.Remaining() > 0) {
+            const uint8_t msg = r.ReadU8();
+            switch (msg) {
+            case MSG_SELECT_IDLECMD: {
+                DecisionContext ctx;
+                ctx.type = DecisionType::IdleCmd;
+                ctx.player = r.ReadU8();
+                uint32_t id = 0;
+                auto read_list = [&](const char* cat, int32_t cmd_type, bool has_desc) {
+                    const uint8_t count = r.ReadU8();
+                    for (uint8_t i = 0; i < count; ++i) {
+                        const uint32_t code = r.ReadU32() & 0x7FFFFFFFU;
+                        r.ReadU8();
+                        const uint8_t loc = r.ReadU8();
+                        const uint8_t seq = r.ReadU8();
+                        const uint32_t desc = has_desc ? r.ReadU32() : 0U;
+                        ctx.legal_actions.push_back({id++, cat, code, desc, loc, seq,
+                                                     (static_cast<int32_t>(i) << 16) | cmd_type, {}, false});
+                    }
+                };
+                read_list("summon", 0, false);
+                read_list("spsummon", 1, false);
+                read_list("reposition", 2, false);
+                read_list("mset", 3, false);
+                read_list("sset", 4, false);
+                read_list("activate", 5, true);
+                const uint8_t to_bp = r.ReadU8();
+                const uint8_t to_ep = r.ReadU8();
+                r.ReadU8();
+                if (to_bp) ctx.legal_actions.push_back({id++, "to_bp", 0, 0, 0, 0, 6, {}, false});
+                if (to_ep) ctx.legal_actions.push_back({id++, "to_ep", 0, 0, 0, 0, 7, {}, false});
+                if (target_type == DecisionType::IdleCmd && ctx.player == target_player) {
+                    out_ctx = std::move(ctx);
+                    return true;
+                }
+                if (err_out) *err_out = "shadow_prompt_mismatch";
+                return false;
+            }
+            case MSG_SELECT_BATTLECMD: {
+                DecisionContext ctx;
+                ctx.type = DecisionType::BattleCmd;
+                ctx.player = r.ReadU8();
+                uint32_t id = 0;
+                const uint8_t act_count = r.ReadU8();
+                for (uint8_t i = 0; i < act_count; ++i) {
+                    const uint32_t code = r.ReadU32() & 0x7FFFFFFFU;
+                    r.ReadU8();
+                    const uint8_t loc = r.ReadU8();
+                    const uint8_t seq = r.ReadU8();
+                    const uint32_t desc = r.ReadU32();
+                    ctx.legal_actions.push_back({id++, "activate", code, desc, loc, seq,
+                                                 (static_cast<int32_t>(i) << 16) | 0, {}, false});
+                }
+                const uint8_t atk_count = r.ReadU8();
+                for (uint8_t i = 0; i < atk_count; ++i) {
+                    const uint32_t code = r.ReadU32() & 0x7FFFFFFFU;
+                    r.ReadU8();
+                    const uint8_t loc = r.ReadU8();
+                    const uint8_t seq = r.ReadU8();
+                    r.ReadU8();
+                    ctx.legal_actions.push_back({id++, "attack", code, 0, loc, seq,
+                                                 (static_cast<int32_t>(i) << 16) | 1, {}, false});
+                }
+                const uint8_t to_m2 = r.ReadU8();
+                const uint8_t to_ep = r.ReadU8();
+                if (to_m2) ctx.legal_actions.push_back({id++, "to_m2", 0, 0, 0, 0, 2, {}, false});
+                if (to_ep) ctx.legal_actions.push_back({id++, "to_ep", 0, 0, 0, 0, 3, {}, false});
+                if (target_type == DecisionType::BattleCmd && ctx.player == target_player) {
+                    out_ctx = std::move(ctx);
+                    return true;
+                }
+                if (err_out) *err_out = "shadow_prompt_mismatch";
+                return false;
+            }
+            case MSG_NEW_PHASE:
+                r.Skip(2);
+                break;
+            case MSG_NEW_TURN:
+                r.Skip(1);
+                break;
+            case MSG_HINT:
+                r.Skip(6);
+                break;
+            case MSG_CARD_HINT:
+                r.Skip(9);
+                break;
+            case MSG_PLAYER_HINT:
+                r.Skip(6);
+                break;
+            case MSG_RETRY:
+                if (err_out) *err_out = "shadow_retry";
+                return false;
+            case MSG_WIN:
+                if (err_out) *err_out = "shadow_ended_early";
+                return false;
+            case MSG_SELECT_CHAIN:
+            case MSG_SELECT_EFFECTYN:
+            case MSG_SELECT_YESNO:
+            case MSG_SELECT_OPTION:
+            case MSG_SELECT_CARD:
+            case MSG_SELECT_TRIBUTE:
+            case MSG_SELECT_POSITION:
+            case MSG_SELECT_PLACE:
+            case MSG_SELECT_DISFIELD:
+            case MSG_SELECT_UNSELECT_CARD:
+            case MSG_SORT_CARD:
+            case MSG_SELECT_SUM:
+            case MSG_SELECT_COUNTER:
+            case MSG_ANNOUNCE_RACE:
+            case MSG_ANNOUNCE_ATTRIB:
+            case MSG_ANNOUNCE_CARD:
+            case MSG_ANNOUNCE_NUMBER:
+                if (err_out) *err_out = "shadow_prompt_mismatch";
+                return false;
+            default:
+                // Unknown setup/info message: stop parsing this chunk safely and continue stepping.
+                r.Skip(r.Remaining());
+                break;
+            }
+        }
+    }
+    if (err_out) *err_out = "shadow_prompt_timeout";
+    return false;
+}
+
+struct MatchedActionPair {
+    uint32_t auth_idx = 0;
+    uint32_t shadow_idx = 0;
+};
+
+std::vector<MatchedActionPair> MatchShadowToAuthActions(
+    const std::vector<LegalAction>& auth,
+    const std::vector<LegalAction>& shadow) {
+    using StrictKey = std::tuple<std::string, uint32_t, uint8_t, uint8_t, uint32_t>;
+    using LooseKey = std::tuple<std::string, uint32_t, uint8_t, uint32_t>;
+
+    std::vector<bool> auth_used(auth.size(), false);
+    std::vector<bool> shadow_used(shadow.size(), false);
+    std::vector<MatchedActionPair> pairs;
+
+    // Pass 1: strict match on (category, card_code, location, sequence, desc_id)
+    std::map<StrictKey, std::vector<uint32_t>> shadow_strict;
+    for (uint32_t j = 0; j < static_cast<uint32_t>(shadow.size()); ++j) {
+        const auto& s = shadow[j];
+        shadow_strict[std::make_tuple(s.category, s.card_code & 0x7FFFFFFFU, s.location, s.sequence, s.desc_id)].push_back(j);
+    }
+    for (uint32_t i = 0; i < static_cast<uint32_t>(auth.size()); ++i) {
+        const auto& a = auth[i];
+        const StrictKey key = std::make_tuple(a.category, a.card_code & 0x7FFFFFFFU, a.location, a.sequence, a.desc_id);
+        auto it = shadow_strict.find(key);
+        if (it == shadow_strict.end()) continue;
+        for (uint32_t j : it->second) {
+            if (!shadow_used[j]) {
+                auth_used[i] = true;
+                shadow_used[j] = true;
+                pairs.push_back({i, j});
+                break;
+            }
+        }
+    }
+
+    // Pass 2: secondary match ONLY when sequence is missing/zero AND (category, card_code, location, desc_id)
+    // is strictly unique (count == 1) on BOTH sides (never force ambiguous matches).
+    std::map<LooseKey, std::vector<uint32_t>> auth_loose;
+    std::map<LooseKey, std::vector<uint32_t>> shadow_loose;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(auth.size()); ++i) {
+        if (auth_used[i] || auth[i].sequence != 0) continue;
+        const auto& a = auth[i];
+        auth_loose[std::make_tuple(a.category, a.card_code & 0x7FFFFFFFU, a.location, a.desc_id)].push_back(i);
+    }
+    for (uint32_t j = 0; j < static_cast<uint32_t>(shadow.size()); ++j) {
+        if (shadow_used[j]) continue;
+        const auto& s = shadow[j];
+        shadow_loose[std::make_tuple(s.category, s.card_code & 0x7FFFFFFFU, s.location, s.desc_id)].push_back(j);
+    }
+    for (const auto& kv : auth_loose) {
+        if (kv.second.size() != 1) continue;
+        auto sit = shadow_loose.find(kv.first);
+        if (sit == shadow_loose.end() || sit->second.size() != 1) continue;
+        const uint32_t i = kv.second[0];
+        const uint32_t j = sit->second[0];
+        if (!auth_used[i] && !shadow_used[j]) {
+            auth_used[i] = true;
+            shadow_used[j] = true;
+            pairs.push_back({i, j});
+        }
+    }
+    return pairs;
+}
+
+} // namespace
+
+ShadowLookaheadResult EvaluateShadowLookahead(
+    const ShadowSnapshotSpec& spec,
+    const IPolicyValueEvaluator* evaluator,
+    const CardIRDatabase* ir_db,
+    const std::vector<float>* root_logits_opt,
+    float root_value_opt,
+    bool has_root_eval) {
+    ShadowLookaheadResult out;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto finish = [&](const std::string& reason) -> ShadowLookaheadResult {
+        const auto t1 = std::chrono::steady_clock::now();
+        out.shadow_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out.fallback_reason = reason;
+        return out;
+    };
+
+    try {
+        const uint32_t eff_k = std::clamp<uint32_t>(spec.shadow_k, 1U, 16U);
+        const double eff_max_ms = std::clamp(spec.shadow_max_ms, 50.0, 500.0);
+        out.shadow_k = eff_k;
+
+        const std::string pre_err = ValidateShadowSpecStatic(spec);
+        if (!pre_err.empty()) {
+            return finish(pre_err);
+        }
+        if (!evaluator || !evaluator->IsLoaded()) {
+            return finish("no_evaluator");
+        }
+        if (!EnsureEnvLoaded(spec.cdb_path, spec.script_dir, spec.extra_script_dir)) {
+            return finish("cdb_load_failed");
+        }
+        set_card_reader(CardReaderCallback);
+        set_script_reader(ScriptReaderCallback);
+        set_message_handler(MessageHandlerCallback);
+
+        // Probe world 0 to verify snapshot reconstruction and authoritative legal action intersection.
+        const uint32_t seed0 = spec.seed ^ 0x9E3779B9U;
+        std::string w0_err;
+        intptr_t pd0 = BuildShadowDuelWorld(spec, seed0, &w0_err);
+        if (pd0 == 0) {
+            return finish(w0_err.empty() ? "world_build_failed" : w0_err);
+        }
+        DecisionContext shadow_ctx0;
+        const bool ok0 = AdvanceShadowToPrompt(pd0, spec.decision_type, spec.player, shadow_ctx0, &w0_err);
+        end_duel(pd0);
+        pd0 = 0;
+        if (!ok0) {
+            return finish(w0_err.empty() ? "shadow_advance_failed" : w0_err);
+        }
+
+        const std::vector<MatchedActionPair> base_matches =
+            MatchShadowToAuthActions(spec.legal_actions, shadow_ctx0.legal_actions);
+        out.shadow_intersect_count = static_cast<uint32_t>(base_matches.size());
+        if (base_matches.size() < 2) {
+            return finish("insufficient_intersect");
+        }
+
+        // Obtain root logits/value from authoritative observation (reuse if caller passed them).
+        TensorEncoder encoder(ir_db);
+        std::vector<float> root_logits;
+        float root_value = 0.0f;
+        if (has_root_eval && root_logits_opt && root_logits_opt->size() == spec.legal_actions.size()) {
+            root_logits = *root_logits_opt;
+            root_value = std::isfinite(root_value_opt) ? std::clamp(root_value_opt, -1.0f, 1.0f) : 0.0f;
+        } else {
+            DecisionContext auth_ctx;
+            auth_ctx.type = spec.decision_type;
+            auth_ctx.player = spec.player;
+            auth_ctx.turn_summon_count = spec.turn_summon_count;
+            auth_ctx.state = spec.state;
+            auth_ctx.legal_actions = spec.legal_actions;
+            auth_ctx.public_history = &spec.public_history;
+            auth_ctx.belief = spec.has_belief ? &spec.belief : nullptr;
+            const TensorObservation root_obs = encoder.Encode(auth_ctx, auth_ctx.belief);
+            const OnnxEvalResult root_ev = evaluator->Evaluate(root_obs);
+            root_value = std::isfinite(root_ev.value) ? std::clamp(root_ev.value, -1.0f, 1.0f) : 0.0f;
+            if (root_ev.logits.size() != spec.legal_actions.size()) {
+                return finish("root_eval_mismatch");
+            }
+            root_logits = root_ev.logits;
+        }
+
+        out.root_value = root_value;
+        out.root_win_prob = std::clamp(0.5 * (static_cast<double>(root_value) + 1.0), 0.0, 1.0);
+
+        // Sort intersected candidates by prior logit descending and cap pool size.
+        std::vector<MatchedActionPair> pool = base_matches;
+        std::stable_sort(pool.begin(), pool.end(), [&](const MatchedActionPair& a, const MatchedActionPair& b) {
+            const float la = std::isfinite(root_logits[a.auth_idx]) ? root_logits[a.auth_idx] : -1e9f;
+            const float lb = std::isfinite(root_logits[b.auth_idx]) ? root_logits[b.auth_idx] : -1e9f;
+            return la > lb;
+        });
+        const size_t max_pool = std::max<size_t>(2U, std::min<size_t>(pool.size(), std::max<uint32_t>(2U, spec.gumbel_max_considered)));
+        pool.resize(max_pool);
+
+        double max_logit = -1e30;
+        for (const auto& mp : pool) {
+            const float lv = std::isfinite(root_logits[mp.auth_idx]) ? root_logits[mp.auth_idx] : -1e9f;
+            max_logit = std::max(max_logit, static_cast<double>(lv));
+        }
+        std::vector<double> priors(max_pool, 0.0);
+        double prior_sum = 0.0;
+        for (size_t i = 0; i < max_pool; ++i) {
+            const float lv = std::isfinite(root_logits[pool[i].auth_idx]) ? root_logits[pool[i].auth_idx] : -1e9f;
+            priors[i] = std::exp(std::clamp(static_cast<double>(lv) - max_logit, -20.0, 20.0));
+            prior_sum += priors[i];
+        }
+        for (size_t i = 0; i < max_pool; ++i) {
+            priors[i] = (prior_sum > 0.0) ? (priors[i] / prior_sum) : (1.0 / static_cast<double>(max_pool));
+        }
+
+        // Map auth_idx -> slot in pool
+        std::vector<double> q_sum(max_pool, 0.0);
+        std::vector<uint32_t> visits(max_pool, 0U);
+
+        // For Gumbel root mode: draw deterministic Gumbel scores once per call for Sequential Halving focus.
+        const bool use_gumbel = (spec.root_search_mode == "gumbel");
+        std::vector<size_t> eval_order(max_pool);
+        std::iota(eval_order.begin(), eval_order.end(), 0U);
+        std::vector<double> gumbel_noise(max_pool, 0.0);
+        if (use_gumbel) {
+            std::mt19937 grng(spec.seed ^ 0x6A09E667U);
+            std::uniform_real_distribution<double> u01(1e-6, 1.0 - 1e-6);
+            for (size_t i = 0; i < max_pool; ++i) {
+                gumbel_noise[i] = -std::log(-std::log(u01(grng)));
+            }
+            std::stable_sort(eval_order.begin(), eval_order.end(), [&](size_t a, size_t b) {
+                const double sa = gumbel_noise[a] + std::log(std::max(priors[a], 1e-12));
+                const double sb = gumbel_noise[b] + std::log(std::max(priors[b], 1e-12));
+                return sa > sb;
+            });
+        }
+
+        // Wrap non-owning evaluator pointer into a non-deleting shared_ptr for OnnxPolicyValueAgent rollouts.
+        std::shared_ptr<const IPolicyValueEvaluator> eval_view(evaluator, [](const IPolicyValueEvaluator*) {});
+
+        DuelConfig sim_cfg;
+        sim_cfg.cdb_path = spec.cdb_path;
+        sim_cfg.script_dir = spec.script_dir;
+        sim_cfg.extra_script_dir = spec.extra_script_dir;
+        sim_cfg.record_actions = false;
+        sim_cfg.fast_rollout_mode = true;
+        sim_cfg.eval_belief = false;
+        sim_cfg.max_turns = spec.state.turn_count + 4U;
+        sim_cfg.max_decisions = std::max<uint32_t>(4U, spec.lookahead_steps + spec.quiescent_extra_steps + 6U);
+
+        const uint32_t look_steps = std::max<uint32_t>(1U, spec.lookahead_steps);
+        const uint32_t q_extra = spec.quiescent_extra_steps;
+
+        auto elapsed_ms = [&]() -> double {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+
+        uint32_t total_sims = 0;
+        for (uint32_t k = 0; k < eff_k; ++k) {
+            if (k > 0 && elapsed_ms() >= eff_max_ms) {
+                break;
+            }
+            const uint32_t det_seed_k = spec.seed ^ (0x9E3779B9U + k * 2654435761U);
+
+            // Build world k once to get exact per-world intersection (handles world-dependent prompts).
+            std::string wk_err;
+            DecisionContext sctx_k;
+            intptr_t probe_k = BuildShadowDuelWorld(spec, det_seed_k, &wk_err);
+            if (probe_k == 0) {
+                continue;
+            }
+            const bool probe_ok = AdvanceShadowToPrompt(probe_k, spec.decision_type, spec.player, sctx_k, &wk_err);
+            end_duel(probe_k);
+            if (!probe_ok) {
+                continue;
+            }
+            const std::vector<MatchedActionPair> matches_k = MatchShadowToAuthActions(spec.legal_actions, sctx_k.legal_actions);
+            std::unordered_map<uint32_t, uint32_t> auth_to_shadow_k;
+            for (const auto& mp : matches_k) {
+                auth_to_shadow_k[mp.auth_idx] = mp.shadow_idx;
+            }
+
+            // In Gumbel mode on later worlds, halve down to top scoring survivors.
+            std::vector<size_t> world_order = eval_order;
+            if (use_gumbel && k > 0 && world_order.size() > 2) {
+                const size_t keep = std::max<size_t>(2U, (world_order.size() + 1U) / 2U);
+                std::stable_sort(world_order.begin(), world_order.end(), [&](size_t a, size_t b) {
+                    const double qa = visits[a] > 0 ? (q_sum[a] / static_cast<double>(visits[a])) : out.root_win_prob;
+                    const double qb = visits[b] > 0 ? (q_sum[b] / static_cast<double>(visits[b])) : out.root_win_prob;
+                    const double sa = gumbel_noise[a] + std::log(std::max(priors[a], 1e-12)) +
+                                      static_cast<double>(spec.gumbel_c_scale) * (qa - 0.5) * 4.0;
+                    const double sb = gumbel_noise[b] + std::log(std::max(priors[b], 1e-12)) +
+                                      static_cast<double>(spec.gumbel_c_scale) * (qb - 0.5) * 4.0;
+                    return sa > sb;
+                });
+                world_order.resize(keep);
+            }
+
+            uint32_t sims_in_world = 0;
+            for (size_t slot : world_order) {
+                if (total_sims > 0 && elapsed_ms() >= eff_max_ms * 0.96) {
+                    break;
+                }
+                const uint32_t auth_i = pool[slot].auth_idx;
+                auto sit = auth_to_shadow_k.find(auth_i);
+                if (sit == auth_to_shadow_k.end()) {
+                    continue;
+                }
+                const uint32_t shadow_i = sit->second;
+                if (shadow_i >= sctx_k.legal_actions.size()) {
+                    continue;
+                }
+
+                const uint32_t sim_err_before = g_env.script_errors;
+                std::string sim_err;
+                intptr_t pd_sim = BuildShadowDuelWorld(spec, det_seed_k, &sim_err);
+                if (pd_sim == 0) {
+                    continue;
+                }
+                DecisionContext sim_root;
+                if (!AdvanceShadowToPrompt(pd_sim, spec.decision_type, spec.player, sim_root, &sim_err) ||
+                    shadow_i >= sim_root.legal_actions.size()) {
+                    end_duel(pd_sim);
+                    continue;
+                }
+
+                // Force root action directly in the determinized shadow world.
+                const LegalAction& root_act = sim_root.legal_actions[shadow_i];
+                if (root_act.is_bytes_response) {
+                    uint8_t resp_buf[512]{};
+                    const size_t nb = std::min(root_act.raw_responseb.size(), sizeof(resp_buf));
+                    if (nb > 0) std::memcpy(resp_buf, root_act.raw_responseb.data(), nb);
+                    set_responseb(pd_sim, resp_buf);
+                } else {
+                    set_responsei(pd_sim, root_act.raw_responsei);
+                }
+
+                OnnxPolicyValueAgent sim_p0(eval_view, ir_db, 0.0f, det_seed_k ^ 0x11111111U, false);
+                OnnxPolicyValueAgent sim_p1(eval_view, ir_db, 0.0f, det_seed_k ^ 0x22222222U, false);
+
+                const DuelResult r = DriveDuelLoop(
+                    pd_sim,
+                    sim_cfg,
+                    sim_p0,
+                    sim_p1,
+                    ir_db,
+                    nullptr,
+                    false,
+                    spec.player,
+                    det_seed_k,
+                    0,
+                    false,
+                    false,
+                    look_steps,
+                    q_extra,
+                    0U,
+                    nullptr);
+                end_duel(pd_sim);
+
+                if (r.retry_count > 0 || g_env.script_errors > sim_err_before) {
+                    continue;
+                }
+
+                double leaf_val = out.root_win_prob;
+                if (r.winner == static_cast<int>(spec.player)) {
+                    leaf_val = 1.0;
+                } else if (r.winner != -1) {
+                    leaf_val = 0.0;
+                } else if (r.has_sample_context) {
+                    DecisionContext leaf_ctx = r.sample_context;
+                    leaf_ctx.public_history = &r.sample_history;
+                    leaf_ctx.belief = spec.has_belief ? &spec.belief : nullptr;
+                    const TensorObservation leaf_obs = encoder.Encode(leaf_ctx, leaf_ctx.belief);
+                    const OnnxEvalResult leaf_ev = evaluator->Evaluate(leaf_obs);
+                    if (std::isfinite(leaf_ev.value)) {
+                        leaf_val = std::clamp(0.5 * (static_cast<double>(leaf_ev.value) + 1.0), 0.0, 1.0);
+                    }
+                }
+
+                q_sum[slot] += leaf_val;
+                ++visits[slot];
+                ++total_sims;
+                ++sims_in_world;
+            }
+            if (sims_in_world > 0) {
+                ++out.shadow_worlds_run;
+            }
+        }
+
+        if (total_sims == 0 || out.shadow_worlds_run == 0) {
+            return finish("no_world_evaluated");
+        }
+
+        out.auth_q_values.assign(spec.legal_actions.size(), out.root_win_prob);
+        out.auth_visits.assign(spec.legal_actions.size(), 0U);
+        out.candidates.reserve(max_pool);
+
+        for (size_t i = 0; i < max_pool; ++i) {
+            const uint32_t auth_i = pool[i].auth_idx;
+            const double mean_q = (visits[i] > 0) ? (q_sum[i] / static_cast<double>(visits[i])) : out.root_win_prob;
+            out.auth_q_values[auth_i] = mean_q;
+            out.auth_visits[auth_i] = visits[i];
+            ShadowLookaheadCandidate cand;
+            cand.auth_action_index = auth_i;
+            cand.auth_action_id = spec.legal_actions[auth_i].action_id;
+            cand.shadow_action_index = pool[i].shadow_idx;
+            cand.prior = priors[i];
+            cand.q_value = mean_q;
+            cand.visits = visits[i];
+            out.candidates.push_back(cand);
+        }
+
+        // Rank candidates by aggregated Q across determinized worlds (with prior tie-break).
+        std::stable_sort(out.candidates.begin(), out.candidates.end(),
+                         [&](const ShadowLookaheadCandidate& a, const ShadowLookaheadCandidate& b) {
+            const bool va = a.visits > 0;
+            const bool vb = b.visits > 0;
+            if (va != vb) return va > vb;
+            const double sa = a.q_value + 1e-4 * a.prior;
+            const double sb = b.q_value + 1e-4 * b.prior;
+            if (sa != sb) return sa > sb;
+            if (a.visits != b.visits) return a.visits > b.visits;
+            return a.prior > b.prior;
+        });
+
+        out.recommended_auth_index = out.candidates[0].auth_action_index;
+        out.recommended_action_id = out.candidates[0].auth_action_id;
+        out.shadow_used = true;
+        return finish("");
+    } catch (const std::exception& e) {
+        return finish(std::string("exception:") + e.what());
+    } catch (...) {
+        return finish("unknown_exception");
+    }
 }
 
 } // namespace ygo_ai

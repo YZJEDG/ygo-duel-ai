@@ -286,12 +286,28 @@ nlohmann::json EvaluateSingleAdviceJson(
     const ygo_ai::CardIRDatabase* ir_db,
     uint32_t default_top_k,
     const std::string& cdb_path = "assets/cards.cdb",
-    const std::string& extra_script_dir = "") {
+    const std::string& extra_script_dir = "",
+    const ygo_ai::IPolicyValueEvaluator* shadow_evaluator = nullptr,
+    bool shadow_lookahead_enabled = false,
+    uint32_t shadow_k = 3,
+    double shadow_max_ms = 200.0,
+    const std::string& root_search_mode = "puct") {
     const uint32_t eff_top_k = std::max<uint32_t>(1U, req.value("top_k", default_top_k));
     ygo_ai::DecisionContext ctx;
     std::vector<ygo_ai::PublicHistoryEvent> pub_hist;
+    std::vector<uint32_t> opp_revealed_codes;
     ygo_ai::BeliefSnapshot belief_snap;
     bool has_belief = false;
+
+    auto collect_revealed_codes = [&](const nlohmann::json& jarr) {
+        if (!jarr.is_array()) return;
+        for (const auto& v : jarr) {
+            if (v.is_number_unsigned() || v.is_number_integer()) {
+                const uint32_t code = v.get<uint32_t>() & 0x7FFFFFFFU;
+                if (code != 0) opp_revealed_codes.push_back(code);
+            }
+        }
+    };
 
     if (req.value("mode", "") == "sample_duel") {
         ygo_ai::DuelConfig cfg;
@@ -361,6 +377,12 @@ nlohmann::json EvaluateSingleAdviceJson(
         if (!CheckJsonStateFoW(ctx.state, &fow_err)) {
             return {{"ok", false}, {"error", fow_err}};
         }
+        if (req["state"].contains("opp_revealed_codes")) {
+            collect_revealed_codes(req["state"]["opp_revealed_codes"]);
+        }
+        if (req.contains("opp_revealed_codes")) {
+            collect_revealed_codes(req["opp_revealed_codes"]);
+        }
         if (req.contains("public_history")) {
             pub_hist = ParsePublicHistoryJson(req["public_history"]);
             ctx.public_history = &pub_hist;
@@ -389,6 +411,123 @@ nlohmann::json EvaluateSingleAdviceJson(
         advice = pv_agent->EvaluateAdvice(ctx, eff_top_k);
     } else {
         return {{"ok", false}, {"error", "No advisor agent initialized"}};
+    }
+
+    // M15: Shadow ygopro-core lookahead (phase 1: macro IdleCmd/BattleCmd with >=2 legal actions only).
+    const bool req_shadow = req.value("shadow_lookahead", false);
+    const bool want_shadow = shadow_lookahead_enabled || req_shadow;
+    const uint32_t eff_shadow_k = std::clamp<uint32_t>(req.value("shadow_k", shadow_k), 1U, 16U);
+    const double eff_shadow_max_ms = std::clamp(req.value("shadow_max_ms", shadow_max_ms), 50.0, 500.0);
+    const std::string eff_root_mode = req.value("root_search_mode", root_search_mode);
+    const bool is_macro_window =
+        (ctx.type == ygo_ai::DecisionType::IdleCmd || ctx.type == ygo_ai::DecisionType::BattleCmd);
+
+    bool shadow_used = false;
+    uint32_t shadow_k_out = want_shadow ? eff_shadow_k : 0U;
+    uint32_t shadow_intersect_count = 0U;
+    double shadow_ms = 0.0;
+    std::string shadow_fallback_reason;
+
+    if (want_shadow) {
+        if (!is_macro_window) {
+            shadow_fallback_reason = "skipped_micro_window";
+        } else if (ctx.legal_actions.size() < 2) {
+            shadow_fallback_reason = "insufficient_legal_actions";
+        } else if (!shadow_evaluator || !shadow_evaluator->IsLoaded()) {
+            shadow_fallback_reason = "no_evaluator";
+        } else {
+            try {
+                // Compute full authoritative root logits for prior weighting across intersected candidates.
+                std::vector<float> root_logits;
+                float root_val = advice.root_value;
+                bool has_root_eval = false;
+                ygo_ai::TensorEncoder sh_enc(ir_db);
+                const ygo_ai::TensorObservation root_obs = sh_enc.Encode(ctx, ctx.belief);
+                const ygo_ai::OnnxEvalResult root_ev = shadow_evaluator->Evaluate(root_obs);
+                if (root_ev.logits.size() == ctx.legal_actions.size()) {
+                    root_logits = root_ev.logits;
+                    root_val = std::isfinite(root_ev.value) ? std::clamp(root_ev.value, -1.0f, 1.0f) : advice.root_value;
+                    has_root_eval = true;
+                }
+
+                ygo_ai::ShadowSnapshotSpec spec;
+                spec.decision_type = ctx.type;
+                spec.player = ctx.player;
+                spec.turn_summon_count = ctx.turn_summon_count;
+                spec.state = ctx.state;
+                spec.public_history = pub_hist;
+                spec.legal_actions = ctx.legal_actions;
+                spec.opp_revealed_codes = opp_revealed_codes;
+                spec.belief = belief_snap;
+                spec.has_belief = has_belief;
+                spec.cdb_path = cdb_path;
+                spec.script_dir = "third_party/ygopro-scripts";
+                spec.extra_script_dir = extra_script_dir;
+                spec.shadow_k = eff_shadow_k;
+                spec.shadow_max_ms = eff_shadow_max_ms;
+                spec.root_search_mode = (eff_root_mode == "gumbel") ? "gumbel" : "puct";
+                spec.seed = static_cast<uint32_t>(
+                    (ctx.state.turn_count * 2654435761U) ^
+                    (static_cast<uint32_t>(ctx.state.phase) * 40503U) ^
+                    (static_cast<uint32_t>(ctx.legal_actions.size()) * 12289U) ^
+                    42U);
+
+                const ygo_ai::ShadowLookaheadResult sh_res = ygo_ai::EvaluateShadowLookahead(
+                    spec,
+                    shadow_evaluator,
+                    ir_db,
+                    has_root_eval ? &root_logits : nullptr,
+                    root_val,
+                    has_root_eval);
+
+                shadow_k_out = sh_res.shadow_k;
+                shadow_intersect_count = sh_res.shadow_intersect_count;
+                shadow_ms = sh_res.shadow_ms;
+                shadow_fallback_reason = sh_res.fallback_reason;
+
+                if (sh_res.shadow_used && sh_res.recommended_auth_index < ctx.legal_actions.size()) {
+                    shadow_used = true;
+                    advice.recommended_index = sh_res.recommended_auth_index;
+                    advice.root_value = sh_res.root_value;
+                    advice.root_win_prob = sh_res.root_win_prob;
+
+                    // Refresh top_candidates using shadow-evaluated Q values and visit counts.
+                    std::vector<ygo_ai::ActionAdviceItem> merged;
+                    merged.reserve(sh_res.candidates.size());
+                    for (const auto& sc : sh_res.candidates) {
+                        if (sc.auth_action_index >= ctx.legal_actions.size()) continue;
+                        const auto& act = ctx.legal_actions[sc.auth_action_index];
+                        ygo_ai::ActionAdviceItem item;
+                        item.action_id = act.action_id;
+                        item.category = act.category;
+                        item.card_code = act.card_code;
+                        item.desc_id = act.desc_id;
+                        item.location = act.location;
+                        item.sequence = act.sequence;
+                        item.logit = (has_root_eval && sc.auth_action_index < root_logits.size() &&
+                                      std::isfinite(root_logits[sc.auth_action_index]))
+                                         ? root_logits[sc.auth_action_index]
+                                         : 0.0f;
+                        item.prior = sc.prior;
+                        item.q_value = sc.q_value;
+                        item.visits = sc.visits;
+                        merged.push_back(std::move(item));
+                    }
+                    if (!merged.empty()) {
+                        if (merged.size() > eff_top_k) {
+                            merged.resize(eff_top_k);
+                        }
+                        advice.top_candidates = std::move(merged);
+                    }
+                }
+            } catch (const std::exception& e) {
+                shadow_used = false;
+                shadow_fallback_reason = std::string("shadow_exception:") + e.what();
+            } catch (...) {
+                shadow_used = false;
+                shadow_fallback_reason = "shadow_unknown_exception";
+            }
+        }
     }
 
     nlohmann::json cands = nlohmann::json::array();
@@ -427,7 +566,12 @@ nlohmann::json EvaluateSingleAdviceJson(
         {"telemetry", {
             {"search_ms", std::round(advice.search_ms * 1000.0) / 1000.0},
             {"tt_hits", advice.tt_hits},
-            {"folded_actions", advice.folded_actions}
+            {"folded_actions", advice.folded_actions},
+            {"shadow_used", shadow_used},
+            {"shadow_k", shadow_k_out},
+            {"shadow_intersect_count", shadow_intersect_count},
+            {"shadow_ms", std::round(shadow_ms * 1000.0) / 1000.0},
+            {"shadow_fallback_reason", shadow_fallback_reason}
         }}
     };
 }
@@ -441,7 +585,11 @@ int RunAdviseJsonMode(
     double search_max_ms,
     const ygo_ai::CardIRDatabase* ir_db,
     const std::string& cdb_path = "assets/cards.cdb",
-    const std::string& extra_script_dir = "") {
+    const std::string& extra_script_dir = "",
+    bool shadow_lookahead = false,
+    uint32_t shadow_k = 3,
+    double shadow_max_ms = 200.0,
+    const std::string& root_search_mode = "puct") {
     std::string raw_text;
     if (input_spec == "-") {
         std::ostringstream oss;
@@ -485,7 +633,8 @@ int RunAdviseJsonMode(
     }
 
     const nlohmann::json out = EvaluateSingleAdviceJson(
-        req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k, cdb_path, extra_script_dir);
+        req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k, cdb_path, extra_script_dir,
+        model.get(), shadow_lookahead, shadow_k, shadow_max_ms, root_search_mode);
     std::cout << out.dump(2) << "\n";
     return out.value("ok", false) ? 0 : 1;
 }
@@ -498,7 +647,11 @@ int RunAdviseStdioMode(
     double search_max_ms,
     const ygo_ai::CardIRDatabase* ir_db,
     const std::string& cdb_path = "assets/cards.cdb",
-    const std::string& extra_script_dir = "") {
+    const std::string& extra_script_dir = "",
+    bool shadow_lookahead = false,
+    uint32_t shadow_k = 3,
+    double shadow_max_ms = 200.0,
+    const std::string& root_search_mode = "puct") {
     const std::string model_path = model_path_in.empty() ? std::string(kDefaultAdviseModelPath) : model_path_in;
     auto model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
     std::string oerr;
@@ -532,7 +685,8 @@ int RunAdviseStdioMode(
                 break;
             }
             const nlohmann::json out = EvaluateSingleAdviceJson(
-                req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k, cdb_path, extra_script_dir);
+                req, &pv_agent, ns_agent.get(), model_path, agent_mode, ir_db, top_k, cdb_path, extra_script_dir,
+                model.get(), shadow_lookahead, shadow_k, shadow_max_ms, root_search_mode);
             std::cout << out.dump() << "\n" << std::flush;
         } catch (const std::exception& e) {
             std::cout << nlohmann::json({{"ok", false}, {"error", std::string("advise-stdio error: ") + e.what()}}).dump()
@@ -877,6 +1031,9 @@ int main(int argc, char* argv[]) {
     bool enable_side = false;
     std::string advise_json_path;
     bool advise_stdio = false;
+    bool shadow_lookahead = false;
+    uint32_t shadow_k = 3;
+    double shadow_max_ms = 200.0;
     std::string analyze_yrp_json_path;
     uint32_t top_k = 3;
     double blunder_threshold = -0.15;
@@ -979,6 +1136,12 @@ int main(int argc, char* argv[]) {
             advise_json_path = argv[++i];
         } else if (arg == "--advise-stdio") {
             advise_stdio = true;
+        } else if (arg == "--shadow-lookahead") {
+            shadow_lookahead = true;
+        } else if (arg == "--shadow-k" && i + 1 < argc) {
+            shadow_k = std::clamp<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 1U, 16U);
+        } else if (arg == "--shadow-max-ms" && i + 1 < argc) {
+            shadow_max_ms = std::clamp(std::stod(argv[++i]), 50.0, 500.0);
         } else if (arg == "--analyze-yrp-json" && i + 1 < argc) {
             analyze_yrp_json_path = argv[++i];
         } else if (arg == "--top-k" && i + 1 < argc) {
@@ -1059,7 +1222,11 @@ int main(int argc, char* argv[]) {
                 search_max_ms,
                 ir_ok_cmd ? &ir_db_cmd : nullptr,
                 cdb_path,
-                extra_script_dir);
+                extra_script_dir,
+                shadow_lookahead,
+                shadow_k,
+                shadow_max_ms,
+                root_search_mode);
         }
         if (tcp_host_port > 0) {
             ygo_ai::TcpHostConfig hcfg;
@@ -1089,7 +1256,11 @@ int main(int argc, char* argv[]) {
                 search_max_ms,
                 ir_ok_cmd ? &ir_db_cmd : nullptr,
                 cdb_path,
-                extra_script_dir);
+                extra_script_dir,
+                shadow_lookahead,
+                shadow_k,
+                shadow_max_ms,
+                root_search_mode);
         }
         return RunAnalyzeYrpJsonMode(
             analyze_yrp_json_path,

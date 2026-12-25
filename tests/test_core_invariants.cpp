@@ -1308,6 +1308,224 @@ void TestM16PcrAndGumbelInvariants(const ygo_ai::CardIRDatabase& ir_db) {
 #endif
 }
 
+void TestM15ShadowLookaheadInvariants(const ygo_ai::CardIRDatabase& ir_db) {
+    // 1. Capture real macro IdleCmd and BattleCmd snapshots from an authentic duel.
+    ygo_ai::DuelConfig cfg;
+    cfg.cdb_path = "assets/cards.cdb";
+    cfg.script_dir = "third_party/ygopro-scripts";
+    cfg.deck0_path = "assets/decks/test_vanilla_p0.ydk";
+    cfg.deck1_path = "assets/decks/test_vanilla_p1.ydk";
+    cfg.seed = 20261501ULL;
+    cfg.max_turns = 12;
+    cfg.max_decisions = 200;
+
+    ygo_ai::DecisionContext idle_ctx;
+    std::vector<ygo_ai::PublicHistoryEvent> idle_hist;
+    ygo_ai::BeliefSnapshot idle_belief;
+    bool got_idle = false;
+
+    ygo_ai::DecisionContext battle_ctx;
+    std::vector<ygo_ai::PublicHistoryEvent> battle_hist;
+    ygo_ai::BeliefSnapshot battle_belief;
+    bool got_battle = false;
+
+    cfg.on_decision = [&](const ygo_ai::DecisionContext& dctx, uint32_t) {
+        if (!got_idle && dctx.type == ygo_ai::DecisionType::IdleCmd &&
+            dctx.legal_actions.size() >= 2 && dctx.state.lp[0] > 0 && dctx.state.lp[1] > 0) {
+            idle_ctx = dctx;
+            idle_ctx.public_history = nullptr;
+            idle_ctx.belief = nullptr;
+            if (dctx.public_history) idle_hist = *dctx.public_history;
+            if (dctx.belief) idle_belief = *dctx.belief;
+            got_idle = true;
+        }
+        if (!got_battle && dctx.type == ygo_ai::DecisionType::BattleCmd &&
+            dctx.legal_actions.size() >= 2 && dctx.state.lp[0] > 0 && dctx.state.lp[1] > 0) {
+            battle_ctx = dctx;
+            battle_ctx.public_history = nullptr;
+            battle_ctx.belief = nullptr;
+            if (dctx.public_history) battle_hist = *dctx.public_history;
+            if (dctx.belief) battle_belief = *dctx.belief;
+            got_battle = true;
+        }
+    };
+
+    ygo_ai::IRHeuristicAgent a0(&ir_db, 1501);
+    ygo_ai::IRHeuristicAgent a1(&ir_db, 1502);
+    ygo_ai::DuelRunner(cfg).RunMatch(a0, a1, &ir_db);
+    Expect(got_idle, "M15 captured real IdleCmd snapshot");
+    Expect(got_battle, "M15 captured real BattleCmd snapshot");
+
+    // Lightweight mock evaluator so unit test does not depend on external ONNX file availability.
+    class StubEvaluator final : public ygo_ai::IPolicyValueEvaluator {
+    public:
+        bool IsLoaded() const override { return true; }
+        size_t ExpectedGlobalDim() const override { return ygo_ai::kGlobalFeatDim; }
+        size_t ExpectedEntityDim() const override { return ygo_ai::kEntityFeatDim; }
+        size_t ExpectedActionDim() const override { return ygo_ai::kActionFeatDim; }
+        bool HasHistoryInput() const override { return true; }
+        ygo_ai::OnnxEvalResult Evaluate(const ygo_ai::TensorObservation& obs) const override {
+            ygo_ai::OnnxEvalResult r;
+            const size_t n = obs.action_feats.size();
+            r.logits.assign(n, 0.0f);
+            for (size_t i = 0; i < n; ++i) {
+                r.logits[i] = static_cast<float>(0.05 * static_cast<double>(n - i));
+            }
+            r.value = 0.1f;
+            return r;
+        }
+    };
+    StubEvaluator stub_eval;
+
+    auto verify_auth_action = [](const ygo_ai::ShadowLookaheadResult& res,
+                                 const std::vector<ygo_ai::LegalAction>& auth,
+                                 const char* label) {
+        Expect(res.shadow_used, label);
+        Expect(res.shadow_intersect_count >= 2, "M15 shadow intersect_count >= 2");
+        Expect(res.fallback_reason.empty(), "M15 shadow success has empty fallback_reason");
+        Expect(res.recommended_auth_index < auth.size(), "M15 recommended_auth_index in range");
+        bool found_id = false;
+        for (const auto& a : auth) {
+            if (a.action_id == res.recommended_action_id) {
+                found_id = true;
+                break;
+            }
+        }
+        Expect(found_id, "M15 recommended_action_id strictly belongs to authoritative legal_actions");
+    };
+
+    // 2. Normal IdleCmd shadow K=3 lookahead
+    if (got_idle) {
+        ygo_ai::ShadowSnapshotSpec spec;
+        spec.decision_type = idle_ctx.type;
+        spec.player = idle_ctx.player;
+        spec.turn_summon_count = idle_ctx.turn_summon_count;
+        spec.state = idle_ctx.state;
+        spec.public_history = idle_hist;
+        spec.legal_actions = idle_ctx.legal_actions;
+        spec.belief = idle_belief;
+        spec.has_belief = true;
+        spec.cdb_path = "assets/cards.cdb";
+        spec.script_dir = "third_party/ygopro-scripts";
+        spec.shadow_k = 3;
+        spec.shadow_max_ms = 200.0;
+        spec.lookahead_steps = 1;
+        spec.quiescent_extra_steps = 1;
+        spec.seed = 1515;
+
+        const auto res = ygo_ai::EvaluateShadowLookahead(spec, &stub_eval, &ir_db);
+        std::cout << "[INFO] M15 IdleCmd shadow: used=" << res.shadow_used
+                  << " worlds=" << res.shadow_worlds_run
+                  << " intersect=" << res.shadow_intersect_count
+                  << " ms=" << res.shadow_ms
+                  << " rec_id=" << res.recommended_action_id
+                  << " reason=" << res.fallback_reason << "\n";
+        verify_auth_action(res, idle_ctx.legal_actions, "M15 IdleCmd shadow_used == true");
+        Expect(res.shadow_k == 3, "M15 IdleCmd shadow_k == 3");
+        Expect(res.shadow_ms < 500.0, "M15 IdleCmd shadow_ms bounded under hard cap");
+    }
+
+    // 3. Normal BattleCmd shadow K=3 lookahead
+    if (got_battle) {
+        ygo_ai::ShadowSnapshotSpec spec;
+        spec.decision_type = battle_ctx.type;
+        spec.player = battle_ctx.player;
+        spec.turn_summon_count = battle_ctx.turn_summon_count;
+        spec.state = battle_ctx.state;
+        spec.public_history = battle_hist;
+        spec.legal_actions = battle_ctx.legal_actions;
+        spec.belief = battle_belief;
+        spec.has_belief = true;
+        spec.cdb_path = "assets/cards.cdb";
+        spec.script_dir = "third_party/ygopro-scripts";
+        spec.shadow_k = 3;
+        spec.shadow_max_ms = 200.0;
+        spec.lookahead_steps = 1;
+        spec.quiescent_extra_steps = 1;
+        spec.seed = 1516;
+
+        const auto res = ygo_ai::EvaluateShadowLookahead(spec, &stub_eval, &ir_db);
+        std::cout << "[INFO] M15 BattleCmd shadow: used=" << res.shadow_used
+                  << " worlds=" << res.shadow_worlds_run
+                  << " intersect=" << res.shadow_intersect_count
+                  << " ms=" << res.shadow_ms
+                  << " rec_id=" << res.recommended_action_id
+                  << " reason=" << res.fallback_reason << "\n";
+        verify_auth_action(res, battle_ctx.legal_actions, "M15 BattleCmd shadow_used == true");
+        Expect(res.shadow_ms < 500.0, "M15 BattleCmd shadow_ms bounded under hard cap");
+    }
+
+    // 4. Micro sub-window (SelectCard) must NOT trigger shadow lookahead.
+    {
+        ygo_ai::ShadowSnapshotSpec micro_spec;
+        micro_spec.decision_type = ygo_ai::DecisionType::SelectCard;
+        micro_spec.player = 0;
+        micro_spec.state = got_idle ? idle_ctx.state : ygo_ai::FullDuelState{};
+        micro_spec.legal_actions = {
+            {0, "select_card", 100, 0, 0x04, 0, 0, {}, false},
+            {1, "select_card", 200, 0, 0x04, 1, 1, {}, false},
+        };
+        const auto res = ygo_ai::EvaluateShadowLookahead(micro_spec, &stub_eval, &ir_db);
+        Expect(!res.shadow_used, "M15 micro SelectCard shadow_used == false");
+        Expect(res.fallback_reason == "unsupported_decision_type", "M15 micro SelectCard fallback reason");
+    }
+
+    // 5. Corrupt / conflicting / FoW-violating snapshots must degrade gracefully without crashing.
+    {
+        ygo_ai::ShadowSnapshotSpec bad_lp;
+        bad_lp.decision_type = ygo_ai::DecisionType::IdleCmd;
+        bad_lp.player = 0;
+        bad_lp.state.perspective_player = 0;
+        bad_lp.state.turn_player = 0;
+        bad_lp.state.lp[0] = 0;
+        bad_lp.state.lp[1] = 8000;
+        bad_lp.legal_actions = {
+            {0, "to_ep", 0, 0, 0, 0, 7, {}, false},
+            {1, "to_bp", 0, 0, 0, 0, 6, {}, false},
+        };
+        const auto r_lp = ygo_ai::EvaluateShadowLookahead(bad_lp, &stub_eval, &ir_db);
+        Expect(!r_lp.shadow_used && r_lp.fallback_reason == "invalid_lp", "M15 invalid LP degrades cleanly");
+
+        ygo_ai::ShadowSnapshotSpec bad_fow = bad_lp;
+        bad_fow.state.lp[0] = 8000;
+        ygo_ai::CardInstanceState leaked;
+        leaked.code = 14558127U;
+        leaked.controller = 1;
+        leaked.location = 0x02U; // LOCATION_HAND
+        leaked.position = 0x08U; // POS_FACEDOWN_DEFENSE
+        leaked.is_masked = true;
+        bad_fow.state.field_cards.push_back(leaked);
+        const auto r_fow = ygo_ai::EvaluateShadowLookahead(bad_fow, &stub_eval, &ir_db);
+        std::cout << "[INFO] M15 bad_fow reason=" << r_fow.fallback_reason << "\n";
+        Expect(!r_fow.shadow_used && r_fow.fallback_reason == "fow_violation", "M15 FoW violation degrades cleanly");
+
+        ygo_ai::ShadowSnapshotSpec bad_slot = bad_lp;
+        bad_slot.state.lp[0] = 8000;
+        ygo_ai::CardInstanceState c1;
+        c1.code = 89631139U;
+        c1.controller = 0;
+        c1.location = 0x04U;
+        c1.sequence = 0;
+        c1.position = 0x01U;
+        bad_slot.state.field_cards.push_back(c1);
+        bad_slot.state.field_cards.push_back(c1); // duplicate slot
+        const auto r_slot = ygo_ai::EvaluateShadowLookahead(bad_slot, &stub_eval, &ir_db);
+        Expect(!r_slot.shadow_used && r_slot.fallback_reason == "conflicting_field_slot", "M15 conflicting slot degrades cleanly");
+
+        ygo_ai::ShadowSnapshotSpec bad_actions = bad_lp;
+        bad_actions.state.lp[0] = 8000;
+        bad_actions.state.turn_count = 1;
+        bad_actions.state.phase = PHASE_MAIN1;
+        bad_actions.legal_actions = {
+            {0, "summon", 99999999U, 0, 0x02, 0, 0, {}, false},
+            {1, "activate", 99999998U, 0, 0x02, 1, 5, {}, false},
+        };
+        const auto r_int = ygo_ai::EvaluateShadowLookahead(bad_actions, &stub_eval, &ir_db);
+        std::cout << "[INFO] M15 bad_actions reason=" << r_int.fallback_reason << "\n";
+        Expect(!r_int.shadow_used && r_int.fallback_reason == "insufficient_intersect", "M15 insufficient intersect degrades cleanly");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1334,6 +1552,7 @@ int main() {
     TestNeuralSearchFoldingAndTT(ir_db);
     TestMoveAdviceInvariants(ir_db);
     TestM16PcrAndGumbelInvariants(ir_db);
+    TestM15ShadowLookaheadInvariants(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";
