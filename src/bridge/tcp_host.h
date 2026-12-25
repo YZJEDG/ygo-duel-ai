@@ -30,6 +30,26 @@ struct TcpHostConfig {
     uint32_t timeout_ms = 30000;
 };
 
+struct TcpLobbyConfig {
+    std::string bind_addr = "127.0.0.1";
+    uint16_t port = 7911;
+    std::string cdb_path = "assets/cards.cdb";
+    std::string script_dir = "third_party/ygopro-scripts";
+    std::string extra_script_dir;
+    std::string default_mode = "single"; // single | match | tag (used when join password has no S#/M#/T# prefix)
+    bool tag_mode = false;
+    std::string room_pass;
+    uint32_t start_lp = 0; // 0 => auto (8000 single/match / 16000 tag)
+    uint32_t start_hand = 5;
+    uint32_t draw_count = 1;
+    uint16_t time_limit = 180;
+    uint32_t server_version = 0x1360;
+    bool auto_start_when_all_ready = true;
+    uint32_t max_duels = 0; // 0 => serve indefinitely (across all rooms)
+    std::string replay_dir = "data/replays/human"; // base dir (1v1/ & tag/); empty disables auto-save
+};
+
 int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db);
+int RunTcpLobbyMode(const TcpLobbyConfig& cfg);
 
 } // namespace ygo_ai

@@ -347,11 +347,15 @@ def _build_collection_plan(
     pfsp: bool = False,
     pfsp_stats: dict | None = None,
     stress_decks: List[Path] | None = None,
+    human_decks: List[Path] | None = None,
+    l1_human_deck_ratio: float = 0.0,
 ) -> List[Tuple[str, int, int, Path, Path, str, Path | None]]:
     """Return list of (label, pairs, seed, deck0, deck1, p1_kind, p1_onnx).
 
     When pfsp=True, prioritizes harder historical pool opponents by w_i ~ (1 - wr_i)^2 + 0.05
     and mixes in M8 stress decks alongside regular pool decks and ir_heuristic.
+    When human_decks is non-empty and l1_human_deck_ratio > 0, mixes L1 free self-play
+    pairs using validated extracted human decks with fresh random seeds and seat swaps.
     """
     valid_pool = [p for p in pool_paths if p.exists()]
     heur_pairs = max(1, int(round(total_pairs * (0.20 if pfsp else 0.15)))) if total_pairs >= 4 else 0
@@ -363,11 +367,20 @@ def _build_collection_plan(
     def _chunk_count(cat_pairs: int, single_cap: int) -> int:
         if cat_pairs <= 0:
             return 0
-        if len(decks) <= 1:
+        if len(decks) <= 1 and not human_decks:
             return max(1, min(single_cap, cat_pairs))
         return max(min(single_cap, cat_pairs), (cat_pairs + 2) // 3)
 
     def _pick_decks() -> Tuple[Path, Path]:
+        if human_decks and l1_human_deck_ratio > 0.0 and rng.random() < l1_human_deck_ratio:
+            d0 = rng.choice(human_decks)
+            if len(human_decks) >= 2 and rng.random() < 0.7:
+                d1 = rng.choice(human_decks)
+            elif rng.random() < 0.5:
+                d1 = rng.choice(decks)
+            else:
+                d1 = d0
+            return d0, d1
         if pfsp and stress_decks and rng.random() < 0.25:
             d0 = rng.choice(decks)
             d1 = rng.choice(stress_decks)
@@ -457,6 +470,119 @@ def _stream_merge_and_convert(
         merged_jsonl.unlink(missing_ok=True)
 
 
+def _scan_human_replays(
+    python_exe: str,
+    harness: Path,
+    champion_onnx: Path,
+    live_human_dir: Path,
+    human_shards_dir: Path,
+    human_decks_dir: Path,
+    human_manifest: Path,
+    gamma: float,
+    min_steps: int = 6,
+) -> dict:
+    yrp_script = Path(__file__).resolve().parent / "yrp_to_shard.py"
+    if not yrp_script.exists():
+        return {"ok": False, "error": f"missing {yrp_script}"}
+    cmd = [
+        python_exe,
+        str(yrp_script),
+        "--scan-dir", str(live_human_dir),
+        "--out-dir", str(human_shards_dir),
+        "--decks-out", str(human_decks_dir),
+        "--manifest", str(human_manifest),
+        "--harness", str(harness),
+        "--model", str(champion_onnx),
+        "--gamma", f"{gamma:.6f}",
+        "--min-steps", str(min_steps),
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_worker_env(),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"yrp_to_shard scan failed (rc={proc.returncode}): {proc.stderr[-500:]}")
+    out = proc.stdout.strip()
+    if not out:
+        return {"ok": True, "newly_exported": 0, "skipped_dedup": 0}
+    idx = out.rfind("\n{")
+    blob = out[idx + 1 :] if idx >= 0 else out
+    return json.loads(blob)
+
+
+def _load_human_decks(human_decks_dir: Path) -> List[Path]:
+    if not human_decks_dir.is_dir():
+        return []
+    return sorted(human_decks_dir.glob("*.ydk"))
+
+
+def _load_pending_l2_replays(manifest_path: Path, max_per_game: int, max_batch: int) -> List[dict]:
+    if max_per_game <= 0 or max_batch <= 0 or not manifest_path.exists():
+        return []
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    replays = doc.get("replays", {})
+    if not isinstance(replays, dict):
+        return []
+    pending: List[dict] = []
+    for sha, rec in replays.items():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status") != "exported":
+            continue
+        if int(rec.get("l2_done", 0) or 0) >= max_per_game:
+            continue
+        if not (bool(rec.get("deck0_valid")) and bool(rec.get("deck1_valid"))):
+            continue
+        d0 = Path(str(rec.get("deck0_path", "")))
+        d1 = Path(str(rec.get("deck1_path", "")))
+        if not (d0.exists() and d1.exists()):
+            continue
+        pending.append({
+            "sha": str(sha),
+            "deck0": d0,
+            "deck1": d1,
+            "seed": int(rec.get("seed", 0) or 0),
+            "l2_done": int(rec.get("l2_done", 0) or 0),
+        })
+        if len(pending) >= max_batch:
+            break
+    return pending
+
+
+def _mark_l2_done(manifest_path: Path, shas: List[str]) -> None:
+    if not shas or not manifest_path.exists():
+        return
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    replays = doc.get("replays", {})
+    if not isinstance(replays, dict):
+        return
+    changed = False
+    for sha in shas:
+        rec = replays.get(sha)
+        if isinstance(rec, dict):
+            rec["l2_done"] = int(rec.get("l2_done", 0) or 0) + 1
+            rec["l2_updated_at"] = _utc_iso_now()
+            changed = True
+    if changed:
+        stats = doc.setdefault("stats", {})
+        stats["l2_completed_total"] = sum(
+            int(r.get("l2_done", 0) or 0)
+            for r in replays.values()
+            if isinstance(r, dict) and r.get("status") == "exported"
+        )
+        doc["updated_at"] = _utc_iso_now()
+        _atomic_write_json(manifest_path, doc)
+
+
 def _run_training(
     python_exe: str,
     train_script: Path,
@@ -474,6 +600,11 @@ def _run_training(
     arch_preset: str = "baseline",
     amp: bool = False,
     onnx_rtol: float = 1e-3,
+    human_shards_dir: str = "",
+    human_mix_ratio: float = 0.15,
+    human_max_repeats: int = 3,
+    human_awr_beta: float = 0.5,
+    human_awr_clip: str = "0.05,4.0",
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "train.log"
@@ -498,6 +629,16 @@ def _run_training(
     ]
     if amp:
         cmd.append("--amp")
+    if human_shards_dir and human_mix_ratio > 0.0 and human_max_repeats > 0:
+        hdir = Path(human_shards_dir)
+        if hdir.is_dir() and any(hdir.glob("*.csr.npz")):
+            cmd.extend([
+                "--human-shards-dir", str(hdir.as_posix()),
+                "--human-mix-ratio", f"{human_mix_ratio:g}",
+                "--human-max-repeats", str(human_max_repeats),
+                "--human-awr-beta", f"{human_awr_beta:g}",
+                "--human-awr-clip", str(human_awr_clip),
+            ])
 
     t0 = time.monotonic()
     with log_path.open("w", encoding="utf-8") as lf:
@@ -512,7 +653,7 @@ def _run_training(
         assert proc.stdout is not None
         for line in proc.stdout:
             lf.write(line)
-            if line.startswith(("[train]", "[dataset]", "[epoch", "[early-stop]", "[onnx]", "[watchdog]", "[done]", "[init]")):
+            if line.startswith(("[train]", "[dataset]", "[human-mix]", "[epoch", "[early-stop]", "[onnx]", "[watchdog]", "[done]", "[init]")):
                 print(f"  {line.rstrip()}", flush=True)
         rc = proc.wait()
     wall_s = round(time.monotonic() - t0, 2)
@@ -768,6 +909,17 @@ def main() -> int:
     parser.add_argument("--search-budget", type=int, default=8)
     parser.add_argument("--search-max-ms", type=float, default=40.0)
     parser.add_argument("--tournament-every", type=int, default=0, help="Run M8 tournament every N iters (0=off)")
+    parser.add_argument("--live-human-dir", type=str, default="", help="Live RL: human 1v1 replay dir to scan each iter")
+    parser.add_argument("--human-shards-dir", type=str, default="data/replays/human_shards", help="Live RL: human CSR shards dir (never pruned)")
+    parser.add_argument("--human-decks-dir", type=str, default="data/replays/human_decks", help="Live RL: extracted valid human .ydk dir")
+    parser.add_argument("--human-manifest", type=str, default="data/replays/human_manifest.json", help="Live RL: replay manifest JSON")
+    parser.add_argument("--human-mix-ratio", type=float, default=0.15, help="Live RL: max human mix ratio")
+    parser.add_argument("--human-max-repeats", type=int, default=3, help="Live RL: max repeats per human sample")
+    parser.add_argument("--human-awr-beta", type=float, default=0.5, help="Live RL: AWR beta for human samples")
+    parser.add_argument("--human-awr-clip", type=str, default="0.05,4.0", help="Live RL: AWR weight clip bounds")
+    parser.add_argument("--l1-human-deck-ratio", type=float, default=0.20, help="Live RL: L1 free self-play fraction using human decks")
+    parser.add_argument("--l2-max-replays-per-game", type=int, default=2, help="Live RL: max L2 same-seed counterfactual replays per human game")
+    parser.add_argument("--l2-temp", type=float, default=0.45, help="Live RL: exploration temperature for L2 counterfactual replays")
     parser.add_argument("--python", type=str, default=sys.executable)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
@@ -949,6 +1101,44 @@ def main() -> int:
         pool_paths = _resolve_pool_paths(work_dir, list(state.get("pool", [])))
         pfsp_stats = state.setdefault("pfsp_stats", {})
 
+        # Step 0 (Live RL): Incremental scan of human 1v1 replays -> shards + valid decks + manifest
+        live_rl_enabled = bool(args.live_human_dir)
+        human_decks_now: List[Path] = []
+        pending_l2: List[dict] = []
+        if live_rl_enabled:
+            h_in_dir = Path(args.live_human_dir)
+            h_shards_dir = Path(args.human_shards_dir)
+            h_decks_dir = Path(args.human_decks_dir)
+            h_manifest = Path(args.human_manifest)
+            try:
+                scan_rep = _scan_human_replays(
+                    python_exe=args.python,
+                    harness=harness,
+                    champion_onnx=champion_onnx,
+                    live_human_dir=h_in_dir,
+                    human_shards_dir=h_shards_dir,
+                    human_decks_dir=h_decks_dir,
+                    human_manifest=h_manifest,
+                    gamma=args.gamma,
+                    min_steps=6,
+                )
+                print(
+                    f"  [live-scan] found={scan_rep.get('files_found', 0)} "
+                    f"new={scan_rep.get('newly_exported', 0)} "
+                    f"dedup={scan_rep.get('skipped_dedup', 0)} "
+                    f"short={scan_rep.get('newly_skipped_short', 0)} "
+                    f"total_samples={scan_rep.get('stats', {}).get('total_human_samples', 0)}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"  [live-scan] warning: scan failed ({exc}); continuing iteration", flush=True)
+            human_decks_now = _load_human_decks(h_decks_dir)
+            pending_l2 = _load_pending_l2_replays(
+                h_manifest,
+                max_per_game=max(0, args.l2_max_replays_per_game),
+                max_batch=max(1, min(8, args.workers)),
+            )
+
         # Step 1: Multi-process mixed collection -> stream convert -> delete temp JSONLs
         plan = _build_collection_plan(
             iter_idx=it,
@@ -963,12 +1153,15 @@ def main() -> int:
             pfsp=args.pfsp,
             pfsp_stats=pfsp_stats,
             stress_decks=stress_list,
+            human_decks=human_decks_now if live_rl_enabled else None,
+            l1_human_deck_ratio=args.l1_human_deck_ratio if live_rl_enabled else 0.0,
         )
         worker_jsonls: List[Path] = []
         collect_t0 = time.monotonic()
         collect_failed = False
         games_collected = 0
         draws_total = 0
+        l2_completed_shas: List[str] = []
 
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool_exec:
@@ -994,13 +1187,38 @@ def main() -> int:
                         args.search_budget,
                         args.search_max_ms,
                     )
-                    futs[fut] = (label, p1_kind, p1_onnx)
+                    futs[fut] = (label, p1_kind, p1_onnx, "")
+                for l2_i, l2_item in enumerate(pending_l2):
+                    l2_label = f"l2_{l2_i}"
+                    l2_jsonl = tmp_dir / f"{iter_tag}_{l2_label}.jsonl"
+                    worker_jsonls.append(l2_jsonl)
+                    l2_fut = pool_exec.submit(
+                        _run_collection_batch,
+                        harness,
+                        l2_item["deck0"],
+                        l2_item["deck1"],
+                        1,
+                        l2_item["seed"],
+                        champion_onnx,
+                        "onnx_pv",
+                        champion_onnx,
+                        args.l2_temp,
+                        args.gamma,
+                        l2_jsonl,
+                        f"{iter_tag}:{l2_label}",
+                        args.collect_agent,
+                        args.search_budget,
+                        args.search_max_ms,
+                    )
+                    futs[l2_fut] = (l2_label, "l2_cf", champion_onnx, l2_item["sha"])
                 for fut in concurrent.futures.as_completed(futs):
-                    label, p1_kind, p1_onnx = futs[fut]
+                    label, p1_kind, p1_onnx, l2_sha = futs[fut]
                     res = fut.result()
                     g_cnt = int(res.get("total_games", 0))
                     games_collected += g_cnt
                     draws_total += int(res.get("draws_or_unresolved", 0))
+                    if l2_sha:
+                        l2_completed_shas.append(l2_sha)
                     if args.pfsp and p1_kind == "onnx_pv" and p1_onnx is not None and label.startswith("pool_"):
                         _update_pfsp_stat(
                             pfsp_stats,
@@ -1043,6 +1261,10 @@ def main() -> int:
         if collect_failed:
             print(f"  [skip] Skipping {iter_tag} to preserve healthy champion.", flush=True)
             continue
+
+        if live_rl_enabled and l2_completed_shas:
+            _mark_l2_done(Path(args.human_manifest), l2_completed_shas)
+            print(f"  [live-l2] completed {len(l2_completed_shas)} counterfactual replay pairs (temp={args.l2_temp})", flush=True)
 
         shard_path = shards_dir / f"{iter_tag}.csr.npz"
         merged_jsonl = tmp_dir / f"{iter_tag}_merged.jsonl"
@@ -1102,6 +1324,11 @@ def main() -> int:
                 seed=args.seed_base + it * 31,
                 arch_preset=args.arch_preset,
                 amp=args.amp,
+                human_shards_dir=args.human_shards_dir if live_rl_enabled else "",
+                human_mix_ratio=args.human_mix_ratio,
+                human_max_repeats=args.human_max_repeats,
+                human_awr_beta=args.human_awr_beta,
+                human_awr_clip=args.human_awr_clip,
             )
         except Exception as exc:
             print(f"  [error] Step 2 training failed for {iter_tag}: {exc}", flush=True)

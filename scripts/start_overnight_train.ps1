@@ -31,11 +31,32 @@ param(
     [string]$RelayImport = "",
     [string]$RelayExportPath = "data/runs/relay_from_local.zip",
     [switch]$ExportRelayOnExit,
+    [switch]$LiveLoop,
+    [string]$LiveHumanDir = "data/replays/human/1v1",
+    [string]$HumanShardsDir = "data/replays/human_shards",
+    [string]$HumanDecksDir = "data/replays/human_decks",
+    [string]$HumanManifest = "data/replays/human_manifest.json",
+    [double]$HumanMixRatio = 0.15,
+    [int]$HumanMaxRepeats = 3,
+    [double]$HumanAwrBeta = 0.5,
+    [double]$L1HumanDeckRatio = 0.20,
+    [int]$L2MaxReplaysPerGame = 2,
+    [double]$L2Temp = 0.45,
     [switch]$DryRun
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# Apply M12 LiveLoop tuned defaults when not explicitly overridden
+if ($LiveLoop) {
+    if (-not $PSBoundParameters.ContainsKey("Workers")) {
+        $Workers = 8
+    }
+    if (-not $PSBoundParameters.ContainsKey("BatchSize")) {
+        $BatchSize = 128
+    }
+}
 
 # Ensure UTF-8 console output without mojibake
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -241,6 +262,21 @@ if ($HasHoldout) {
 if ($SeedShardArgs.Count -gt 0) {
     $PyArgs += "--seed-shards"
     $PyArgs += $SeedShardArgs
+}
+if ($LiveLoop) {
+    $PyArgs += @(
+        "--live-human-dir", (To-ArgPath $LiveHumanDir),
+        "--human-shards-dir", (To-ArgPath $HumanShardsDir),
+        "--human-decks-dir", (To-ArgPath $HumanDecksDir),
+        "--human-manifest", (To-ArgPath $HumanManifest),
+        "--human-mix-ratio", "$HumanMixRatio",
+        "--human-max-repeats", "$HumanMaxRepeats",
+        "--human-awr-beta", "$HumanAwrBeta",
+        "--l1-human-deck-ratio", "$L1HumanDeckRatio",
+        "--l2-max-replays-per-game", "$L2MaxReplaysPerGame",
+        "--l2-temp", "$L2Temp"
+    )
+    Write-Host "LiveRL   : ON (workers=$Workers, batch=$BatchSize, human_dir=$LiveHumanDir)" -ForegroundColor Cyan
 }
 if ($AutoResume) {
     $PyArgs += "--resume"

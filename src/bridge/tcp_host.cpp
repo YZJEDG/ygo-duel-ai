@@ -38,14 +38,23 @@ inline int CloseSocketHandle(SocketHandle s) { return close(s); }
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <random>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,21 +70,44 @@ constexpr uint8_t kCtosTpResult = 0x04;
 constexpr uint8_t kCtosPlayerInfo = 0x10;
 constexpr uint8_t kCtosJoinGame = 0x12;
 constexpr uint8_t kCtosTimeConfirm = 0x15;
+constexpr uint8_t kCtosChat = 0x16;
+constexpr uint8_t kCtosHsToDuelist = 0x20;
 constexpr uint8_t kCtosHsReady = 0x22;
+constexpr uint8_t kCtosHsNotReady = 0x23;
+constexpr uint8_t kCtosHsToObserver = 0x24;
+constexpr uint8_t kCtosHsStart = 0x25;
 
 constexpr uint8_t kStocGameMsg = 0x01;
 constexpr uint8_t kStocErrorMsg = 0x02;
 constexpr uint8_t kStocSelectHand = 0x03;
 constexpr uint8_t kStocSelectTp = 0x04;
+constexpr uint8_t kStocHandResult = 0x05;
+constexpr uint8_t kStocTpResult = 0x06;
+constexpr uint8_t kStocChangeSide = 0x07;
+constexpr uint8_t kStocWaitingSide = 0x08;
 constexpr uint8_t kStocDeckCount = 0x09;
 constexpr uint8_t kStocJoinGame = 0x12;
+constexpr uint8_t kStocTypeChange = 0x13;
 constexpr uint8_t kStocDuelStart = 0x15;
+constexpr uint8_t kStocReplay = 0x16;
 constexpr uint8_t kStocDuelEnd = 0x17;
 constexpr uint8_t kStocTimeLimit = 0x18;
+constexpr uint8_t kStocChat = 0x19;
+constexpr uint8_t kStocHsPlayerEnter = 0x20;
+constexpr uint8_t kStocHsPlayerChange = 0x21;
+constexpr uint8_t kStocHsWatchChange = 0x22;
 
+constexpr uint8_t kPlayerChangeObserve = 0x08;
+constexpr uint8_t kPlayerChangeReady = 0x09;
+constexpr uint8_t kPlayerChangeNotReady = 0x0A;
+constexpr uint8_t kPlayerChangeLeave = 0x0B;
+
+constexpr uint8_t kErrMsgJoinError = 1;
 constexpr uint8_t kErrMsgVerError = 4;
+constexpr uint8_t kMsgWaitingId = 3;
 constexpr uint8_t kMsgStartId = 4;
 constexpr uint8_t kMsgUpdateDataId = 6;
+constexpr uint8_t kMsgTagSwapId = 161;
 constexpr uint32_t kUpdateDataQueryFlags =
     QUERY_CODE | QUERY_POSITION | QUERY_LEVEL | QUERY_RANK |
     QUERY_ATTACK | QUERY_DEFENSE | QUERY_STATUS | QUERY_LINK;
@@ -83,9 +115,11 @@ constexpr uint32_t kUpdateDataQueryFlags =
 struct HostCoreEnv {
     std::unordered_map<uint32_t, card_data> cards;
     std::unordered_map<std::string, std::vector<uint8_t>> script_cache;
+    std::mutex script_mutex;
+    std::mutex io_mutex;
     std::string script_dir;
     std::string extra_script_dir;
-    uint32_t script_errors = 0;
+    std::atomic<uint32_t> script_errors{0};
     std::string loaded_cdb;
 };
 
@@ -116,6 +150,7 @@ uint8_t* HostScriptReader(const char* script_name, int* len) {
     } else if (rel.rfind("./", 0) == 0) {
         rel = rel.substr(2);
     }
+    std::lock_guard<std::mutex> lock(g_host_env.script_mutex);
     auto it = g_host_env.script_cache.find(rel);
     if (it != g_host_env.script_cache.end()) {
         if (it->second.empty()) {
@@ -158,6 +193,7 @@ uint32_t HostMessageHandler(intptr_t pduel, uint32_t msg_type) {
     (void)msg_type;
     char msg_buf[1024]{};
     get_log_message(pduel, msg_buf);
+    std::lock_guard<std::mutex> lock(g_host_env.io_mutex);
     ++g_host_env.script_errors;
     std::cerr << "[tcp_host ocgcore] " << msg_buf << "\n";
     return 0;
@@ -535,6 +571,34 @@ void SanitizeMsgForViewer(uint8_t msg_id, std::vector<uint8_t>& body, uint8_t vi
                     const uint8_t loc = body[off + 5];
                     const uint8_t pos = body[off + 7];
                     if (IsHiddenZoneForPlayer(con, loc, pos, viewer)) {
+                        ZeroU32At(body, off);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case kMsgTagSwapId: {
+        // Layout: [playerid:u8][mcount:u8][ecount:u8][pcount:u8][hcount:u8][topcode:u32]
+        //         [hand_codes: hcount * u32][extra_codes: ecount * u32]
+        // High bit 0x80000000 marks face-up/public cards.
+        if (body.size() >= 9) {
+            const uint8_t p = body[0];
+            const uint8_t ecount = body[2];
+            const uint8_t hcount = body[4];
+            if (p != viewer) {
+                size_t off = 9;
+                for (uint8_t i = 0; i < hcount && off + 4 <= body.size(); ++i, off += 4) {
+                    uint32_t code = 0;
+                    std::memcpy(&code, body.data() + off, 4);
+                    if ((code & 0x80000000U) == 0) {
+                        ZeroU32At(body, off);
+                    }
+                }
+                for (uint8_t i = 0; i < ecount && off + 4 <= body.size(); ++i, off += 4) {
+                    uint32_t code = 0;
+                    std::memcpy(&code, body.data() + off, 4);
+                    if ((code & 0x80000000U) == 0) {
                         ZeroU32At(body, off);
                     }
                 }
@@ -1783,6 +1847,1617 @@ int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
     };
     std::cout << summary.dump(2) << "\n" << std::flush;
     return (fow_violations == 0 && protocol_errors == 0 && !client_disconnected) ? 0 : 1;
+}
+
+namespace {
+
+std::vector<uint8_t> EncodeUtf16Fixed(const std::string& utf8, size_t byte_len) {
+    std::vector<uint8_t> out(byte_len, 0);
+    size_t wi = 0;
+    size_t i = 0;
+    while (i < utf8.size() && wi + 2 < byte_len) {
+        uint32_t cp = 0;
+        const uint8_t c0 = static_cast<uint8_t>(utf8[i]);
+        if (c0 < 0x80U) {
+            cp = c0;
+            i += 1;
+        } else if ((c0 & 0xE0U) == 0xC0U && i + 1 < utf8.size()) {
+            cp = ((c0 & 0x1FU) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3FU);
+            i += 2;
+        } else if ((c0 & 0xF0U) == 0xE0U && i + 2 < utf8.size()) {
+            cp = ((c0 & 0x0FU) << 12) |
+                 ((static_cast<uint8_t>(utf8[i + 1]) & 0x3FU) << 6) |
+                 (static_cast<uint8_t>(utf8[i + 2]) & 0x3FU);
+            i += 3;
+        } else if ((c0 & 0xF8U) == 0xF0U && i + 3 < utf8.size()) {
+            cp = ((c0 & 0x07U) << 18) |
+                 ((static_cast<uint8_t>(utf8[i + 1]) & 0x3FU) << 12) |
+                 ((static_cast<uint8_t>(utf8[i + 2]) & 0x3FU) << 6) |
+                 (static_cast<uint8_t>(utf8[i + 3]) & 0x3FU);
+            i += 4;
+        } else {
+            ++i;
+            continue;
+        }
+        if (cp <= 0xFFFFU) {
+            out[wi++] = static_cast<uint8_t>(cp & 0xFFU);
+            out[wi++] = static_cast<uint8_t>((cp >> 8) & 0xFFU);
+        } else if (wi + 4 <= byte_len) {
+            cp -= 0x10000U;
+            const uint16_t hi = static_cast<uint16_t>(0xD800U + ((cp >> 10) & 0x3FFU));
+            const uint16_t lo = static_cast<uint16_t>(0xDC00U + (cp & 0x3FFU));
+            out[wi++] = static_cast<uint8_t>(hi & 0xFFU);
+            out[wi++] = static_cast<uint8_t>((hi >> 8) & 0xFFU);
+            out[wi++] = static_cast<uint8_t>(lo & 0xFFU);
+            out[wi++] = static_cast<uint8_t>((lo >> 8) & 0xFFU);
+        }
+    }
+    return out;
+}
+
+std::string DecodeUtf16Z(const uint8_t* data, size_t byte_len) {
+    std::string out;
+    for (size_t i = 0; i + 1 < byte_len; i += 2) {
+        const uint16_t cu = static_cast<uint16_t>(data[i]) | (static_cast<uint16_t>(data[i + 1]) << 8);
+        if (cu == 0) break;
+        uint32_t cp = cu;
+        if (cu >= 0xD800U && cu <= 0xDBFFU && i + 3 < byte_len) {
+            const uint16_t lo = static_cast<uint16_t>(data[i + 2]) | (static_cast<uint16_t>(data[i + 3]) << 8);
+            if (lo >= 0xDC00U && lo <= 0xDFFFU) {
+                cp = 0x10000U + ((static_cast<uint32_t>(cu - 0xD800U) << 10) | (lo - 0xDC00U));
+                i += 2;
+            }
+        }
+        if (cp < 0x80U) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800U) {
+            out.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else if (cp < 0x10000U) {
+            out.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else {
+            out.push_back(static_cast<char>(0xF0U | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        }
+    }
+    return out;
+}
+
+bool IsExtraCardCode(uint32_t code) {
+    constexpr uint32_t kExtraMask = TYPE_FUSION | TYPE_SYNCHRO | TYPE_XYZ | TYPE_LINK;
+    auto it = g_host_env.cards.find(code);
+    if (it == g_host_env.cards.end()) {
+        return false;
+    }
+    return (it->second.type & kExtraMask) != 0;
+}
+
+struct ParsedLobbyDeck {
+    std::vector<uint32_t> main;
+    std::vector<uint32_t> extra;
+    std::vector<uint32_t> side;
+};
+
+bool ParseUpdateDeckPayload(const std::vector<uint8_t>& payload, ParsedLobbyDeck& out) {
+    out.main.clear();
+    out.extra.clear();
+    out.side.clear();
+    if (payload.size() < 8) return false;
+    int32_t mainc = 0;
+    int32_t sidec = 0;
+    std::memcpy(&mainc, payload.data(), 4);
+    std::memcpy(&sidec, payload.data() + 4, 4);
+    if (mainc < 0 || mainc > 120 || sidec < 0 || sidec > 30) return false;
+    const size_t need = 8 + static_cast<size_t>(mainc + sidec) * 4;
+    if (payload.size() < need) return false;
+    size_t off = 8;
+    for (int32_t i = 0; i < mainc; ++i, off += 4) {
+        uint32_t code = 0;
+        std::memcpy(&code, payload.data() + off, 4);
+        if (code == 0) continue;
+        if (IsExtraCardCode(code)) {
+            out.extra.push_back(code);
+        } else {
+            out.main.push_back(code);
+        }
+    }
+    for (int32_t i = 0; i < sidec; ++i, off += 4) {
+        uint32_t code = 0;
+        std::memcpy(&code, payload.data() + off, 4);
+        if (code != 0) out.side.push_back(code);
+    }
+    return !out.main.empty();
+}
+
+int SeatToTeam(int seat, bool tag_mode) {
+    if (seat < 0) return -1;
+    if (tag_mode) return (seat < 2) ? 0 : 1;
+    return (seat == 0) ? 0 : 1;
+}
+
+bool WaitReadable(const std::vector<SocketHandle>& fds, uint32_t timeout_ms, std::vector<SocketHandle>& ready_out) {
+    ready_out.clear();
+    if (fds.empty()) return false;
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    SocketHandle maxfd = 0;
+    for (SocketHandle fd : fds) {
+        if (fd == kInvalidSocket) continue;
+        FD_SET(fd, &readfds);
+#ifndef _WIN32
+        if (fd > maxfd) maxfd = fd;
+#else
+        (void)maxfd;
+#endif
+    }
+    struct timeval tv{};
+    tv.tv_sec = static_cast<long>(timeout_ms / 1000U);
+    tv.tv_usec = static_cast<long>((timeout_ms % 1000U) * 1000U);
+    const int rc = select(
+#ifdef _WIN32
+        0,
+#else
+        maxfd + 1,
+#endif
+        &readfds, nullptr, nullptr, &tv);
+    if (rc <= 0) return false;
+    for (SocketHandle fd : fds) {
+        if (fd != kInvalidSocket && FD_ISSET(fd, &readfds)) {
+            ready_out.push_back(fd);
+        }
+    }
+    return !ready_out.empty();
+}
+
+size_t ComputeLobbyMsgBodyLen(uint8_t msg, const uint8_t* data, size_t max_len) {
+    HostBufReader r(data, max_len);
+    switch (msg) {
+    case MSG_RETRY:
+    case MSG_REVERSE_DECK:
+    case MSG_CHAIN_END:
+    case MSG_ATTACK_DISABLED:
+    case MSG_DAMAGE_STEP_START:
+    case MSG_DAMAGE_STEP_END:
+        return 0;
+    case MSG_SHUFFLE_DECK:
+    case MSG_SWAP_GRAVE_DECK:
+    case MSG_CHAINED:
+    case MSG_CHAIN_SOLVING:
+    case MSG_CHAIN_SOLVED:
+    case MSG_CHAIN_NEGATED:
+    case MSG_CHAIN_DISABLED:
+    case MSG_HAND_RES:
+    case MSG_NEW_TURN:
+    case MSG_ROCK_PAPER_SCISSORS:
+        return std::min<size_t>(1, max_len);
+    case MSG_WIN:
+    case MSG_NEW_PHASE:
+        return std::min<size_t>(2, max_len);
+    case MSG_MATCH_KILL:
+    case MSG_FIELD_DISABLED:
+        return std::min<size_t>(4, max_len);
+    case MSG_DAMAGE:
+    case MSG_RECOVER:
+    case MSG_LPUPDATE:
+    case MSG_PAY_LPCOST:
+        return std::min<size_t>(5, max_len);
+    case MSG_HINT:
+    case MSG_PLAYER_HINT:
+    case MSG_DECK_TOP:
+        return std::min<size_t>(6, max_len);
+    case MSG_ADD_COUNTER:
+    case MSG_REMOVE_COUNTER:
+        return std::min<size_t>(7, max_len);
+    case MSG_MISSED_EFFECT:
+    case MSG_SET:
+    case MSG_SUMMONING:
+    case MSG_SPSUMMONING:
+    case MSG_FLIPSUMMONING:
+    case MSG_ATTACK:
+    case MSG_EQUIP:
+    case MSG_CARD_TARGET:
+    case MSG_CANCEL_TARGET:
+        return std::min<size_t>(8, max_len);
+    case MSG_CARD_HINT:
+    case MSG_POS_CHANGE:
+        return std::min<size_t>(9, max_len);
+    case MSG_MOVE:
+    case MSG_SWAP:
+    case MSG_CHAINING:
+        return std::min<size_t>(16, max_len);
+    case MSG_BATTLE:
+        return std::min<size_t>(26, max_len);
+    case MSG_DRAW:
+    case MSG_SHUFFLE_HAND:
+    case MSG_SHUFFLE_EXTRA:
+    case MSG_RANDOM_SELECTED: {
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(4 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case MSG_SHUFFLE_SET_CARD: {
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(8 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case MSG_CONFIRM_DECKTOP:
+    case MSG_CONFIRM_EXTRATOP: {
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(7 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case MSG_CONFIRM_CARDS: {
+        r.ReadU8();
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(7 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case MSG_TOSS_COIN:
+    case MSG_TOSS_DICE: {
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(cnt);
+        return r.Pos();
+    }
+    case MSG_BECOME_TARGET: {
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(4 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case kMsgTagSwapId: {
+        // [playerid:u8][mcount:u8][ecount:u8][pcount:u8][hcount:u8][topcode:u32][hand*4][extra*4]
+        r.ReadU8();
+        r.ReadU8();
+        const uint8_t ecount = r.ReadU8();
+        r.ReadU8();
+        const uint8_t hcount = r.ReadU8();
+        r.ReadU32();
+        r.Skip(4 * static_cast<size_t>(hcount));
+        r.Skip(4 * static_cast<size_t>(ecount));
+        return r.Pos();
+    }
+    case MSG_SUMMONED:
+    case MSG_SPSUMMONED:
+    case MSG_FLIPSUMMONED:
+        return 0;
+    case MSG_SELECT_IDLECMD: {
+        r.ReadU8();
+        for (int k = 0; k < 6; ++k) {
+            const uint8_t cnt = r.ReadU8();
+            r.Skip(static_cast<size_t>(cnt) * (k == 5 ? 11U : 7U));
+        }
+        r.Skip(3);
+        return r.Pos();
+    }
+    case MSG_SELECT_BATTLECMD: {
+        r.ReadU8();
+        const uint8_t act_c = r.ReadU8();
+        r.Skip(static_cast<size_t>(act_c) * 11U);
+        const uint8_t atk_c = r.ReadU8();
+        r.Skip(static_cast<size_t>(atk_c) * 8U);
+        r.Skip(2);
+        return r.Pos();
+    }
+    case MSG_SELECT_CHAIN: {
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(9);
+        r.Skip(static_cast<size_t>(cnt) * 14U);
+        return r.Pos();
+    }
+    case MSG_SELECT_EFFECTYN:
+        return std::min<size_t>(13, max_len);
+    case MSG_SELECT_YESNO:
+        return std::min<size_t>(5, max_len);
+    case MSG_SELECT_OPTION: {
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(4 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case MSG_SELECT_CARD:
+    case MSG_SELECT_TRIBUTE: {
+        r.Skip(4);
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(8 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case MSG_SELECT_POSITION:
+        return std::min<size_t>(6, max_len);
+    case MSG_SELECT_PLACE:
+    case MSG_SELECT_DISFIELD:
+        return std::min<size_t>(6, max_len);
+    case MSG_SELECT_UNSELECT_CARD: {
+        r.Skip(5);
+        const uint8_t sc = r.ReadU8();
+        r.Skip(8 * static_cast<size_t>(sc));
+        const uint8_t uc = r.ReadU8();
+        r.Skip(8 * static_cast<size_t>(uc));
+        return r.Pos();
+    }
+    case MSG_SORT_CARD: {
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(7 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case MSG_SELECT_COUNTER: {
+        r.Skip(5);
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(9 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    case MSG_SELECT_SUM: {
+        r.Skip(8);
+        const uint8_t mc = r.ReadU8();
+        r.Skip(11 * static_cast<size_t>(mc));
+        const uint8_t sc = r.ReadU8();
+        r.Skip(11 * static_cast<size_t>(sc));
+        return r.Pos();
+    }
+    case MSG_ANNOUNCE_RACE:
+    case MSG_ANNOUNCE_ATTRIB:
+        return std::min<size_t>(6, max_len);
+    case MSG_ANNOUNCE_CARD:
+    case MSG_ANNOUNCE_NUMBER: {
+        r.ReadU8();
+        const uint8_t cnt = r.ReadU8();
+        r.Skip(4 * static_cast<size_t>(cnt));
+        return r.Pos();
+    }
+    default:
+        return max_len;
+    }
+}
+
+bool IsDecisionMsgId(uint8_t msg) {
+    switch (msg) {
+    case MSG_SELECT_IDLECMD:
+    case MSG_SELECT_BATTLECMD:
+    case MSG_SELECT_CHAIN:
+    case MSG_SELECT_EFFECTYN:
+    case MSG_SELECT_YESNO:
+    case MSG_SELECT_OPTION:
+    case MSG_SELECT_CARD:
+    case MSG_SELECT_TRIBUTE:
+    case MSG_SELECT_POSITION:
+    case MSG_SELECT_PLACE:
+    case MSG_SELECT_DISFIELD:
+    case MSG_SELECT_UNSELECT_CARD:
+    case MSG_SORT_CARD:
+    case MSG_SELECT_COUNTER:
+    case MSG_SELECT_SUM:
+    case MSG_ANNOUNCE_RACE:
+    case MSG_ANNOUNCE_ATTRIB:
+    case MSG_ANNOUNCE_CARD:
+    case MSG_ANNOUNCE_NUMBER:
+    case MSG_ROCK_PAPER_SCISSORS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr uint8_t kModeSingle = 0;
+constexpr uint8_t kModeMatch = 1;
+constexpr uint8_t kModeTag = 2;
+
+std::string ModeToString(uint8_t mode) {
+    if (mode == kModeMatch) return "match";
+    if (mode == kModeTag) return "tag";
+    return "single";
+}
+
+uint8_t DefaultModeFromString(const std::string& s) {
+    std::string lower;
+    lower.reserve(s.size());
+    for (unsigned char ch : s) lower.push_back(static_cast<char>(std::tolower(ch)));
+    if (lower == "match" || lower == "bo3" || lower == "m") return kModeMatch;
+    if (lower == "tag" || lower == "2v2" || lower == "t") return kModeTag;
+    return kModeSingle;
+}
+
+std::string TrimAscii(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
+struct ParsedRoomCode {
+    uint8_t mode = kModeSingle;
+    std::string room_key;
+};
+
+ParsedRoomCode ParseRoomCode(const std::string& raw_pass, uint8_t default_mode) {
+    const std::string trimmed = TrimAscii(raw_pass);
+    if (trimmed.size() >= 2 && trimmed[1] == '#') {
+        const char pfx = static_cast<char>(std::toupper(static_cast<unsigned char>(trimmed[0])));
+        const std::string rest = trimmed.substr(2);
+        if (pfx == 'S') return {kModeSingle, "S#" + rest};
+        if (pfx == 'M') return {kModeMatch, "M#" + rest};
+        if (pfx == 'T') return {kModeTag, "T#" + rest};
+    }
+    const char def_pfx = (default_mode == kModeMatch) ? 'M' : ((default_mode == kModeTag) ? 'T' : 'S');
+    return {default_mode, std::string(1, def_pfx) + "#" + trimmed};
+}
+
+bool IsAiNickname(const std::string& name) {
+    std::string lower;
+    lower.reserve(name.size());
+    for (unsigned char ch : name) lower.push_back(static_cast<char>(std::tolower(ch)));
+    if (lower.rfind("ygo_ai", 0) == 0) return true;
+    if (lower.find("[ai]") != std::string::npos) return true;
+    return false;
+}
+
+void EmitLobbyJson(const nlohmann::json& j) {
+    std::lock_guard<std::mutex> lock(g_host_env.io_mutex);
+    std::cout << j.dump() << "\n" << std::flush;
+}
+
+constexpr uint32_t kYrp1Magic = 0x31707279U; // 'yrp1' little-endian
+constexpr uint32_t kReplayTagFlag = 0x00000002U;
+
+struct ReplayPlayerSnapshot {
+    std::string name;
+    std::vector<uint32_t> main;
+    std::vector<uint32_t> extra;
+};
+
+void AppendU32Le(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
+}
+
+std::string SanitizeReplayToken(const std::string& raw, size_t max_len = 24) {
+    std::string out;
+    out.reserve(std::min(raw.size(), max_len));
+    for (unsigned char ch : raw) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            out.push_back(static_cast<char>(ch));
+        } else if (!out.empty() && out.back() != '_') {
+            out.push_back('_');
+        }
+        if (out.size() >= max_len) break;
+    }
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    if (out.empty()) out = "room";
+    return out;
+}
+
+std::string FormatReplayTimestamp() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &tt);
+#else
+    localtime_r(&tt, &tm_buf);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&tm_buf, "%Y%m%d_%H%M%S");
+    return oss.str();
+}
+
+std::vector<uint8_t> BuildYrp1ReplayBytes(
+    uint32_t version,
+    bool tag_mode,
+    uint32_t seed,
+    uint32_t start_lp,
+    uint32_t start_hand,
+    uint32_t draw_count,
+    uint32_t duel_opt,
+    const std::vector<ReplayPlayerSnapshot>& players,
+    const std::vector<std::vector<uint8_t>>& responses) {
+    std::vector<uint8_t> payload;
+    payload.reserve(1024 + responses.size() * 8);
+
+    for (const auto& p : players) {
+        std::vector<uint8_t> name_utf16 = EncodeUtf16Fixed(p.name, 40);
+        payload.insert(payload.end(), name_utf16.begin(), name_utf16.end());
+    }
+    AppendU32Le(payload, start_lp);
+    AppendU32Le(payload, start_hand);
+    AppendU32Le(payload, draw_count);
+    AppendU32Le(payload, duel_opt);
+
+    for (const auto& p : players) {
+        AppendU32Le(payload, static_cast<uint32_t>(p.main.size()));
+        for (uint32_t code : p.main) AppendU32Le(payload, code);
+        AppendU32Le(payload, static_cast<uint32_t>(p.extra.size()));
+        for (uint32_t code : p.extra) AppendU32Le(payload, code);
+    }
+
+    for (const auto& resp : responses) {
+        if (resp.empty() || resp.size() > 255U) continue;
+        payload.push_back(static_cast<uint8_t>(resp.size()));
+        payload.insert(payload.end(), resp.begin(), resp.end());
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(32 + payload.size());
+    AppendU32Le(out, kYrp1Magic);
+    AppendU32Le(out, version);
+    AppendU32Le(out, tag_mode ? kReplayTagFlag : 0U); // uncompressed standard yrp1
+    AppendU32Le(out, seed);
+    AppendU32Le(out, static_cast<uint32_t>(payload.size()));
+    AppendU32Le(out, 0U); // hash
+    out.insert(out.end(), 8, 0U); // lzma props (unused when uncompressed)
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+bool AtomicWriteReplayFile(
+    const std::filesystem::path& target_path,
+    const std::vector<uint8_t>& bytes,
+    uint64_t seq,
+    std::string* err_out) {
+    std::error_code ec;
+    if (target_path.has_parent_path()) {
+        std::filesystem::create_directories(target_path.parent_path(), ec);
+        if (ec) {
+            if (err_out) *err_out = "create_directories failed: " + ec.message();
+            return false;
+        }
+    }
+    const std::filesystem::path tmp_path = target_path.string() + ".tmp." + std::to_string(seq);
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            if (err_out) *err_out = "open tmp replay failed: " + tmp_path.string();
+            return false;
+        }
+        if (!bytes.empty()) {
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        ofs.flush();
+        if (!ofs.good()) {
+            if (err_out) *err_out = "write tmp replay failed: " + tmp_path.string();
+            ofs.close();
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+    std::filesystem::remove(target_path, ec);
+    ec.clear();
+    std::filesystem::rename(tmp_path, target_path, ec);
+    if (ec) {
+        if (err_out) *err_out = "rename tmp replay failed: " + ec.message();
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return false;
+    }
+    return true;
+}
+
+struct LobbyClient {
+    SocketHandle fd = kInvalidSocket;
+    std::string name = "Player";
+    int seat = -1; // 0..max_seats-1 or -1 for observer
+    bool is_host = false;
+    bool is_ai = false;
+    bool ready = false;
+    bool has_deck = false;
+    bool joined = false;
+    bool closed = false;
+    ParsedLobbyDeck deck;
+    uint8_t hand_choice = 0; // 1=rock,2=scissors,3=paper
+    uint8_t tp_choice = 0;
+    bool side_done = false;
+};
+
+struct LobbyRoom {
+    std::string room_key;
+    uint8_t mode = kModeSingle; // 0=single, 1=match, 2=tag
+    std::mutex pending_mutex;
+    std::vector<std::unique_ptr<LobbyClient>> pending_clients;
+    std::atomic<bool> done{false};
+};
+
+} // namespace
+
+int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
+    if (!EnsureHostEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir)) {
+        EmitLobbyJson({{"ok", false}, {"error", "Failed to load cards.cdb: " + cfg.cdb_path}});
+        return 1;
+    }
+
+    // Register ygopro-core callbacks once before spawning any room threads.
+    set_card_reader(HostCardReader);
+    set_script_reader(HostScriptReader);
+    set_message_handler(HostMessageHandler);
+
+    ScopedWsa wsa;
+    if (!wsa.ok) {
+        EmitLobbyJson({{"ok", false}, {"error", "WSAStartup failed"}});
+        return 1;
+    }
+
+    ScopedSocket listen_sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (!listen_sock.Valid()) {
+        EmitLobbyJson({{"ok", false}, {"error", "socket() failed"}});
+        return 1;
+    }
+    int reuse = 1;
+    setsockopt(listen_sock.fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(cfg.port);
+    if (cfg.bind_addr == "0.0.0.0") {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else if (inet_pton(AF_INET, cfg.bind_addr.c_str(), &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    if (bind(listen_sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(listen_sock.fd, 32) != 0) {
+        EmitLobbyJson({{"ok", false}, {"error", "bind/listen failed on " + cfg.bind_addr + ":" + std::to_string(cfg.port)}});
+        return 1;
+    }
+
+    const uint8_t default_mode = cfg.tag_mode ? kModeTag : DefaultModeFromString(cfg.default_mode);
+    EmitLobbyJson({
+        {"event", "lobby_ready"},
+        {"ok", true},
+        {"bind", cfg.bind_addr},
+        {"port", cfg.port},
+        {"multi_room", true},
+        {"default_mode", ModeToString(default_mode)},
+        {"prefixes", {"S#", "M#", "T#"}},
+        {"ai_auto_yield", true},
+        {"auto_start", cfg.auto_start_when_all_ready}
+    });
+
+    std::atomic<bool> stop_flag{false};
+    std::atomic<uint32_t> completed_duels{0};
+    std::atomic<uint64_t> replay_seq{0};
+    std::mutex rooms_mutex;
+    std::unordered_map<std::string, std::shared_ptr<LobbyRoom>> rooms;
+    std::vector<std::thread> room_threads;
+    std::mutex threads_mutex;
+
+    auto run_room_loop = [&](std::shared_ptr<LobbyRoom> room) {
+        const bool tag_mode = (room->mode == kModeTag);
+        const bool match_mode = (room->mode == kModeMatch);
+        const int max_seats = tag_mode ? 4 : 2;
+        const uint32_t eff_lp = (cfg.start_lp > 0) ? cfg.start_lp : (tag_mode ? 16000U : 8000U);
+        const uint32_t duel_opt = (5U << 16) | (tag_mode ? DUEL_TAG_MODE : 0U);
+
+        std::vector<std::unique_ptr<LobbyClient>> clients;
+        std::mt19937 rng(static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() ^
+            std::hash<std::string>{}(room->room_key)));
+
+        auto send_type_change = [&](LobbyClient& c) {
+            const uint8_t seat_code = (c.seat >= 0) ? static_cast<uint8_t>(c.seat & 0x0FU) : 0x07U;
+            const uint8_t val = static_cast<uint8_t>((c.is_host ? 0x10U : 0x00U) | seat_code);
+            if (!SendFrame(c.fd, kStocTypeChange, &val, 1)) c.closed = true;
+        };
+
+        auto broadcast = [&](uint8_t proto, const uint8_t* data, size_t len, const LobbyClient* skip = nullptr) {
+            for (auto& cp : clients) {
+                if (cp->closed || !cp->joined || cp.get() == skip) continue;
+                if (!SendFrame(cp->fd, proto, data, len)) cp->closed = true;
+            }
+        };
+
+        auto broadcast_system_chat = [&](const std::string& text) {
+            std::vector<uint8_t> chat;
+            chat.push_back(0x10);
+            chat.push_back(0x00);
+            std::vector<uint8_t> msg = EncodeUtf16Fixed(text, 256);
+            chat.insert(chat.end(), msg.begin(), msg.end());
+            broadcast(kStocChat, chat.data(), chat.size());
+        };
+
+        auto broadcast_watch_count = [&]() {
+            uint16_t wc = 0;
+            for (auto& cp : clients) {
+                if (!cp->closed && cp->joined && cp->seat < 0) ++wc;
+            }
+            broadcast(kStocHsWatchChange, reinterpret_cast<const uint8_t*>(&wc), 2);
+        };
+
+        auto broadcast_player_enter = [&](const LobbyClient& who) {
+            if (who.seat < 0) return;
+            std::vector<uint8_t> pkt = EncodeUtf16Fixed(who.name, 40);
+            pkt.push_back(static_cast<uint8_t>(who.seat & 0x0FU));
+            broadcast(kStocHsPlayerEnter, pkt.data(), pkt.size());
+        };
+
+        auto broadcast_player_change = [&](int seat, uint8_t state_code) {
+            if (seat < 0) return;
+            const uint8_t val = static_cast<uint8_t>(((seat & 0x0F) << 4) | (state_code & 0x0F));
+            broadcast(kStocHsPlayerChange, &val, 1);
+        };
+
+        auto get_seat_client = [&](int seat) -> LobbyClient* {
+            for (auto& cp : clients) {
+                if (!cp->closed && cp->joined && cp->seat == seat) return cp.get();
+            }
+            return nullptr;
+        };
+
+        auto find_first_empty_seat = [&]() -> int {
+            for (int s = 0; s < max_seats; ++s) {
+                if (!get_seat_client(s)) return s;
+            }
+            return -1;
+        };
+
+        auto ensure_host = [&]() {
+            for (auto& cp : clients) {
+                if (!cp->closed && cp->joined && cp->is_host) return;
+            }
+            for (auto& cp : clients) {
+                if (!cp->closed && cp->joined && cp->seat >= 0 && !cp->is_ai) {
+                    cp->is_host = true;
+                    send_type_change(*cp);
+                    return;
+                }
+            }
+            for (auto& cp : clients) {
+                if (!cp->closed && cp->joined && cp->seat >= 0) {
+                    cp->is_host = true;
+                    send_type_change(*cp);
+                    return;
+                }
+            }
+            for (auto& cp : clients) {
+                if (!cp->closed && cp->joined) {
+                    cp->is_host = true;
+                    send_type_change(*cp);
+                    return;
+                }
+            }
+        };
+
+        auto try_yield_ai_seat = [&](LobbyClient& newcomer) -> int {
+            if (newcomer.is_ai) return -1;
+            // Prefer yielding highest-numbered AI seat (e.g. P1 in single, P3..P0 in tag)
+            for (int s = max_seats - 1; s >= 0; --s) {
+                LobbyClient* occupant = get_seat_client(s);
+                if (occupant && occupant->is_ai && occupant != &newcomer) {
+                    const int yielded_seat = occupant->seat;
+                    const bool was_host = occupant->is_host;
+                    occupant->seat = -1;
+                    occupant->ready = false;
+                    occupant->is_host = false;
+                    broadcast_player_change(yielded_seat, kPlayerChangeObserve);
+                    if (was_host) {
+                        newcomer.is_host = true;
+                    }
+                    send_type_change(*occupant);
+                    broadcast_watch_count();
+                    const std::string notice = "[AI] " + occupant->name + " 已自动让位给 " + newcomer.name + "，转为观战学习模式";
+                    broadcast_system_chat(notice);
+                    EmitLobbyJson({
+                        {"event", "ai_yielded"},
+                        {"room", room->room_key},
+                        {"mode", ModeToString(room->mode)},
+                        {"ai", occupant->name},
+                        {"human", newcomer.name},
+                        {"seat", yielded_seat}
+                    });
+                    return yielded_seat;
+                }
+            }
+            return -1;
+        };
+
+        auto send_join_game = [&](LobbyClient& c) {
+            uint8_t hi[20]{};
+            hi[4] = 0;
+            hi[5] = room->mode; // 0=Single, 1=Match (BO3), 2=Tag (2v2)
+            const uint16_t duel_rule = 5;
+            std::memcpy(hi + 6, &duel_rule, 2);
+            hi[8] = 1; // no_check_deck
+            hi[9] = 0; // shuffle deck
+            std::memcpy(hi + 12, &eff_lp, 4);
+            hi[16] = static_cast<uint8_t>(cfg.start_hand);
+            hi[17] = static_cast<uint8_t>(cfg.draw_count);
+            std::memcpy(hi + 18, &cfg.time_limit, 2);
+            if (!SendFrame(c.fd, kStocJoinGame, hi, sizeof(hi))) c.closed = true;
+        };
+
+        auto admit_client = [&](std::unique_ptr<LobbyClient> cli_u, bool allow_ai_yield) {
+            LobbyClient& c = *cli_u;
+            c.joined = true;
+            c.seat = find_first_empty_seat();
+            if (c.seat < 0 && allow_ai_yield && !c.is_ai) {
+                c.seat = try_yield_ai_seat(c);
+            }
+            clients.push_back(std::move(cli_u));
+            LobbyClient& ref = *clients.back();
+            send_join_game(ref);
+            ensure_host();
+            send_type_change(ref);
+            for (auto& other : clients) {
+                if (other->closed || !other->joined || other->seat < 0 || other.get() == &ref) continue;
+                std::vector<uint8_t> pkt = EncodeUtf16Fixed(other->name, 40);
+                pkt.push_back(static_cast<uint8_t>(other->seat & 0x0FU));
+                SendFrame(ref.fd, kStocHsPlayerEnter, pkt.data(), pkt.size());
+                const uint8_t ch = static_cast<uint8_t>(
+                    ((other->seat & 0x0F) << 4) | (other->ready ? kPlayerChangeReady : kPlayerChangeNotReady));
+                SendFrame(ref.fd, kStocHsPlayerChange, &ch, 1);
+            }
+            if (ref.seat >= 0) {
+                broadcast_player_enter(ref);
+                broadcast_player_change(ref.seat, kPlayerChangeNotReady);
+            }
+            broadcast_watch_count();
+        };
+
+        auto drain_pending = [&](bool allow_ai_yield = false) {
+            std::vector<std::unique_ptr<LobbyClient>> incoming;
+            {
+                std::lock_guard<std::mutex> lock(room->pending_mutex);
+                incoming.swap(room->pending_clients);
+            }
+            for (auto& c : incoming) {
+                admit_client(std::move(c), allow_ai_yield);
+            }
+        };
+
+        auto all_seats_ready = [&]() -> bool {
+            for (int s = 0; s < max_seats; ++s) {
+                LobbyClient* sc = get_seat_client(s);
+                if (!sc || !sc->ready || !sc->has_deck) return false;
+            }
+            return true;
+        };
+
+        auto cleanup_closed = [&]() {
+            bool changed = false;
+            for (auto it = clients.begin(); it != clients.end(); ) {
+                if ((*it)->closed) {
+                    const int old_seat = (*it)->seat;
+                    const bool was_joined = (*it)->joined;
+                    CloseSocketHandle((*it)->fd);
+                    it = clients.erase(it);
+                    changed = true;
+                    if (was_joined && old_seat >= 0) {
+                        broadcast_player_change(old_seat, kPlayerChangeLeave);
+                    }
+                } else {
+                    ++it;
+                }
+            }
+            if (changed) {
+                ensure_host();
+                broadcast_watch_count();
+            }
+        };
+
+        auto handle_lobby_packet = [&](LobbyClient& c, uint8_t proto, const std::vector<uint8_t>& payload, bool& start_requested) {
+            switch (proto) {
+            case kCtosUpdateDeck: {
+                ParsedLobbyDeck parsed;
+                if (ParseUpdateDeckPayload(payload, parsed)) {
+                    c.deck = std::move(parsed);
+                    c.has_deck = true;
+                }
+                break;
+            }
+            case kCtosHsReady: {
+                if (c.seat >= 0 && c.has_deck) {
+                    c.ready = true;
+                    broadcast_player_change(c.seat, kPlayerChangeReady);
+                } else if (c.seat >= 0) {
+                    broadcast_player_change(c.seat, kPlayerChangeNotReady);
+                }
+                break;
+            }
+            case kCtosHsNotReady: {
+                if (c.seat >= 0) {
+                    c.ready = false;
+                    broadcast_player_change(c.seat, kPlayerChangeNotReady);
+                }
+                break;
+            }
+            case kCtosHsToObserver: {
+                if (c.seat >= 0) {
+                    const int old = c.seat;
+                    c.seat = -1;
+                    c.ready = false;
+                    broadcast_player_change(old, kPlayerChangeObserve);
+                    send_type_change(c);
+                    broadcast_watch_count();
+                }
+                break;
+            }
+            case kCtosHsToDuelist: {
+                const int old = c.seat;
+                int target = -1;
+                if (old >= 0) {
+                    for (int off = 1; off < max_seats; ++off) {
+                        const int cand = (old + off) % max_seats;
+                        if (!get_seat_client(cand)) { target = cand; break; }
+                    }
+                } else {
+                    target = find_first_empty_seat();
+                    if (target < 0 && !c.is_ai) {
+                        target = try_yield_ai_seat(c);
+                    }
+                }
+                if (target >= 0) {
+                    c.seat = target;
+                    c.ready = false;
+                    if (old >= 0) broadcast_player_change(old, kPlayerChangeLeave);
+                    send_type_change(c);
+                    broadcast_player_enter(c);
+                    broadcast_player_change(target, kPlayerChangeNotReady);
+                    broadcast_watch_count();
+                }
+                break;
+            }
+            case kCtosHsStart: {
+                if (c.is_host && all_seats_ready()) start_requested = true;
+                break;
+            }
+            case kCtosChat: {
+                std::vector<uint8_t> chat(2 + payload.size(), 0);
+                const uint16_t sender = (c.seat >= 0) ? static_cast<uint16_t>(c.seat) : 0x10U;
+                std::memcpy(chat.data(), &sender, 2);
+                if (!payload.empty()) std::memcpy(chat.data() + 2, payload.data(), payload.size());
+                broadcast(kStocChat, chat.data(), chat.size());
+                break;
+            }
+            default:
+                break;
+            }
+        };
+
+        auto empty_since = std::chrono::steady_clock::now();
+        while (!stop_flag.load()) {
+            // ---- Phase 1: Lobby wait ----
+            bool start_requested = false;
+            auto all_ready_since = std::chrono::steady_clock::time_point::max();
+            while (!start_requested && !stop_flag.load()) {
+                drain_pending(true);
+                std::vector<SocketHandle> watch_fds;
+                for (auto& cp : clients) if (!cp->closed) watch_fds.push_back(cp->fd);
+                if (watch_fds.empty()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    drain_pending(true);
+                    if (clients.empty()) {
+                        const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - empty_since).count();
+                        if (idle_ms >= 2000) {
+                            goto room_exit;
+                        }
+                        continue;
+                    }
+                } else {
+                    empty_since = std::chrono::steady_clock::now();
+                }
+                std::vector<SocketHandle> readable;
+                WaitReadable(watch_fds, 150U, readable);
+                for (SocketHandle fd : readable) {
+                    for (auto& cp : clients) {
+                        if (cp->fd == fd && !cp->closed) {
+                            uint8_t proto = 0;
+                            std::vector<uint8_t> payload;
+                            if (!RecvFrame(cp->fd, proto, payload)) {
+                                cp->closed = true;
+                            } else {
+                                handle_lobby_packet(*cp, proto, payload, start_requested);
+                            }
+                            break;
+                        }
+                    }
+                }
+                cleanup_closed();
+                if (cfg.auto_start_when_all_ready && all_seats_ready()) {
+                    if (all_ready_since == std::chrono::steady_clock::time_point::max()) {
+                        all_ready_since = std::chrono::steady_clock::now();
+                    } else if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - all_ready_since).count() >= 600) {
+                        start_requested = true;
+                    }
+                } else {
+                    all_ready_since = std::chrono::steady_clock::time_point::max();
+                }
+            }
+            if (stop_flag.load()) break;
+
+            LobbyClient* t0_a = get_seat_client(0);
+            LobbyClient* t0_b = tag_mode ? get_seat_client(1) : nullptr;
+            LobbyClient* t1_a = get_seat_client(tag_mode ? 2 : 1);
+            LobbyClient* t1_b = tag_mode ? get_seat_client(3) : nullptr;
+            if (!t0_a || !t1_a || (tag_mode && (!t0_b || !t1_b))) continue;
+
+            // ---- Phase 2: Initial RPS & TP (captains) ----
+            int rps_winner_team = -1;
+            bool aborted_pre = false;
+            while (rps_winner_team < 0 && !aborted_pre && !stop_flag.load()) {
+                t0_a->hand_choice = 0;
+                t1_a->hand_choice = 0;
+                if (!SendFrame(t0_a->fd, kStocSelectHand, nullptr, 0)) { t0_a->closed = true; aborted_pre = true; break; }
+                if (!SendFrame(t1_a->fd, kStocSelectHand, nullptr, 0)) { t1_a->closed = true; aborted_pre = true; break; }
+                while ((t0_a->hand_choice == 0 || t1_a->hand_choice == 0) && !aborted_pre && !stop_flag.load()) {
+                    drain_pending();
+                    std::vector<SocketHandle> fds;
+                    for (auto& cp : clients) if (!cp->closed) fds.push_back(cp->fd);
+                    std::vector<SocketHandle> ready;
+                    WaitReadable(fds, 150U, ready);
+                    for (SocketHandle fd : ready) {
+                        for (auto& cp : clients) {
+                            if (cp->fd == fd && !cp->closed) {
+                                uint8_t proto = 0;
+                                std::vector<uint8_t> payload;
+                                if (!RecvFrame(cp->fd, proto, payload)) {
+                                    cp->closed = true;
+                                    if (cp.get() == t0_a || cp.get() == t1_a || cp.get() == t0_b || cp.get() == t1_b) aborted_pre = true;
+                                } else if (proto == kCtosHandResult && !payload.empty()) {
+                                    const uint8_t h = static_cast<uint8_t>(std::clamp<int>(payload[0], 1, 3));
+                                    if (cp.get() == t0_a || cp.get() == t1_a) cp->hand_choice = h;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (aborted_pre || stop_flag.load()) break;
+                const uint8_t h0 = t0_a->hand_choice;
+                const uint8_t h1 = t1_a->hand_choice;
+                uint8_t hr0[2] = {h0, h1};
+                uint8_t hr1[2] = {h1, h0};
+                SendFrame(t0_a->fd, kStocHandResult, hr0, 2);
+                if (t0_b) SendFrame(t0_b->fd, kStocHandResult, hr0, 2);
+                SendFrame(t1_a->fd, kStocHandResult, hr1, 2);
+                if (t1_b) SendFrame(t1_b->fd, kStocHandResult, hr1, 2);
+                for (auto& cp : clients) if (!cp->closed && cp->joined && cp->seat < 0) SendFrame(cp->fd, kStocHandResult, hr0, 2);
+                if (h0 == h1) continue;
+                const bool t0_wins = (h0 == 1 && h1 == 2) || (h0 == 2 && h1 == 3) || (h0 == 3 && h1 == 1);
+                rps_winner_team = t0_wins ? 0 : 1;
+            }
+            if (aborted_pre || stop_flag.load()) { cleanup_closed(); continue; }
+
+            auto ask_tp = [&](LobbyClient* picker, int picker_team) -> int {
+                picker->tp_choice = 255;
+                if (!SendFrame(picker->fd, kStocSelectTp, nullptr, 0)) { picker->closed = true; return -1; }
+                while (picker->tp_choice == 255 && !stop_flag.load()) {
+                    drain_pending();
+                    std::vector<SocketHandle> fds;
+                    for (auto& cp : clients) if (!cp->closed) fds.push_back(cp->fd);
+                    std::vector<SocketHandle> ready;
+                    WaitReadable(fds, 150U, ready);
+                    for (SocketHandle fd : ready) {
+                        for (auto& cp : clients) {
+                            if (cp->fd == fd && !cp->closed) {
+                                uint8_t proto = 0;
+                                std::vector<uint8_t> payload;
+                                if (!RecvFrame(cp->fd, proto, payload)) {
+                                    cp->closed = true;
+                                    if (cp.get() == t0_a || cp.get() == t1_a || cp.get() == t0_b || cp.get() == t1_b) return -1;
+                                } else if (proto == kCtosTpResult && !payload.empty() && cp.get() == picker) {
+                                    picker->tp_choice = (payload[0] != 0) ? 1 : 0;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (picker->tp_choice == 255) return -1;
+                return (picker->tp_choice == 1) ? picker_team : (1 - picker_team);
+            };
+
+            int first_team = ask_tp((rps_winner_team == 0) ? t0_a : t1_a, rps_winner_team);
+            if (first_team < 0) { cleanup_closed(); continue; }
+
+            // ---- Phase 3: Match / Single / Tag duel loop ----
+            int match_wins[2] = {0, 0};
+            int games_played = 0;
+            uint32_t total_steps = 0;
+            bool match_aborted = false;
+            nlohmann::json saved_replays = nlohmann::json::array();
+            LobbyClient* team_members[2][2] = {{t0_a, t0_b}, {t1_a, t1_b}};
+
+            while (!stop_flag.load() && !match_aborted) {
+                const int second_team = 1 - first_team;
+                uint8_t core_of_team[2]{};
+                core_of_team[first_team] = 0;
+                core_of_team[second_team] = 1;
+                int active_idx[2] = {0, 0};
+
+                auto active_client_for_core = [&](uint8_t core_p) -> LobbyClient* {
+                    const int team = (core_p == 0) ? first_team : second_team;
+                    LobbyClient* c = team_members[team][active_idx[core_p & 1]];
+                    return c ? c : team_members[team][0];
+                };
+                auto viewer_for_client = [&](const LobbyClient& c) -> uint8_t {
+                    if (c.seat < 0) return 2U;
+                    const int team = SeatToTeam(c.seat, tag_mode);
+                    if (team < 0) return 2U;
+                    return core_of_team[team];
+                };
+
+                broadcast(kStocDuelStart, nullptr, 0);
+                {
+                    LobbyClient* p0_m = team_members[first_team][0];
+                    LobbyClient* p1_m = team_members[second_team][0];
+                    const uint16_t dc_t0[6] = {
+                        static_cast<uint16_t>(p0_m->deck.main.size()),
+                        static_cast<uint16_t>(p0_m->deck.extra.size()),
+                        static_cast<uint16_t>(p0_m->deck.side.size()),
+                        static_cast<uint16_t>(p1_m->deck.main.size()),
+                        static_cast<uint16_t>(p1_m->deck.extra.size()),
+                        static_cast<uint16_t>(p1_m->deck.side.size()),
+                    };
+                    const uint16_t dc_t1[6] = {dc_t0[3], dc_t0[4], dc_t0[5], dc_t0[0], dc_t0[1], dc_t0[2]};
+                    for (auto& cp : clients) {
+                        if (cp->closed || !cp->joined) continue;
+                        const uint8_t v = viewer_for_client(*cp);
+                        const uint16_t* dc = (v == 1) ? dc_t1 : dc_t0;
+                        if (!SendFrame(cp->fd, kStocDeckCount, reinterpret_cast<const uint8_t*>(dc), 12)) cp->closed = true;
+                    }
+                }
+
+                const uint32_t seed = rng();
+                std::vector<ReplayPlayerSnapshot> replay_players;
+                std::vector<std::vector<uint8_t>> recorded_responses;
+                {
+                    const int ordered_teams[2] = {first_team, second_team};
+                    for (int ti = 0; ti < 2; ++ti) {
+                        const int team = ordered_teams[ti];
+                        LobbyClient* c_main = team_members[team][0];
+                        ReplayPlayerSnapshot snap_main;
+                        snap_main.name = c_main ? c_main->name : ("Player" + std::to_string(ti));
+                        if (c_main) {
+                            snap_main.main = c_main->deck.main;
+                            snap_main.extra = c_main->deck.extra;
+                        }
+                        replay_players.push_back(std::move(snap_main));
+                        if (tag_mode) {
+                            LobbyClient* c_tag = team_members[team][1];
+                            ReplayPlayerSnapshot snap_tag;
+                            snap_tag.name = c_tag ? c_tag->name : ("TagPartner" + std::to_string(ti));
+                            if (c_tag) {
+                                snap_tag.main = c_tag->deck.main;
+                                snap_tag.extra = c_tag->deck.extra;
+                            }
+                            replay_players.push_back(std::move(snap_tag));
+                        }
+                    }
+                }
+                intptr_t pduel = create_duel(seed);
+                if (pduel == 0) { match_aborted = true; break; }
+                set_player_info(pduel, 0, eff_lp, cfg.start_hand, cfg.draw_count);
+                set_player_info(pduel, 1, eff_lp, cfg.start_hand, cfg.draw_count);
+                for (int core_p = 0; core_p < 2; ++core_p) {
+                    const int team = (core_p == 0) ? first_team : second_team;
+                    LobbyClient* c_main = team_members[team][0];
+                    for (auto it = c_main->deck.main.rbegin(); it != c_main->deck.main.rend(); ++it) {
+                        new_card(pduel, *it, static_cast<uint8_t>(core_p), static_cast<uint8_t>(core_p), LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
+                    }
+                    for (auto it = c_main->deck.extra.rbegin(); it != c_main->deck.extra.rend(); ++it) {
+                        new_card(pduel, *it, static_cast<uint8_t>(core_p), static_cast<uint8_t>(core_p), LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
+                    }
+                    if (tag_mode && team_members[team][1]) {
+                        LobbyClient* c_tag = team_members[team][1];
+                        for (auto it = c_tag->deck.main.rbegin(); it != c_tag->deck.main.rend(); ++it) {
+                            new_tag_card(pduel, *it, static_cast<uint8_t>(core_p), LOCATION_DECK);
+                        }
+                        for (auto it = c_tag->deck.extra.rbegin(); it != c_tag->deck.extra.rend(); ++it) {
+                            new_tag_card(pduel, *it, static_cast<uint8_t>(core_p), LOCATION_EXTRA);
+                        }
+                    }
+                }
+                start_duel(pduel, duel_opt);
+
+                for (auto& cp : clients) {
+                    if (cp->closed || !cp->joined) continue;
+                    const uint8_t v = viewer_for_client(*cp);
+                    std::vector<uint8_t> start_body(18, 0);
+                    start_body[0] = (v == 0) ? 0x00 : ((v == 1) ? 0x01 : 0x10);
+                    start_body[1] = 0x05;
+                    const int32_t lp_val = static_cast<int32_t>(eff_lp);
+                    std::memcpy(start_body.data() + 2, &lp_val, 4);
+                    std::memcpy(start_body.data() + 6, &lp_val, 4);
+                    const uint16_t d0m = static_cast<uint16_t>(team_members[first_team][0]->deck.main.size());
+                    const uint16_t d0e = static_cast<uint16_t>(team_members[first_team][0]->deck.extra.size());
+                    const uint16_t d1m = static_cast<uint16_t>(team_members[second_team][0]->deck.main.size());
+                    const uint16_t d1e = static_cast<uint16_t>(team_members[second_team][0]->deck.extra.size());
+                    std::memcpy(start_body.data() + 10, &d0m, 2);
+                    std::memcpy(start_body.data() + 12, &d0e, 2);
+                    std::memcpy(start_body.data() + 14, &d1m, 2);
+                    std::memcpy(start_body.data() + 16, &d1e, 2);
+                    if (!SendGameMsg(cp->fd, kMsgStartId, start_body.data(), start_body.size())) cp->closed = true;
+                }
+
+                std::vector<uint8_t> msg_buf(0x20000);
+                bool game_ended = false;
+                int game_win_team = -1;
+                uint8_t last_decision_core_p = 0;
+                uint32_t retry_streak = 0;
+                uint32_t game_steps = 0;
+
+                auto broadcast_msg_sanitized = [&](uint8_t msg_id, const uint8_t* raw_body, size_t body_len) {
+                    for (auto& cp : clients) {
+                        if (cp->closed || !cp->joined) continue;
+                        std::vector<uint8_t> body(raw_body, raw_body + body_len);
+                        SanitizeMsgForViewer(msg_id, body, viewer_for_client(*cp));
+                        if (!SendGameMsg(cp->fd, msg_id, body.data(), body.size())) cp->closed = true;
+                    }
+                };
+                auto refresh_all_updates = [&]() {
+                    for (auto& cp : clients) {
+                        if (cp->closed || !cp->joined) continue;
+                        SendUpdateDataForViewer(cp->fd, pduel, viewer_for_client(*cp), nullptr);
+                    }
+                };
+                auto wait_response_from = [&](LobbyClient* target, uint8_t core_p) -> bool {
+                    uint8_t tl[3]{};
+                    tl[0] = core_p;
+                    std::memcpy(tl + 1, &cfg.time_limit, 2);
+                    broadcast(kStocTimeLimit, tl, sizeof(tl));
+                    while (!game_ended && !stop_flag.load()) {
+                        drain_pending();
+                        if (!target || target->closed) { game_ended = true; match_aborted = true; return false; }
+                        std::vector<SocketHandle> fds;
+                        for (auto& cp : clients) if (!cp->closed) fds.push_back(cp->fd);
+                        std::vector<SocketHandle> ready;
+                        WaitReadable(fds, 150U, ready);
+                        for (SocketHandle fd : ready) {
+                            for (auto& cp : clients) {
+                                if (cp->fd == fd && !cp->closed) {
+                                    uint8_t proto = 0;
+                                    std::vector<uint8_t> payload;
+                                    if (!RecvFrame(cp->fd, proto, payload)) {
+                                        cp->closed = true;
+                                        if (cp.get() == target || cp->seat >= 0) {
+                                            game_ended = true;
+                                            match_aborted = true;
+                                            return false;
+                                        }
+                                    } else if (proto == kCtosResponse && cp.get() == target) {
+                                        if (!payload.empty() && payload.size() <= 255U) {
+                                            recorded_responses.push_back(payload);
+                                        }
+                                        ApplyRawResponse(pduel, payload);
+                                        return true;
+                                    } else if (proto == kCtosChat) {
+                                        std::vector<uint8_t> chat(2 + payload.size(), 0);
+                                        const uint16_t sender = (cp->seat >= 0) ? static_cast<uint16_t>(cp->seat) : 0x10U;
+                                        std::memcpy(chat.data(), &sender, 2);
+                                        if (!payload.empty()) std::memcpy(chat.data() + 2, payload.data(), payload.size());
+                                        broadcast(kStocChat, chat.data(), chat.size());
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                };
+
+                while (!game_ended && !stop_flag.load() && game_steps < 10000U) {
+                    const uint32_t res = process(pduel);
+                    const int32_t len = static_cast<int32_t>(res & PROCESSOR_BUFFER_LEN);
+                    if (len <= 0) {
+                        if (res & PROCESSOR_END) break;
+                        continue;
+                    }
+                    const int32_t got = get_message(pduel, msg_buf.data());
+                    size_t pos = 0;
+                    while (pos < static_cast<size_t>(got) && !game_ended && !stop_flag.load()) {
+                        const uint8_t msg = msg_buf[pos++];
+                        const size_t body_len = ComputeLobbyMsgBodyLen(msg, msg_buf.data() + pos, static_cast<size_t>(got) - pos);
+                        const uint8_t* body_ptr = msg_buf.data() + pos;
+                        pos += body_len;
+
+                        if (msg == MSG_RETRY) {
+                            if (!recorded_responses.empty()) {
+                                recorded_responses.pop_back();
+                            }
+                            ++retry_streak;
+                            if (retry_streak > 32) { game_ended = true; break; }
+                            LobbyClient* target = active_client_for_core(last_decision_core_p);
+                            if (target && !target->closed) {
+                                SendGameMsg(target->fd, MSG_RETRY, nullptr, 0);
+                                wait_response_from(target, last_decision_core_p);
+                            } else {
+                                game_ended = true;
+                                match_aborted = true;
+                            }
+                            continue;
+                        }
+                        if (msg == kMsgTagSwapId && body_len >= 1) {
+                            const uint8_t swap_p = body_ptr[0] & 1U;
+                            active_idx[swap_p] ^= 1;
+                            broadcast_msg_sanitized(msg, body_ptr, body_len);
+                            refresh_all_updates();
+                            continue;
+                        }
+                        if (msg == MSG_WIN) {
+                            if (body_len >= 1 && (body_ptr[0] == 0 || body_ptr[0] == 1)) {
+                                game_win_team = (body_ptr[0] == 0) ? first_team : second_team;
+                            }
+                            broadcast_msg_sanitized(msg, body_ptr, body_len);
+                            game_ended = true;
+                            break;
+                        }
+                        if (IsDecisionMsgId(msg) && body_len >= 1) {
+                            retry_streak = 0;
+                            ++game_steps;
+                            const uint8_t dp = (msg == MSG_SELECT_SUM && body_len >= 2) ? body_ptr[1] : body_ptr[0];
+                            last_decision_core_p = dp & 1U;
+                            LobbyClient* target = active_client_for_core(last_decision_core_p);
+                            if (!target || target->closed) { game_ended = true; match_aborted = true; break; }
+                            SendUpdateDataForViewer(target->fd, pduel, last_decision_core_p, nullptr);
+                            std::vector<uint8_t> san(body_ptr, body_ptr + body_len);
+                            SanitizeMsgForViewer(msg, san, last_decision_core_p);
+                            if (!SendGameMsg(target->fd, msg, san.data(), san.size())) {
+                                target->closed = true;
+                                game_ended = true;
+                                match_aborted = true;
+                                break;
+                            }
+                            for (auto& cp : clients) {
+                                if (cp->closed || !cp->joined || cp.get() == target) continue;
+                                if (!SendGameMsg(cp->fd, kMsgWaitingId, nullptr, 0)) cp->closed = true;
+                            }
+                            wait_response_from(target, last_decision_core_p);
+                            continue;
+                        }
+                        broadcast_msg_sanitized(msg, body_ptr, body_len);
+                        if (msg == MSG_NEW_PHASE || msg == MSG_CHAIN_END) {
+                            refresh_all_updates();
+                        }
+                    }
+                }
+                end_duel(pduel);
+                ++games_played;
+                total_steps += game_steps;
+                if (game_win_team == 0 || game_win_team == 1) {
+                    ++match_wins[game_win_team];
+                }
+
+                if (game_steps > 0 || game_win_team >= 0 || !recorded_responses.empty()) {
+                    const std::vector<uint8_t> yrp_bytes = BuildYrp1ReplayBytes(
+                        cfg.server_version,
+                        tag_mode,
+                        seed,
+                        eff_lp,
+                        cfg.start_hand,
+                        cfg.draw_count,
+                        duel_opt,
+                        replay_players,
+                        recorded_responses);
+                    bool broadcasted = false;
+                    if (!yrp_bytes.empty() && yrp_bytes.size() <= 65534U) {
+                        broadcast(kStocReplay, yrp_bytes.data(), yrp_bytes.size());
+                        broadcasted = true;
+                    }
+                    const std::string bucket = tag_mode ? "tag" : "1v1";
+                    std::string saved_path_str;
+                    std::string save_err;
+                    bool saved_ok = false;
+                    if (!cfg.replay_dir.empty()) {
+                        const uint64_t rseq = ++replay_seq;
+                        std::ostringstream fname;
+                        fname << ModeToString(room->mode)
+                              << "_" << FormatReplayTimestamp()
+                              << "_r" << SanitizeReplayToken(room->room_key, 20)
+                              << "_g" << games_played
+                              << "_s" << std::hex << seed << std::dec
+                              << "_" << rseq << ".yrp";
+                        const std::filesystem::path target_path =
+                            std::filesystem::path(cfg.replay_dir) / bucket / fname.str();
+                        saved_ok = AtomicWriteReplayFile(target_path, yrp_bytes, rseq, &save_err);
+                        if (saved_ok) {
+                            saved_path_str = target_path.generic_string();
+                            saved_replays.push_back(saved_path_str);
+                        }
+                    }
+                    nlohmann::json ev = {
+                        {"event", "game_replay_saved"},
+                        {"room", room->room_key},
+                        {"mode", ModeToString(room->mode)},
+                        {"bucket", bucket},
+                        {"game_index", games_played},
+                        {"seed", seed},
+                        {"steps", game_steps},
+                        {"responses", recorded_responses.size()},
+                        {"bytes", yrp_bytes.size()},
+                        {"win_team", game_win_team},
+                        {"broadcasted", broadcasted},
+                        {"saved", saved_ok},
+                        {"path", saved_path_str}
+                    };
+                    if (!save_err.empty()) ev["error"] = save_err;
+                    EmitLobbyJson(ev);
+                }
+
+                // Single / Tag ends after 1 game; Match (BO3) continues until 2 wins.
+                if (!match_mode || match_aborted || stop_flag.load() ||
+                    match_wins[0] >= 2 || match_wins[1] >= 2 || games_played >= 5) {
+                    break;
+                }
+
+                // ---- BO3 Side-decking phase ----
+                t0_a->side_done = false;
+                t1_a->side_done = false;
+                SendFrame(t0_a->fd, kStocChangeSide, nullptr, 0);
+                SendFrame(t1_a->fd, kStocChangeSide, nullptr, 0);
+                for (auto& cp : clients) {
+                    if (!cp->closed && cp->joined && cp->seat < 0) SendFrame(cp->fd, kStocWaitingSide, nullptr, 0);
+                }
+                while ((!t0_a->side_done || !t1_a->side_done) && !match_aborted && !stop_flag.load()) {
+                    drain_pending();
+                    std::vector<SocketHandle> fds;
+                    for (auto& cp : clients) if (!cp->closed) fds.push_back(cp->fd);
+                    std::vector<SocketHandle> ready;
+                    WaitReadable(fds, 150U, ready);
+                    for (SocketHandle fd : ready) {
+                        for (auto& cp : clients) {
+                            if (cp->fd == fd && !cp->closed) {
+                                uint8_t proto = 0;
+                                std::vector<uint8_t> payload;
+                                if (!RecvFrame(cp->fd, proto, payload)) {
+                                    cp->closed = true;
+                                    if (cp.get() == t0_a || cp.get() == t1_a) match_aborted = true;
+                                } else if (proto == kCtosUpdateDeck && (cp.get() == t0_a || cp.get() == t1_a)) {
+                                    ParsedLobbyDeck parsed;
+                                    if (ParseUpdateDeckPayload(payload, parsed)) {
+                                        cp->deck = std::move(parsed);
+                                        cp->has_deck = true;
+                                        cp->side_done = true;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (match_aborted || stop_flag.load()) break;
+                const int chooser_team = (game_win_team == 0 || game_win_team == 1) ? (1 - game_win_team) : second_team;
+                LobbyClient* chooser = (chooser_team == 0) ? t0_a : t1_a;
+                const int next_first = ask_tp(chooser, chooser_team);
+                if (next_first < 0) { match_aborted = true; break; }
+                first_team = next_first;
+            }
+
+            broadcast(kStocDuelEnd, nullptr, 0);
+            const uint32_t idx = ++completed_duels;
+            EmitLobbyJson({
+                {"event", "duel_end"},
+                {"duel_index", idx},
+                {"room", room->room_key},
+                {"mode", ModeToString(room->mode)},
+                {"games", games_played},
+                {"score", {match_wins[0], match_wins[1]}},
+                {"steps", total_steps},
+                {"aborted", match_aborted},
+                {"replays", saved_replays}
+            });
+            if (cfg.max_duels > 0 && idx >= cfg.max_duels) {
+                stop_flag.store(true);
+            }
+
+            for (auto& cp : clients) {
+                if (!cp->closed && cp->joined && cp->seat >= 0) {
+                    cp->ready = false;
+                    broadcast_player_change(cp->seat, kPlayerChangeNotReady);
+                }
+            }
+            cleanup_closed();
+        }
+
+    room_exit:
+        for (auto& cp : clients) {
+            if (cp->fd != kInvalidSocket) CloseSocketHandle(cp->fd);
+        }
+        room->done.store(true);
+        {
+            std::lock_guard<std::mutex> lock(rooms_mutex);
+            auto it = rooms.find(room->room_key);
+            if (it != rooms.end() && it->second == room) {
+                rooms.erase(it);
+            }
+        }
+    };
+
+    auto route_client = [&](SocketHandle cfd) {
+        SetSocketTimeout(cfd, 5000U);
+        auto cli = std::make_unique<LobbyClient>();
+        cli->fd = cfd;
+        bool got_join = false;
+        std::string raw_pass;
+        for (int step = 0; step < 8 && !got_join; ++step) {
+            uint8_t proto = 0;
+            std::vector<uint8_t> payload;
+            if (!RecvFrame(cfd, proto, payload)) {
+                CloseSocketHandle(cfd);
+                return;
+            }
+            if (proto == kCtosPlayerInfo && payload.size() >= 2) {
+                const std::string nm = DecodeUtf16Z(payload.data(), std::min<size_t>(payload.size(), 40));
+                if (!nm.empty()) cli->name = nm;
+            } else if (proto == kCtosJoinGame) {
+                if (payload.size() >= 10) {
+                    const size_t avail = std::min<size_t>(payload.size() - 8, 40);
+                    raw_pass = DecodeUtf16Z(payload.data() + 8, avail);
+                }
+                got_join = true;
+            }
+        }
+        if (!got_join) {
+            CloseSocketHandle(cfd);
+            return;
+        }
+        cli->is_ai = IsAiNickname(cli->name);
+        const ParsedRoomCode rc = ParseRoomCode(raw_pass, default_mode);
+
+        std::shared_ptr<LobbyRoom> target_room;
+        bool created = false;
+        {
+            std::lock_guard<std::mutex> lock(rooms_mutex);
+            auto it = rooms.find(rc.room_key);
+            if (it != rooms.end() && !it->second->done.load()) {
+                target_room = it->second;
+            } else {
+                target_room = std::make_shared<LobbyRoom>();
+                target_room->room_key = rc.room_key;
+                target_room->mode = rc.mode;
+                rooms[rc.room_key] = target_room;
+                created = true;
+            }
+            {
+                std::lock_guard<std::mutex> plock(target_room->pending_mutex);
+                target_room->pending_clients.push_back(std::move(cli));
+            }
+        }
+        if (created) {
+            EmitLobbyJson({
+                {"event", "room_created"},
+                {"room", target_room->room_key},
+                {"mode", ModeToString(target_room->mode)}
+            });
+            std::lock_guard<std::mutex> tlock(threads_mutex);
+            room_threads.emplace_back(run_room_loop, target_room);
+        }
+    };
+
+    while (!stop_flag.load()) {
+        std::vector<SocketHandle> fds = {listen_sock.fd};
+        std::vector<SocketHandle> ready;
+        WaitReadable(fds, 200U, ready);
+        if (ready.empty()) continue;
+        sockaddr_in cli_addr{};
+#ifdef _WIN32
+        int cli_len = sizeof(cli_addr);
+#else
+        socklen_t cli_len = sizeof(cli_addr);
+#endif
+        SocketHandle cfd = accept(listen_sock.fd, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+        if (cfd == kInvalidSocket) continue;
+        std::thread(route_client, cfd).detach();
+    }
+
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> tlock(threads_mutex);
+        to_join.swap(room_threads);
+    }
+    for (auto& th : to_join) {
+        if (th.joinable()) th.join();
+    }
+    return 0;
 }
 
 } // namespace ygo_ai

@@ -746,6 +746,11 @@ int main(int argc, char* argv[]) {
     bool host_copilot_driver = false;
     uint32_t tcp_host_version = 0x1360;
     bool tcp_host_enforce_version = false;
+    int tcp_lobby_port = 0;
+    std::string lobby_mode = "single";
+    std::string lobby_pass;
+    uint32_t lobby_max_duels = 0;
+    std::string lobby_replay_dir = "data/replays/human";
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -826,6 +831,16 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--tcp-host-version" && i + 1 < argc) {
             tcp_host_version = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
             tcp_host_enforce_version = true;
+        } else if (arg == "--tcp-lobby-port" && i + 1 < argc) {
+            tcp_lobby_port = std::stoi(argv[++i]);
+        } else if (arg == "--lobby-mode" && i + 1 < argc) {
+            lobby_mode = argv[++i];
+        } else if (arg == "--lobby-pass" && i + 1 < argc) {
+            lobby_pass = argv[++i];
+        } else if (arg == "--lobby-max-duels" && i + 1 < argc) {
+            lobby_max_duels = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--replay-dir" && i + 1 < argc) {
+            lobby_replay_dir = argv[++i];
         }
     }
 
@@ -834,7 +849,21 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (!advise_json_path.empty() || advise_stdio || !analyze_yrp_json_path.empty() || tcp_host_port > 0) {
+    if (!advise_json_path.empty() || advise_stdio || !analyze_yrp_json_path.empty() || tcp_host_port > 0 || tcp_lobby_port > 0) {
+        if (tcp_lobby_port > 0) {
+            ygo_ai::TcpLobbyConfig lcfg;
+            lcfg.bind_addr = tcp_host_bind;
+            lcfg.port = static_cast<uint16_t>(tcp_lobby_port);
+            lcfg.cdb_path = cdb_path;
+            lcfg.extra_script_dir = extra_script_dir;
+            lcfg.default_mode = lobby_mode;
+            lcfg.tag_mode = (lobby_mode == "tag" || lobby_mode == "2v2");
+            lcfg.room_pass = lobby_pass;
+            lcfg.server_version = tcp_host_version;
+            lcfg.max_duels = lobby_max_duels;
+            lcfg.replay_dir = lobby_replay_dir;
+            return ygo_ai::RunTcpLobbyMode(lcfg);
+        }
         ygo_ai::CardIRDatabase ir_db_cmd;
         bool ir_ok_cmd = false;
         if (std::filesystem::exists(ir_path)) {

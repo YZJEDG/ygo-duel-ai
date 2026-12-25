@@ -20,10 +20,12 @@ import json
 import math
 import os
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -1327,6 +1329,352 @@ def process_input_file(
     )
 
 
+def _to_repo_posix(path: Path) -> str:
+    """Prefer repo-relative POSIX ASCII path for MinGW/C++ safety."""
+    try:
+        repo_root = Path(__file__).resolve().parent.parent
+        rel = path.resolve().relative_to(repo_root)
+        return rel.as_posix()
+    except Exception:
+        return path.as_posix()
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _load_cdb_card_ids(cdb_path: Path) -> Set[int]:
+    if not cdb_path.exists():
+        return set()
+    uri = f"file:{cdb_path.resolve().as_posix()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    except Exception:
+        conn = sqlite3.connect(str(cdb_path), timeout=5.0)
+    try:
+        cur = conn.execute("SELECT id FROM datas")
+        return {int(row[0]) for row in cur.fetchall() if row and row[0] is not None}
+    finally:
+        conn.close()
+
+
+def _canonical_deck_hash12(deck: Dict[str, List[int]]) -> str:
+    main_sorted = sorted(int(c) for c in deck.get("main", []))
+    extra_sorted = sorted(int(c) for c in deck.get("extra", []))
+    payload = {"main": main_sorted, "extra": extra_sorted}
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _validate_and_save_human_deck(
+    deck: Dict[str, List[int]],
+    decks_out: Path,
+    valid_card_ids: Set[int],
+) -> Tuple[bool, str, List[int], str]:
+    main_codes = [int(c) for c in deck.get("main", [])]
+    extra_codes = [int(c) for c in deck.get("extra", [])]
+    if not (40 <= len(main_codes) <= 60):
+        return False, "", [], f"invalid_main_size:{len(main_codes)}"
+    if len(extra_codes) > 15:
+        return False, "", [], f"invalid_extra_size:{len(extra_codes)}"
+    if any(c <= 0 for c in main_codes + extra_codes):
+        return False, "", [], "non_positive_card_code"
+
+    missing: List[int] = []
+    if valid_card_ids:
+        missing = sorted({c for c in main_codes + extra_codes if c not in valid_card_ids})
+        if missing:
+            return False, "", missing[:16], f"missing_in_cdb:{len(missing)}"
+
+    deck_hash = _canonical_deck_hash12({"main": main_codes, "extra": extra_codes})
+    decks_out.mkdir(parents=True, exist_ok=True)
+    out_path = decks_out / f"deck_{deck_hash}.ydk"
+    if not out_path.exists():
+        lines = ["#created by yrp_to_shard (live human replay)", "#main"]
+        lines.extend(str(c) for c in main_codes)
+        lines.append("#extra")
+        lines.extend(str(c) for c in extra_codes)
+        lines.append("!side")
+        tmp_path = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
+        tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp_path, out_path)
+    return True, _to_repo_posix(out_path), [], ""
+
+
+def _load_manifest(manifest_path: Path) -> Dict[str, Any]:
+    if manifest_path.exists():
+        try:
+            obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and isinstance(obj.get("replays"), dict):
+                return obj
+        except Exception:
+            pass
+    return {"version": 1, "updated_at": "", "replays": {}, "stats": {}}
+
+
+def _recompute_manifest_stats(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    replays = manifest.get("replays", {})
+    exported = 0
+    skipped_short = 0
+    skipped_tag = 0
+    skipped_other = 0
+    total_samples = 0
+    l2_total = 0
+    uniq_decks: Set[str] = set()
+    for rec in replays.values():
+        if not isinstance(rec, dict):
+            continue
+        st = str(rec.get("status", ""))
+        if st == "exported":
+            exported += 1
+            total_samples += int(rec.get("samples", 0) or 0)
+            l2_total += int(rec.get("l2_done", 0) or 0)
+            for dk in (rec.get("deck0_path"), rec.get("deck1_path")):
+                if dk:
+                    uniq_decks.add(str(dk))
+        elif st == "skipped_short":
+            skipped_short += 1
+        elif st == "skipped_tag":
+            skipped_tag += 1
+        else:
+            skipped_other += 1
+    stats = {
+        "total_seen": len(replays),
+        "exported": exported,
+        "skipped_short": skipped_short,
+        "skipped_tag": skipped_tag,
+        "skipped_other": skipped_other,
+        "total_human_samples": total_samples,
+        "unique_decks": len(uniq_decks),
+        "l2_completed_total": l2_total,
+    }
+    manifest["stats"] = stats
+    manifest["updated_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return stats
+
+
+def run_incremental_scan(
+    scan_dir: Path,
+    out_dir: Path,
+    decks_out: Path,
+    manifest_path: Path,
+    harness: Path,
+    model: Optional[Path],
+    ir_path: Path,
+    cdb_path: Path,
+    gamma: float = 0.995,
+    min_steps: int = 6,
+) -> Dict[str, Any]:
+    """Incrementally scan human 1v1 replays, dedup by SHA-256, filter short/tag games,
+    export full dual-perspective .csr.npz shards, validate/extract .ydk decks, and update manifest."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    decks_out.mkdir(parents=True, exist_ok=True)
+    manifest = _load_manifest(manifest_path)
+    replays_map: Dict[str, Any] = manifest["replays"]
+
+    if not scan_dir.exists():
+        stats = _recompute_manifest_stats(manifest)
+        _atomic_write_json(manifest_path, manifest)
+        return {
+            "scan_mode": True,
+            "scan_dir": _to_repo_posix(scan_dir),
+            "files_found": 0,
+            "skipped_dedup": 0,
+            "newly_exported": 0,
+            "newly_skipped_short": 0,
+            "newly_skipped_tag": 0,
+            "newly_skipped_other": 0,
+            "stats": stats,
+        }
+
+    supported = {".yrp", ".yrp2", ".yrp3d"}
+    candidates = [
+        p for p in sorted(scan_dir.iterdir(), key=lambda x: x.name.lower())
+        if p.is_file() and ".tmp." not in p.name and p.suffix.lower() in supported
+    ]
+
+    valid_card_ids: Optional[Set[int]] = None
+    encoder: Optional[PythonTensorEncoder] = None
+
+    skipped_dedup = 0
+    newly_exported = 0
+    newly_skipped_short = 0
+    newly_skipped_tag = 0
+    newly_skipped_other = 0
+    dirty = False
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+    for fp in candidates:
+        raw = fp.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        sha8 = sha[:8]
+        if sha in replays_map:
+            skipped_dedup += 1
+            continue
+
+        rel_src = _to_repo_posix(fp)
+        base_rec: Dict[str, Any] = {
+            "replay_sha256": sha,
+            "source_path": rel_src,
+            "status": "",
+            "shard_path": "",
+            "deck0_path": "",
+            "deck1_path": "",
+            "deck0_valid": False,
+            "deck1_valid": False,
+            "seed": 0,
+            "steps": 0,
+            "samples": 0,
+            "winner": -1,
+            "l2_done": 0,
+            "gamma": gamma,
+            "updated_at": now_iso,
+        }
+        try:
+            parsed = parse_yrp_bytes(raw, source_name=fp.name)
+        except Exception as exc:
+            base_rec["status"] = "skipped_error"
+            base_rec["error"] = str(exc)
+            replays_map[sha] = base_rec
+            newly_skipped_other += 1
+            dirty = True
+            continue
+
+        base_rec["seed"] = int(parsed.get("seed", 0) or 0)
+        base_rec["match_id"] = int(sha[:16], 16)
+        parsed["match_id"] = base_rec["match_id"]
+
+        if bool(parsed.get("is_tag", False)):
+            base_rec["status"] = "skipped_tag"
+            base_rec["reason"] = "tag_2v2_excluded_from_1v1_training"
+            replays_map[sha] = base_rec
+            newly_skipped_tag += 1
+            dirty = True
+            continue
+
+        num_resp = int(parsed.get("num_responses", 0) or 0)
+        if num_resp < min_steps:
+            base_rec["status"] = "skipped_short"
+            base_rec["steps"] = num_resp
+            base_rec["reason"] = f"responses<{min_steps}"
+            replays_map[sha] = base_rec
+            newly_skipped_short += 1
+            dirty = True
+            continue
+
+        if valid_card_ids is None:
+            valid_card_ids = _load_cdb_card_ids(cdb_path)
+        if encoder is None:
+            ir_cache = CardIRCache(ir_path if ir_path.exists() else None)
+            encoder = PythonTensorEncoder(ir_cache)
+
+        try:
+            fmt = parsed.get("format")
+            if fmt == "yrp3d":
+                samples, diag = extract_from_yrp3d_bytes(
+                    raw=raw,
+                    source_name=fp.name,
+                    encoder=encoder,
+                    gamma=gamma,
+                    winner_only=False,
+                )
+                if not samples and parsed.get("yrp3d_meta", {}).get("has_embedded_yrp") and harness.exists():
+                    samples, diag = extract_from_yrp_via_harness(
+                        parsed=parsed,
+                        harness=harness,
+                        model=model,
+                        gamma=gamma,
+                        winner_only=False,
+                    )
+            else:
+                samples, diag = extract_from_yrp_via_harness(
+                    parsed=parsed,
+                    harness=harness,
+                    model=model,
+                    gamma=gamma,
+                    winner_only=False,
+                )
+        except Exception as exc:
+            base_rec["status"] = "skipped_error"
+            base_rec["error"] = str(exc)
+            replays_map[sha] = base_rec
+            newly_skipped_other += 1
+            dirty = True
+            continue
+
+        total_steps = int(diag.get("total_steps", diag.get("samples_kept", len(samples))) or 0)
+        base_rec["steps"] = total_steps
+        base_rec["winner"] = int(diag.get("winner", -1) if diag.get("winner") is not None else -1)
+
+        if total_steps < min_steps or len(samples) < min_steps:
+            base_rec["status"] = "skipped_short"
+            base_rec["reason"] = f"steps={total_steps},samples={len(samples)}<{min_steps}"
+            if diag.get("skipped_reason"):
+                base_rec["skipped_reason"] = diag["skipped_reason"]
+            replays_map[sha] = base_rec
+            newly_skipped_short += 1
+            dirty = True
+            continue
+
+        if not samples:
+            base_rec["status"] = "skipped_unresolved"
+            base_rec["reason"] = str(diag.get("skipped_reason", "no_samples"))
+            replays_map[sha] = base_rec
+            newly_skipped_other += 1
+            dirty = True
+            continue
+
+        shard_path = out_dir / f"human_{sha8}.csr.npz"
+        _, csr_stats = pack_samples_to_csr_npz(samples, shard_path)
+        base_rec["shard_path"] = _to_repo_posix(shard_path)
+        base_rec["samples"] = int(csr_stats["total_samples"])
+        base_rec["status"] = "exported"
+
+        decks = parsed.get("decks", [])
+        if len(decks) >= 2:
+            d0_ok, d0_path, d0_miss, d0_err = _validate_and_save_human_deck(decks[0], decks_out, valid_card_ids)
+            d1_ok, d1_path, d1_miss, d1_err = _validate_and_save_human_deck(decks[1], decks_out, valid_card_ids)
+            base_rec["deck0_valid"] = d0_ok
+            base_rec["deck0_path"] = d0_path
+            base_rec["deck1_valid"] = d1_ok
+            base_rec["deck1_path"] = d1_path
+            if not d0_ok:
+                base_rec["deck0_error"] = d0_err
+                if d0_miss:
+                    base_rec["deck0_missing"] = d0_miss
+            if not d1_ok:
+                base_rec["deck1_error"] = d1_err
+                if d1_miss:
+                    base_rec["deck1_missing"] = d1_miss
+
+        replays_map[sha] = base_rec
+        newly_exported += 1
+        dirty = True
+
+    stats = _recompute_manifest_stats(manifest)
+    if dirty or not manifest_path.exists():
+        _atomic_write_json(manifest_path, manifest)
+
+    return {
+        "scan_mode": True,
+        "scan_dir": _to_repo_posix(scan_dir),
+        "out_dir": _to_repo_posix(out_dir),
+        "decks_out": _to_repo_posix(decks_out),
+        "manifest": _to_repo_posix(manifest_path),
+        "min_steps": min_steps,
+        "files_found": len(candidates),
+        "skipped_dedup": skipped_dedup,
+        "newly_exported": newly_exported,
+        "newly_skipped_short": newly_skipped_short,
+        "newly_skipped_tag": newly_skipped_tag,
+        "newly_skipped_other": newly_skipped_other,
+        "stats": stats,
+    }
+
+
 def verify_csr_with_trainer_loader(shard_path: Path) -> Dict[str, Any]:
     """Load the generated .csr.npz directly through scripts/train_pv_smoke.py's CSR loader + Dataset + collate."""
     # Never touch GPU during CPU verification
@@ -1547,11 +1895,19 @@ def main() -> int:
         help="Also run --analyze-yrp-json on .yrp3d files for blunder telemetry",
     )
     parser.add_argument("--verify-loader", action="store_true", help="Verify output shard via train_pv_smoke loader")
+    parser.add_argument("--scan-dir", type=str, default="", help="Incremental scan mode: directory of human 1v1 replays")
+    parser.add_argument("--out-dir", type=str, default="data/replays/human_shards", help="Incremental scan mode: output CSR shards dir")
+    parser.add_argument("--decks-out", type=str, default="data/replays/human_decks", help="Incremental scan mode: extracted valid .ydk dir")
+    parser.add_argument("--manifest", type=str, default="data/replays/human_manifest.json", help="Incremental scan mode: manifest JSON path")
+    parser.add_argument("--min-steps", type=int, default=6, help="Minimum decision steps to keep a replay (default 6)")
+    parser.add_argument("--cdb", type=str, default="assets/cards.cdb", help="SQLite cards.cdb for extracted deck validation")
     parser.add_argument("--self-test", action="store_true", help="Run end-to-end synthetic self-test")
     args = parser.parse_args()
 
     if not (0.0 < args.gamma <= 1.0):
         parser.error("--gamma must be in (0.0, 1.0]")
+    if args.min_steps < 1:
+        parser.error("--min-steps must be >= 1")
 
     harness = Path(args.harness)
     model = Path(args.model) if args.model else None
@@ -1565,8 +1921,24 @@ def main() -> int:
             gamma=args.gamma,
         )
 
+    if args.scan_dir:
+        report = run_incremental_scan(
+            scan_dir=Path(args.scan_dir),
+            out_dir=Path(args.out_dir),
+            decks_out=Path(args.decks_out),
+            manifest_path=Path(args.manifest),
+            harness=harness,
+            model=model,
+            ir_path=ir_path,
+            cdb_path=Path(args.cdb),
+            gamma=args.gamma,
+            min_steps=args.min_steps,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
     if not args.input or not args.out:
-        parser.error("Provide --input and --out, or --self-test.")
+        parser.error("Provide --input and --out, --scan-dir, or --self-test.")
 
     files = collect_input_files(args.input)
     if not files:

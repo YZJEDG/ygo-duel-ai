@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import hashlib
 import itertools
 import json
 import math
+import os
 import queue
 import random
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import struct
@@ -2016,6 +2019,8 @@ class HarnessAdvisor:
         agent_mode: str = "onnx_pv",
         search_budget: int = 12,
         search_max_ms: float = 60.0,
+        live_serve_dir: str = "data/selfplay/m11_local/tmp",
+        serve_state_path: str = "data/replays/live_serve_state.json",
     ) -> None:
         self.harness_path = Path(harness_path)
         self.model_path = Path(model_path) if model_path else Path(DEFAULT_MODEL_PATH)
@@ -2026,17 +2031,131 @@ class HarnessAdvisor:
         self.agent_mode = agent_mode if agent_mode in ("onnx_pv", "neural_search") else "onnx_pv"
         self.search_budget = max(0, int(search_budget))
         self.search_max_ms = max(0.0, float(search_max_ms))
+        self.live_serve_dir = Path(live_serve_dir) if live_serve_dir else Path("data/selfplay/m11_local/tmp")
+        self.serve_state_path = Path(serve_state_path) if serve_state_path else None
+        self._active_model_sig: Optional[Tuple[int, int, str]] = None
+        self._serve_model_path: Optional[Path] = None
+        self.model_sha8: str = ""
+        self.reload_count: int = 0
+        self.last_reload_at: str = ""
         self._proc: Optional[subprocess.Popen[str]] = None
         self.last_cmd: List[str] = []
         self.latencies_ms: List[float] = []
         self.restarts: int = 0
 
+    def _compute_file_sig(self, path: Path) -> Optional[Tuple[int, int, str]]:
+        try:
+            st = path.stat()
+            if not path.is_file() or st.st_size <= 0:
+                return None
+            h = hashlib.sha256()
+            with path.open("rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+            return (int(st.st_mtime_ns), int(st.st_size), h.hexdigest())
+        except OSError:
+            return None
+
+    def _cleanup_old_snapshots(self, keep_path: Path) -> int:
+        removed = 0
+        if not self.live_serve_dir.is_dir():
+            return 0
+        for cand in self.live_serve_dir.glob("live_serve_*.onnx"):
+            try:
+                if cand.resolve() == keep_path.resolve():
+                    continue
+                cand.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def _write_serve_state(self) -> None:
+        if self.serve_state_path is None:
+            return
+        try:
+            payload = {
+                "model_path": str(self.model_path.as_posix()),
+                "serve_model_path": str(self._serve_model_path.as_posix()) if self._serve_model_path else "",
+                "model_sha8": self.model_sha8,
+                "reload_count": self.reload_count,
+                "last_reload_at": self.last_reload_at,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            _write_json_atomic(self.serve_state_path, payload)
+        except Exception:
+            pass
+
+    def maybe_reload_model(self, force: bool = False, restart_if_idle: bool = False) -> Dict[str, Any]:
+        """Lock-free inter-game hot reload via immutable snapshot live_serve_<sha8>.onnx.
+
+        Never holds an open Windows file handle on champion.onnx so training os.replace()
+        never collides with PermissionError.
+        """
+        sig = self._compute_file_sig(self.model_path)
+        if sig is None:
+            return {"reloaded": False, "reason": "missing_or_busy", "sha8": self.model_sha8}
+
+        if (
+            not force
+            and self._active_model_sig == sig
+            and self._serve_model_path is not None
+            and self._serve_model_path.is_file()
+        ):
+            return {
+                "reloaded": False,
+                "reason": "unchanged",
+                "sha8": self.model_sha8,
+                "serve_path": str(self._serve_model_path.as_posix()),
+            }
+
+        sha8 = sig[2][:8]
+        self.live_serve_dir.mkdir(parents=True, exist_ok=True)
+        snap_path = self.live_serve_dir / f"live_serve_{sha8}.onnx"
+        if not snap_path.is_file() or snap_path.stat().st_size != sig[1]:
+            tmp_snap = self.live_serve_dir / f"live_serve_{sha8}.onnx.tmp.{os.getpid()}.{time.time_ns()}"
+            try:
+                shutil.copyfile(self.model_path, tmp_snap)
+                os.replace(tmp_snap, snap_path)
+            except OSError as exc:
+                try:
+                    tmp_snap.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return {"reloaded": False, "reason": f"copy_error:{exc}", "sha8": self.model_sha8}
+
+        was_running = self._proc is not None and self._proc.poll() is None
+        prev_sha8 = self.model_sha8
+        self._serve_model_path = snap_path
+        self._active_model_sig = sig
+        self.model_sha8 = sha8
+        self.reload_count += 1
+        self.last_reload_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if was_running or restart_if_idle:
+            self._restart()
+        removed = self._cleanup_old_snapshots(snap_path)
+        self._write_serve_state()
+        return {
+            "reloaded": True,
+            "reason": "updated" if prev_sha8 else "initial_snapshot",
+            "prev_sha8": prev_sha8,
+            "sha8": sha8,
+            "serve_path": str(snap_path.as_posix()),
+            "cleaned_old_snapshots": removed,
+            "restarted_proc": bool(was_running or restart_if_idle),
+        }
+
     def build_cmd(self) -> List[str]:
+        active_model = (
+            self._serve_model_path
+            if (self._serve_model_path is not None and self._serve_model_path.is_file())
+            else self.model_path
+        )
         cmd = [
             str(self.harness_path),
             "--advise-stdio",
             "--p0-agent", self.agent_mode,
-            "--p0-onnx-model", str(self.model_path),
+            "--p0-onnx-model", str(active_model),
             "--top-k", str(self.top_k),
         ]
         if self.agent_mode == "neural_search":
@@ -2455,6 +2574,7 @@ def run_bridge_client(
         search_budget=int(persona_cfg["search_budget"]),
         search_max_ms=float(persona_cfg["search_max_ms"]),
     )
+    init_reload = advisor.maybe_reload_model()
     card_names = load_card_names(eff_cdb)
     board = FoWBoardState(0)
     main_codes, extra_codes, side = parse_ydk_split(deck_path)
@@ -2527,6 +2647,7 @@ def run_bridge_client(
     duel_started = False
     ready_sent = False
     start_sent = False
+    room_mode = 0
     user_quit = False
     control_events: List[str] = []
 
@@ -2580,6 +2701,10 @@ def run_bridge_client(
         "replay_yrp": "",
         "advice_jsonl": effective_advice_out if effective_advice_out else "",
         "summary_json": "",
+        "model_sha8": init_reload.get("sha8", ""),
+        "model_reload_count": advisor.reload_count,
+        "model_last_reload_at": advisor.last_reload_at,
+        "model_serve_path": str(advisor._serve_model_path.as_posix()) if advisor._serve_model_path else "",
         "control_events": control_events,
         "last_advice": None,
     }
@@ -2805,6 +2930,8 @@ def run_bridge_client(
                         print(f"[ygo_tcp_bridge] {status['last_error']}", file=sys.stderr, flush=True)
                         continue
                     if proto == STOC_JOIN_GAME:
+                        if len(payload) >= 6:
+                            room_mode = int(payload[5])
                         if active_mode == "auto" and not status["is_observer"]:
                             send_frame(sock, CTOS_UPDATE_DECK, build_update_deck_payload(main_extra, side))
                             send_frame(sock, CTOS_HS_READY)
@@ -2823,9 +2950,14 @@ def run_bridge_client(
                             status["is_host"] = bool(ptype & 0x10)
                             status["seat"] = seat
                             if seat == 0x07:
+                                if not status["is_observer"] and active_mode == "auto":
+                                    _note_event("yielded seat to human -> observer learning mode (read-only)")
+                                    status["yielded_to_human"] = True
                                 status["is_observer"] = True
                                 active_mode = "copilot"
-                            if ready_sent and seat < 2:
+                                ready_sent = False
+                                start_sent = False
+                            if ready_sent and seat < 4:
                                 seat_ready[seat] = True
                             _emit_status()
                     elif proto == STOC_HS_PLAYER_ENTER:
@@ -2903,7 +3035,21 @@ def run_bridge_client(
                             chosen_tp = choose_turn_order(turn_order, deck_path, main_codes)
                             status["chosen_turn_order"] = chosen_tp
                             send_frame(sock, CTOS_TP_RESULT, bytes([chosen_tp]))
+                    elif proto == STOC_CHANGE_SIDE:
+                        if active_mode == "auto" and not status["is_observer"]:
+                            send_frame(sock, CTOS_UPDATE_DECK, build_update_deck_payload(main_extra, side))
+                            _note_event("BO3 side-decking: re-submitted deck for next game")
+                            _emit_status()
+                    elif proto == STOC_WAITING_SIDE:
+                        continue
                     elif proto == STOC_DUEL_END:
+                        hr = advisor.maybe_reload_model()
+                        if hr.get("reloaded"):
+                            status["model_sha8"] = hr.get("sha8", "")
+                            status["model_reload_count"] = advisor.reload_count
+                            status["model_last_reload_at"] = advisor.last_reload_at
+                            status["model_serve_path"] = hr.get("serve_path", "")
+                            _note_event(f"model hot-reloaded: {hr.get('sha8', '')}")
                         break
                     elif proto == STOC_GAME_MSG:
                         if not payload:
@@ -2934,7 +3080,10 @@ def run_bridge_client(
                         if msg_id == MSG_WIN:
                             status["winner"] = board.winner
                             _emit_status()
-                            break
+                            if room_mode != 1:
+                                break
+                            # Match (BO3) mode: keep socket open for STOC_CHANGE_SIDE -> next game -> STOC_DUEL_END
+                            continue
                         if decision is not None:
                             if (
                                 decision.get("decision_type") == "SelectChain"
@@ -3105,6 +3254,14 @@ def run_bridge_client(
                 "last_error": status["last_error"],
             }
             _write_json_atomic(summary_json_path, summary_obj)
+        try:
+            hr_end = advisor.maybe_reload_model()
+            status["model_sha8"] = hr_end.get("sha8", advisor.model_sha8)
+            status["model_reload_count"] = advisor.reload_count
+            status["model_last_reload_at"] = advisor.last_reload_at
+            status["model_serve_path"] = hr_end.get("serve_path", status.get("model_serve_path", ""))
+        except Exception:
+            pass
         _emit_status()
         advisor.close()
     return status

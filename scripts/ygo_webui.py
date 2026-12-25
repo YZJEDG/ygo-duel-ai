@@ -10,8 +10,13 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+import hashlib
+import hmac
 import json
 import os
+import secrets
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,6 +24,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
@@ -36,6 +42,71 @@ HUMAN_REPLAY_DIR = REPO_ROOT / "data" / "replays" / "human"
 DEFAULT_WEBUI_PORT = 18765
 AUTO_WATCH_COOLDOWN_S = 5.0
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+AUTH_COOKIE_NAME = "ygo_webui_auth"
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCKOUT_S = 30.0
+
+
+def _sanitize_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of config without exposing plaintext remote_access_token."""
+    out = dict(cfg)
+    raw_tok = str(out.pop("remote_access_token", "") or "")
+    out["auth_enabled"] = bool(raw_tok)
+    return out
+
+
+def _parse_host_port(raw_addr: str) -> Tuple[Optional[str], Optional[int], str]:
+    s = str(raw_addr or "").strip()
+    if not s:
+        return None, None, "地址不能为空"
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/", 1)[0].strip()
+    if not s:
+        return None, None, "地址格式无效"
+    if s.startswith("["):
+        # IPv6 literal [addr]:port
+        end = s.find("]")
+        if end < 0 or end + 1 >= len(s) or s[end + 1] != ":":
+            return None, None, "IPv6 地址需为 [addr]:port 格式"
+        host = s[1:end].strip()
+        port_s = s[end + 2:].strip()
+    elif ":" in s:
+        host, port_s = s.rsplit(":", 1)
+        host = host.strip()
+        port_s = port_s.strip()
+    else:
+        return None, None, "请填写 host:port 格式（例如 cn-hk.natfrp.cloud:34567）"
+    if not host:
+        return None, None, "主机名不能为空"
+    try:
+        port_i = int(port_s)
+    except ValueError:
+        return None, None, f"端口无效: {port_s}"
+    if not (1 <= port_i <= 65535):
+        return None, None, "端口必须在 1-65535 之间"
+    return host, port_i, ""
+
+
+def _detect_sakura_running() -> Tuple[bool, List[str]]:
+    """Read-only check whether SakuraLauncher / SakuraFrpService / frpc is running."""
+    names = ["SakuraLauncher.exe", "SakuraFrpService.exe", "frpc.exe"]
+    found: List[str] = []
+    if os.name == "nt":
+        for img in names:
+            try:
+                proc = subprocess.run(
+                    ["tasklist", "/FI", f"IMAGENAME eq {img}", "/NH"],
+                    capture_output=True,
+                    timeout=2.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                out_bytes = proc.stdout or b""
+                if proc.returncode == 0 and img.lower().encode("ascii") in out_bytes.lower():
+                    found.append(img)
+            except Exception:
+                continue
+    return bool(found), found
 
 
 def _now_hms() -> str:
@@ -182,6 +253,8 @@ class WebUIState:
         expansion_dirs: Optional[Sequence[Path]] = None,
         expansion_cache_dir: Path = expansion_sync.DEFAULT_CACHE_DIR,
         config_path: Path = ygo_tui.DEFAULT_CONFIG_PATH,
+        initial_token: str = "",
+        auto_start_headless_room: bool = True,
     ) -> None:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -190,8 +263,38 @@ class WebUIState:
         self._expansion_dirs = list(expansion_dirs) if expansion_dirs is not None else None
         self._expansion_cache_dir = Path(expansion_cache_dir)
         self._config_path = Path(config_path)
+        self._auto_start_headless_room = bool(auto_start_headless_room)
+        self._room_proc: Optional[subprocess.Popen[bytes]] = None
+        self._room_mode_active: str = "single"
+        self._room_port_active: int = 7911
 
         self.cfg: Dict[str, Any] = ygo_tui.load_config(self._config_path)
+        # Preserve WebUI-only keys that ygo_tui.load_config filters out
+        if _safe_is_file(self._config_path):
+            try:
+                _raw_cfg = json.loads(self._config_path.read_text(encoding="utf-8"))
+                if isinstance(_raw_cfg, dict):
+                    for _k in (
+                        "remote_game_addr",
+                        "remote_webui_addr",
+                        "remote_access_token",
+                        "headless_room_enabled",
+                        "headless_room_mode",
+                    ):
+                        if _k in _raw_cfg:
+                            self.cfg[_k] = _raw_cfg[_k]
+            except Exception:
+                pass
+        self.cfg.setdefault("remote_game_addr", "")
+        self.cfg.setdefault("remote_webui_addr", "")
+        self.cfg.setdefault("remote_access_token", "")
+        self.cfg.setdefault("headless_room_enabled", True)
+        self.cfg.setdefault("headless_room_mode", "single")
+        if initial_token:
+            self.cfg["remote_access_token"] = str(initial_token).strip()
+        # Process-local cookie HMAC key + brute-force backoff state
+        self._cookie_secret: bytes = secrets.token_bytes(32)
+        self._login_failures: Dict[str, Tuple[int, float]] = {}
         self.event_logs: Deque[str] = collections.deque(maxlen=80)
         self.expansion_state: Dict[str, Any] = expansion_sync.get_active_expansion_paths(
             cache_dir=self._expansion_cache_dir,
@@ -252,6 +355,9 @@ class WebUIState:
             self._log_locked(msg)
 
     def start_background(self) -> None:
+        # Auto-launch built-in headless C++ lobby room (zero manual MDPro3 host needed)
+        if self._auto_start_headless_room and bool(self.cfg.get("headless_room_enabled", True)):
+            self.start_headless_room()
         # PortMonitor starts its polling thread inside __init__
         self._watch_thread = threading.Thread(target=self._auto_watch_loop, daemon=True)
         self._watch_thread.start()
@@ -265,8 +371,142 @@ class WebUIState:
         if sess is not None:
             sess.stop()
             sess.cleanup_temp()
+        self.stop_headless_room(quiet=True)
         if self._watch_thread is not None:
             self._watch_thread.join(timeout=1.5)
+
+    def _is_port_open_local(self, port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.35):
+                return True
+        except OSError:
+            return False
+
+    def start_headless_room(self, mode: Optional[str] = None) -> Dict[str, Any]:
+        harness = REPO_ROOT / "build" / ("headless_harness.exe" if os.name == "nt" else "headless_harness")
+        if not _safe_is_file(harness):
+            msg = f"未找到无头房间可执行文件: {harness}"
+            self.log(msg)
+            return {"ok": False, "error": msg}
+
+        with self._lock:
+            if mode is not None:
+                m = str(mode).strip().lower()
+                if m not in ("single", "match", "tag"):
+                    return {"ok": False, "error": f"无效房间模式: {m}"}
+                self.cfg["headless_room_mode"] = m
+                ygo_tui.save_config(self.cfg, self._config_path)
+            room_mode = str(self.cfg.get("headless_room_mode", "single") or "single")
+            if room_mode not in ("single", "match", "tag"):
+                room_mode = "single"
+            room_port = int(self.cfg.get("port", 7911))
+            room_pass = str(self.cfg.get("room_pass", "") or "")
+            active_cdb = self._resolve_active_cdb_path(self.expansion_state)
+            extra_script = str(self.expansion_state.get("active_script_dir", "") or "")
+            proc = self._room_proc
+            if proc is not None and proc.poll() is None:
+                return {
+                    "ok": True,
+                    "running": True,
+                    "pid": proc.pid,
+                    "mode": self._room_mode_active,
+                    "port": self._room_port_active,
+                    "message": "内置无头房间已在运行中",
+                }
+
+        # Do not collide with an external MDPro3 host already listening on room_port
+        if self._is_port_open_local(room_port):
+            msg = f"端口 :{room_port} 已被外部程序（如 MDPro3）占用，跳过内置无头房启动"
+            self.log(msg)
+            return {"ok": True, "running": False, "external_occupied": True, "port": room_port, "message": msg}
+
+        cdb_arg = _to_repo_rel_or_str(active_cdb)
+        cmd: List[str] = [
+            str(harness),
+            "--tcp-lobby-port", str(room_port),
+            "--tcp-host-bind", "127.0.0.1",
+            "--lobby-mode", room_mode,
+            "--cdb", cdb_arg,
+        ]
+        if extra_script and _safe_is_dir(Path(extra_script)):
+            cmd.extend(["--extra-script-dir", _to_repo_rel_or_str(Path(extra_script))])
+        # Note: join password carries S#/M#/T# room-routing codes, so do NOT pin --lobby-pass here.
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(REPO_ROOT),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            msg = f"启动内置无头房间失败: {exc}"
+            self.log(msg)
+            return {"ok": False, "error": msg}
+
+        # Wait briefly for port to bind (or early crash)
+        for _ in range(15):
+            if proc.poll() is not None:
+                msg = f"内置无头房间启动后异常退出 (exit={proc.returncode})"
+                self.log(msg)
+                return {"ok": False, "error": msg}
+            if self._is_port_open_local(room_port):
+                break
+            time.sleep(0.1)
+
+        with self._lock:
+            self._room_proc = proc
+            self._room_mode_active = room_mode
+            self._room_port_active = room_port
+            label = "2v2 双打 (16000 LP)" if room_mode == "tag" else "1v1 单打 (8000 LP)"
+            self._log_locked(f"内置无头房间已自动就绪: 127.0.0.1:{room_port} [{label}] PID={proc.pid}")
+        return {
+            "ok": True,
+            "running": True,
+            "pid": proc.pid,
+            "mode": room_mode,
+            "port": room_port,
+        }
+
+    def stop_headless_room(self, quiet: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            proc = self._room_proc
+            self._room_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            if not quiet:
+                self.log(f"内置无头房间已停止 (PID={proc.pid})")
+        return {"ok": True, "running": False}
+
+    def manage_headless_room(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(body.get("action", "") or "").strip().lower()
+        mode = body.get("mode")
+        if "enabled" in body:
+            en = bool(body["enabled"])
+            with self._lock:
+                self.cfg["headless_room_enabled"] = en
+                ygo_tui.save_config(self.cfg, self._config_path)
+            if not en and not action:
+                action = "stop"
+            elif en and not action:
+                action = "start"
+        if action == "stop":
+            return self.stop_headless_room()
+        if action == "restart":
+            self.stop_headless_room(quiet=True)
+            time.sleep(0.2)
+            return self.start_headless_room(mode=str(mode) if mode is not None else None)
+        if action == "start":
+            return self.start_headless_room(mode=str(mode) if mode is not None else None)
+        return {"ok": False, "error": f"不支持的房间动作: {action}"}
 
     def _allowed_deck_dirs(self) -> List[Path]:
         return [
@@ -456,6 +696,10 @@ class WebUIState:
                 new_cfg["hand_choice"] = hc
             if "room_pass" in updates:
                 new_cfg["room_pass"] = str(updates["room_pass"])
+            if "remote_game_addr" in updates:
+                new_cfg["remote_game_addr"] = str(updates["remote_game_addr"]).strip()
+            if "remote_webui_addr" in updates:
+                new_cfg["remote_webui_addr"] = str(updates["remote_webui_addr"]).strip()
             if "record_dir" in updates:
                 new_cfg["record_dir"] = str(updates["record_dir"]).strip() or "data/replays/live"
             if "top_k" in updates:
@@ -479,9 +723,146 @@ class WebUIState:
             )
             return {
                 "ok": True,
-                "config": dict(self.cfg),
+                "config": _sanitize_cfg(self.cfg),
                 "persona": p_cur,
                 "persona_label": p_lbl,
+            }
+
+    # ---- Remote access auth (never exempts 127.0.0.1 because Frp forwards via localhost) ----
+    def _current_token_locked(self) -> str:
+        return str(self.cfg.get("remote_access_token", "") or "")
+
+    def is_auth_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._current_token_locked())
+
+    def _compute_auth_sig(self, token: str) -> str:
+        tok_hash = hashlib.sha256(token.encode("utf-8")).digest()
+        return hmac.new(self._cookie_secret, tok_hash, hashlib.sha256).hexdigest()
+
+    def make_auth_cookie_header(self, clear: bool = False) -> str:
+        if clear:
+            return f"{AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        with self._lock:
+            tok = self._current_token_locked()
+            sig = self._compute_auth_sig(tok) if tok else ""
+        return f"{AUTH_COOKIE_NAME}={sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
+
+    def verify_token_value(self, candidate: str) -> bool:
+        with self._lock:
+            tok = self._current_token_locked()
+        if not tok:
+            return True
+        return hmac.compare_digest(str(candidate or "").encode("utf-8"), tok.encode("utf-8"))
+
+    def verify_request_auth(self, headers: Any) -> bool:
+        with self._lock:
+            tok = self._current_token_locked()
+            if not tok:
+                return True
+            expected_sig = self._compute_auth_sig(tok)
+        auth_hdr = str(headers.get("Authorization", "") or "")
+        if auth_hdr.lower().startswith("bearer "):
+            bearer = auth_hdr[7:].strip()
+            if hmac.compare_digest(bearer.encode("utf-8"), tok.encode("utf-8")):
+                return True
+        cookie_hdr = str(headers.get("Cookie", "") or "")
+        if cookie_hdr:
+            try:
+                jar = SimpleCookie()
+                jar.load(cookie_hdr)
+                morsel = jar.get(AUTH_COOKIE_NAME)
+                if morsel is not None:
+                    return hmac.compare_digest(morsel.value.encode("utf-8"), expected_sig.encode("utf-8"))
+            except Exception:
+                return False
+        return False
+
+    def check_login_rate_limit(self, client_key: str) -> Tuple[bool, float]:
+        now = time.monotonic()
+        with self._lock:
+            fails, lock_until = self._login_failures.get(client_key, (0, 0.0))
+            if now < lock_until:
+                return False, round(lock_until - now, 1)
+            return True, 0.0
+
+    def record_login_result(self, client_key: str, ok: bool) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if ok:
+                self._login_failures.pop(client_key, None)
+                return
+            fails, _ = self._login_failures.get(client_key, (0, 0.0))
+            fails += 1
+            lock_until = now + LOGIN_LOCKOUT_S if fails >= LOGIN_MAX_FAILURES else 0.0
+            if fails >= LOGIN_MAX_FAILURES:
+                fails = 0
+            self._login_failures[client_key] = (fails, lock_until)
+
+    def set_remote_token(self, new_token: str) -> Dict[str, Any]:
+        tok = str(new_token or "").strip()
+        if tok and len(tok) < 4:
+            return {"ok": False, "error": "口令长度至少需要 4 位"}
+        if len(tok) > 128:
+            return {"ok": False, "error": "口令长度不能超过 128 位"}
+        with self._lock:
+            self.cfg["remote_access_token"] = tok
+            ygo_tui.save_config(self.cfg, self._config_path)
+            self._login_failures.clear()
+            if tok:
+                self._log_locked("已启用/更新 WebUI 公网访问口令保护")
+            else:
+                self._log_locked("已关闭 WebUI 访问口令保护（仅建议纯本地使用）")
+            return {"ok": True, "auth_enabled": bool(tok)}
+
+    def get_remote_status(self) -> Dict[str, Any]:
+        sakura_running, sakura_procs = _detect_sakura_running()
+        with self._lock:
+            proc = self._room_proc
+            room_running = bool(proc is not None and proc.poll() is None)
+            room_pid = proc.pid if room_running and proc is not None else None
+            room_mode = self._room_mode_active if room_running else str(self.cfg.get("headless_room_mode", "single") or "single")
+            return {
+                "ok": True,
+                "remote_game_addr": str(self.cfg.get("remote_game_addr", "") or ""),
+                "remote_webui_addr": str(self.cfg.get("remote_webui_addr", "") or ""),
+                "room_pass": str(self.cfg.get("room_pass", "") or ""),
+                "auth_enabled": bool(self._current_token_locked()),
+                "local_game_port": int(self.cfg.get("port", 7911)),
+                "local_game_alive": bool(self.monitor.is_open),
+                "local_webui_port": DEFAULT_WEBUI_PORT,
+                "sakura_running": sakura_running,
+                "sakura_procs": sakura_procs,
+                "headless_room_enabled": bool(self.cfg.get("headless_room_enabled", True)),
+                "headless_room_running": room_running,
+                "headless_room_pid": room_pid,
+                "headless_room_mode": room_mode,
+            }
+
+    def probe_remote_addr(self, raw_addr: str, timeout_s: float = 2.5) -> Dict[str, Any]:
+        host, port_i, err = _parse_host_port(raw_addr)
+        if err or host is None or port_i is None:
+            return {"ok": False, "reachable": False, "error": err or "地址无效"}
+        t0 = time.perf_counter()
+        try:
+            with socket.create_connection((host, port_i), timeout=timeout_s):
+                rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return {
+                    "ok": True,
+                    "reachable": True,
+                    "host": host,
+                    "port": port_i,
+                    "rtt_ms": rtt_ms,
+                }
+        except Exception as exc:
+            rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "ok": True,
+                "reachable": False,
+                "host": host,
+                "port": port_i,
+                "rtt_ms": rtt_ms,
+                "error": str(exc),
             }
 
     def reload_expansions(self, force: bool = True) -> Dict[str, Any]:
@@ -592,7 +973,8 @@ class WebUIState:
             persona_label = ygo_tui.PERSONA_LABELS[cur_persona]
             return {
                 "ok": True,
-                "config": dict(self.cfg),
+                "config": _sanitize_cfg(self.cfg),
+                "auth_enabled": bool(self._current_token_locked()),
                 "persona": cur_persona,
                 "persona_label": persona_label,
                 "persona_options": [
@@ -624,6 +1006,180 @@ class WebUIState:
                 "models": list(self.models),
                 "total_card_names": len(self.card_names),
             }
+
+    def _is_pid_alive(self, pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if os.name == "nt":
+            try:
+                import ctypes
+                kernel32 = ctypes.windll.kernel32
+                SYNCHRONIZE = 0x00100000
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+                if not handle:
+                    return False
+                try:
+                    exit_code = ctypes.c_ulong(0)
+                    ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                    return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
+                finally:
+                    kernel32.CloseHandle(handle)
+            except Exception:
+                return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def get_live_rl_status(self) -> Dict[str, Any]:
+        """Strictly read-only status snapshot for the decoupled Live RL Loop card."""
+        replay_1v1_dir = REPO_ROOT / "data" / "replays" / "human" / "1v1"
+        replay_tag_dir = REPO_ROOT / "data" / "replays" / "human" / "tag"
+        manifest_path = REPO_ROOT / "data" / "replays" / "human_manifest.json"
+        train_state_path = REPO_ROOT / "data" / "selfplay" / "m11_local" / "state.json"
+        train_pid_path = REPO_ROOT / "data" / "selfplay" / "m11_local" / "live_train.pid"
+        champ_onnx_path = REPO_ROOT / "data" / "selfplay" / "m11_local" / "models" / "champion.onnx"
+        serve_state_path = REPO_ROOT / "data" / "replays" / "live_serve_state.json"
+
+        def _count_replays(d: Path) -> int:
+            if not d.is_dir():
+                return 0
+            return sum(
+                1 for p in d.iterdir()
+                if p.is_file() and ".tmp." not in p.name and p.suffix.lower() in (".yrp", ".yrp2", ".yrp3d")
+            )
+
+        replays_1v1 = _count_replays(replay_1v1_dir)
+        replays_tag = _count_replays(replay_tag_dir)
+
+        manifest_stats: Dict[str, Any] = {}
+        l2_pending = 0
+        if manifest_path.is_file():
+            try:
+                m = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest_stats = dict(m.get("stats", {}) or {})
+                replays_map = m.get("replays", {})
+                if isinstance(replays_map, dict):
+                    for rec in replays_map.values():
+                        if isinstance(rec, dict) and rec.get("status") == "exported":
+                            if int(rec.get("l2_done", 0) or 0) < 2:
+                                l2_pending += 1
+            except Exception:
+                pass
+
+        train_state: Dict[str, Any] = {}
+        if train_state_path.is_file():
+            try:
+                train_state = json.loads(train_state_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        serve_state: Dict[str, Any] = {}
+        if serve_state_path.is_file():
+            try:
+                serve_state = json.loads(serve_state_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        champ_sha8 = ""
+        if champ_onnx_path.is_file():
+            try:
+                h = hashlib.sha256()
+                with champ_onnx_path.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        h.update(chunk)
+                champ_sha8 = h.hexdigest()[:8]
+            except OSError:
+                champ_sha8 = ""
+
+        train_pid = 0
+        train_alive = False
+        if train_pid_path.is_file():
+            try:
+                train_pid = int(train_pid_path.read_text(encoding="utf-8").strip())
+                train_alive = self._is_pid_alive(train_pid)
+            except Exception:
+                train_pid = 0
+                train_alive = False
+
+        return {
+            "ok": True,
+            "replays_1v1": replays_1v1,
+            "replays_tag": replays_tag,
+            "human_exported": int(manifest_stats.get("exported", 0) or 0),
+            "human_skipped_short": int(manifest_stats.get("skipped_short", 0) or 0),
+            "human_samples": int(manifest_stats.get("total_human_samples", 0) or 0),
+            "human_unique_decks": int(manifest_stats.get("unique_decks", 0) or 0),
+            "l2_completed": int(manifest_stats.get("l2_completed_total", 0) or 0),
+            "l2_pending": l2_pending,
+            "champion_iter": int(train_state.get("champion_iter", 0) or 0),
+            "train_iter": int(train_state.get("iter", 0) or 0),
+            "train_total_games": int(train_state.get("total_games", 0) or 0),
+            "champion_sha8": champ_sha8,
+            "serve_model_sha8": str(serve_state.get("model_sha8", "") or ""),
+            "serve_reload_count": int(serve_state.get("reload_count", 0) or 0),
+            "serve_last_reload_at": str(serve_state.get("last_reload_at", "") or ""),
+            "train_pid": train_pid,
+            "train_alive": train_alive,
+        }
+
+    def start_live_rl_loop(self, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Launch start_overnight_train.ps1 -LiveLoop as a strictly detached background process."""
+        cur = self.get_live_rl_status()
+        if cur.get("train_alive"):
+            return {
+                "ok": False,
+                "error": f"后台 Live RL 训练已在运行 (PID={cur.get('train_pid')})",
+                "status": cur,
+            }
+        ps_script = REPO_ROOT / "scripts" / "start_overnight_train.ps1"
+        if not ps_script.is_file():
+            return {"ok": False, "error": f"未找到训练脚本: {ps_script}"}
+
+        work_dir = REPO_ROOT / "data" / "selfplay" / "m11_local"
+        logs_dir = work_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = logs_dir / f"live_rl_detached_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        pid_path = work_dir / "live_train.pid"
+
+        cmd = [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", str(ps_script),
+            "-LiveLoop",
+        ]
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        log_fp = log_path.open("a", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(REPO_ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                creationflags=creationflags,
+                start_new_session=(os.name != "nt"),
+            )
+        finally:
+            log_fp.close()
+        pid_path.write_text(str(proc.pid), encoding="utf-8")
+        self._log(f"已独立拉起 Live RL 后台训练 (PID={proc.pid}, log={log_path.name})")
+        return {
+            "ok": True,
+            "pid": proc.pid,
+            "log": str(log_path.as_posix()),
+            "detached": True,
+        }
 
     def get_replays_snapshot(self) -> Dict[str, Any]:
         raw_items = ygo_tui.scan_replays(
@@ -754,142 +1310,1193 @@ class WebUIState:
 
 
 INDEX_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mode="dark" data-theme="blue-eyes">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ygo-duel-ai 本地控制台</title>
 <style>
+  /* =========================================================
+     Material You (M3 Expressive) — Compact Desktop Design System
+     Pure CSS Variables · Zero External Deps · Offline Ready
+     ========================================================= */
   :root {
-    --bg: #0b1020;
-    --panel: #131b2e;
-    --panel2: #1a243d;
-    --border: #263452;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
-    --cyan: #38bdf8;
-    --green: #10b981;
-    --amber: #f59e0b;
-    --red: #f43f5e;
+    --md-ease: cubic-bezier(0.2, 0, 0, 1);
+    --md-spring: cubic-bezier(0.34, 1.36, 0.64, 1);
+    --md-radius-xs: 8px;
+    --md-radius-sm: 12px;
+    --md-radius-md: 18px;
+    --md-radius-lg: 24px;
+    --md-radius-pill: 999px;
+    --md-ok: #4ade80;
+    --md-warn: #fbbf24;
+    --md-err: #fb7185;
   }
+
+  /* ---- Dark Mode Surface Tones (Default) ---- */
+  html[data-mode="dark"] {
+    color-scheme: dark;
+    --md-surface: #0e1116;
+    --md-surface-dim: #0a0d12;
+    --md-surface-container-low: #141922;
+    --md-surface-container: #1a202b;
+    --md-surface-container-high: #222936;
+    --md-surface-container-highest: #2c3545;
+    --md-on-surface: #e8ecf4;
+    --md-on-surface-variant: #9aa6bc;
+    --md-outline: #4b566b;
+    --md-outline-variant: rgba(148, 163, 194, 0.16);
+    --md-glass: rgba(16, 21, 29, 0.78);
+    --md-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+    --md-shadow-md: 0 8px 28px rgba(0, 0, 0, 0.36);
+    --md-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.5);
+    --md-ok: #4edea3;
+    --md-ok-container: rgba(16, 185, 129, 0.16);
+    --md-on-ok-container: #7cf0c0;
+    --md-warn: #fbbf24;
+    --md-warn-container: rgba(245, 158, 11, 0.16);
+    --md-on-warn-container: #fde68a;
+    --md-err: #ff8a9e;
+    --md-err-container: rgba(244, 63, 94, 0.18);
+    --md-on-err-container: #ffb4c0;
+    --md-scrim: rgba(4, 7, 12, 0.62);
+    --md-code-bg: #0b0e14;
+    --md-hover-tint: rgba(255, 255, 255, 0.045);
+    --md-glass-hi: rgba(255, 255, 255, 0.075);
+    --md-card-bg: color-mix(in srgb, var(--md-surface-container-low) 78%, transparent);
+    --md-pill-bg: color-mix(in srgb, var(--md-surface-container-low) 74%, transparent);
+    --md-tabs-bg: color-mix(in srgb, var(--md-surface-container) 78%, transparent);
+    --md-orb-op: 0.92;
+    --md-motif-op: 0.14;
+    --md-noise-op: 0.032;
+  }
+
+  /* ---- Light Mode Surface Tones ---- */
+  html[data-mode="light"] {
+    color-scheme: light;
+    --md-surface: #f5f7fb;
+    --md-surface-dim: #ebeff6;
+    --md-surface-container-low: #ffffff;
+    --md-surface-container: #eef2f8;
+    --md-surface-container-high: #e4e9f2;
+    --md-surface-container-highest: #d9e0ec;
+    --md-on-surface: #171c26;
+    --md-on-surface-variant: #556074;
+    --md-outline: #79849a;
+    --md-outline-variant: rgba(23, 28, 38, 0.11);
+    --md-glass: rgba(248, 250, 253, 0.82);
+    --md-shadow-sm: 0 2px 10px rgba(20, 30, 55, 0.06);
+    --md-shadow-md: 0 8px 24px rgba(20, 30, 55, 0.10);
+    --md-shadow-lg: 0 20px 50px rgba(20, 30, 55, 0.18);
+    --md-ok: #0d9468;
+    --md-ok-container: rgba(16, 185, 129, 0.14);
+    --md-on-ok-container: #065f46;
+    --md-warn: #b45309;
+    --md-warn-container: rgba(245, 158, 11, 0.16);
+    --md-on-warn-container: #78350f;
+    --md-err: #be123c;
+    --md-err-container: rgba(244, 63, 94, 0.12);
+    --md-on-err-container: #881337;
+    --md-scrim: rgba(15, 23, 42, 0.34);
+    --md-code-bg: #eef2f7;
+    --md-hover-tint: rgba(23, 28, 38, 0.04);
+    --md-glass-hi: rgba(255, 255, 255, 0.72);
+    --md-card-bg: color-mix(in srgb, var(--md-surface-container-low) 76%, transparent);
+    --md-pill-bg: color-mix(in srgb, var(--md-surface-container-low) 72%, transparent);
+    --md-tabs-bg: color-mix(in srgb, var(--md-surface-container) 76%, transparent);
+    --md-orb-op: 0.85;
+    --md-motif-op: 0.11;
+    --md-noise-op: 0.022;
+  }
+
+  /* ---- 5 Archetype Theme Palettes (Dark & Light tuned) ---- */
+  /* 1. 青眼 (Blue-Eyes) — Ice Cobalt */
+  html[data-theme="blue-eyes"][data-mode="dark"] {
+    --md-primary: #8cc8ff;
+    --md-on-primary: #00315b;
+    --md-primary-container: #154572;
+    --md-on-primary-container: #d1e7ff;
+    --md-secondary-container: #1f334a;
+    --md-on-secondary-container: #cde2fa;
+    --md-accent-2: #6ae6e6;
+    --md-glow-1: rgba(56, 165, 255, 0.20);
+    --md-glow-2: rgba(106, 230, 230, 0.12);
+  }
+  html[data-theme="blue-eyes"][data-mode="light"] {
+    --md-primary: #1565c0;
+    --md-on-primary: #ffffff;
+    --md-primary-container: #d5e6ff;
+    --md-on-primary-container: #073164;
+    --md-secondary-container: #e2ecf8;
+    --md-on-secondary-container: #1d3557;
+    --md-accent-2: #0284c7;
+    --md-glow-1: rgba(37, 132, 235, 0.14);
+    --md-glow-2: rgba(56, 189, 248, 0.10);
+  }
+
+  /* 2. 炎王 (Fire King) — Blazing Amber */
+  html[data-theme="fire-king"][data-mode="dark"] {
+    --md-primary: #ffb77c;
+    --md-on-primary: #4e2200;
+    --md-primary-container: #6a3207;
+    --md-on-primary-container: #ffdcc2;
+    --md-secondary-container: #3d281c;
+    --md-on-secondary-container: #ffd9be;
+    --md-accent-2: #ff7b54;
+    --md-glow-1: rgba(255, 138, 61, 0.20);
+    --md-glow-2: rgba(255, 92, 56, 0.12);
+  }
+  html[data-theme="fire-king"][data-mode="light"] {
+    --md-primary: #c25100;
+    --md-on-primary: #ffffff;
+    --md-primary-container: #ffe1cc;
+    --md-on-primary-container: #4a1c00;
+    --md-secondary-container: #f9e8dc;
+    --md-on-secondary-container: #4f2a13;
+    --md-accent-2: #ea580c;
+    --md-glow-1: rgba(234, 88, 12, 0.13);
+    --md-glow-2: rgba(251, 146, 60, 0.11);
+  }
+
+  /* 3. 黑魔导 (Dark Magician) — Millennium Violet & Gold */
+  html[data-theme="dark-magician"][data-mode="dark"] {
+    --md-primary: #d0bcff;
+    --md-on-primary: #341678;
+    --md-primary-container: #4d2f99;
+    --md-on-primary-container: #eaddff;
+    --md-secondary-container: #312648;
+    --md-on-secondary-container: #e3d6fb;
+    --md-accent-2: #f6c967;
+    --md-glow-1: rgba(168, 120, 255, 0.21);
+    --md-glow-2: rgba(246, 201, 103, 0.11);
+  }
+  html[data-theme="dark-magician"][data-mode="light"] {
+    --md-primary: #673ab7;
+    --md-on-primary: #ffffff;
+    --md-primary-container: #e9ddff;
+    --md-on-primary-container: #2c0f66;
+    --md-secondary-container: #efe8fb;
+    --md-on-secondary-container: #3d2a5c;
+    --md-accent-2: #b8860b;
+    --md-glow-1: rgba(124, 58, 237, 0.13);
+    --md-glow-2: rgba(234, 179, 8, 0.10);
+  }
+
+  /* 4. 巳剑 (Mitsurugi) — Jade Bamboo */
+  html[data-theme="mitsurugi"][data-mode="dark"] {
+    --md-primary: #6ce3c4;
+    --md-on-primary: #00382d;
+    --md-primary-container: #0b5142;
+    --md-on-primary-container: #a8f8e0;
+    --md-secondary-container: #1b3430;
+    --md-on-secondary-container: #c5efe3;
+    --md-accent-2: #9de58a;
+    --md-glow-1: rgba(45, 212, 171, 0.19);
+    --md-glow-2: rgba(134, 239, 172, 0.10);
+  }
+  html[data-theme="mitsurugi"][data-mode="light"] {
+    --md-primary: #007965;
+    --md-on-primary: #ffffff;
+    --md-primary-container: #bff2e4;
+    --md-on-primary-container: #003329;
+    --md-secondary-container: #e0f2ed;
+    --md-on-secondary-container: #17443a;
+    --md-accent-2: #15803d;
+    --md-glow-1: rgba(16, 185, 129, 0.13);
+    --md-glow-2: rgba(52, 211, 153, 0.10);
+  }
+
+  /* 5. 雷火 (Ryzeal) — Plasma Crimson */
+  html[data-theme="ryzeal"][data-mode="dark"] {
+    --md-primary: #ff9ab2;
+    --md-on-primary: #590021;
+    --md-primary-container: #7c183c;
+    --md-on-primary-container: #ffd9e2;
+    --md-secondary-container: #3e2230;
+    --md-on-secondary-container: #ffd7e1;
+    --md-accent-2: #75c6ff;
+    --md-glow-1: rgba(244, 63, 94, 0.19);
+    --md-glow-2: rgba(56, 189, 248, 0.12);
+  }
+  html[data-theme="ryzeal"][data-mode="light"] {
+    --md-primary: #be123c;
+    --md-on-primary: #ffffff;
+    --md-primary-container: #ffd9e2;
+    --md-on-primary-container: #4d001b;
+    --md-secondary-container: #f9e4ea;
+    --md-on-secondary-container: #511e2d;
+    --md-accent-2: #0284c7;
+    --md-glow-1: rgba(225, 29, 72, 0.12);
+    --md-glow-2: rgba(14, 165, 233, 0.09);
+  }
+
   * { box-sizing: border-box; }
+  html, body { min-height: 100%; }
   body {
-    margin: 0; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
-    background: var(--bg); color: var(--text); font-size: 14px;
+    margin: 0;
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    background: var(--md-surface);
+    color: var(--md-on-surface);
+    font-size: 13.5px;
+    line-height: 1.45;
+    position: relative;
+    overflow-x: hidden;
+    transition: background-color .35s var(--md-ease), color .28s var(--md-ease);
   }
+
+  /* =========================================================
+     Layer 1 + 2: Animated Aurora Orbs + Film Grain + 5 Archetype Motifs
+     ========================================================= */
+  .bg-stage {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .bg-orbs {
+    position: absolute;
+    inset: 0;
+    opacity: var(--md-orb-op);
+    transition: opacity .35s var(--md-ease);
+  }
+  .orb {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(82px);
+    will-change: transform;
+    transition: background .55s var(--md-ease);
+  }
+  .orb-1 {
+    width: 58vw;
+    height: 58vw;
+    max-width: 780px;
+    max-height: 780px;
+    top: -22vh;
+    left: -12vw;
+    background: radial-gradient(circle, var(--md-glow-1) 0%, color-mix(in srgb, var(--md-primary) 24%, transparent) 38%, transparent 72%);
+    animation: orbFloat1 22s ease-in-out infinite alternate;
+  }
+  .orb-2 {
+    width: 52vw;
+    height: 52vw;
+    max-width: 700px;
+    max-height: 700px;
+    top: -10vh;
+    right: -14vw;
+    background: radial-gradient(circle, var(--md-glow-2) 0%, color-mix(in srgb, var(--md-accent-2) 22%, transparent) 40%, transparent 72%);
+    animation: orbFloat2 26s ease-in-out infinite alternate;
+  }
+  .orb-3 {
+    width: 48vw;
+    height: 48vw;
+    max-width: 640px;
+    max-height: 640px;
+    bottom: -24vh;
+    left: 28vw;
+    background: radial-gradient(circle, color-mix(in srgb, var(--md-primary) 16%, transparent) 0%, color-mix(in srgb, var(--md-accent-2) 10%, transparent) 45%, transparent 74%);
+    animation: orbFloat3 30s ease-in-out infinite alternate;
+  }
+  @keyframes orbFloat1 {
+    0%   { transform: translate3d(0, 0, 0) scale(1); }
+    50%  { transform: translate3d(7vw, 6vh, 0) scale(1.08); }
+    100% { transform: translate3d(3vw, 14vh, 0) scale(0.96); }
+  }
+  @keyframes orbFloat2 {
+    0%   { transform: translate3d(0, 0, 0) scale(1.02); }
+    50%  { transform: translate3d(-8vw, 9vh, 0) scale(0.94); }
+    100% { transform: translate3d(-4vw, 18vh, 0) scale(1.1); }
+  }
+  @keyframes orbFloat3 {
+    0%   { transform: translate3d(0, 0, 0) scale(0.95); }
+    50%  { transform: translate3d(-6vw, -8vh, 0) scale(1.08); }
+    100% { transform: translate3d(8vw, -4vh, 0) scale(1.0); }
+  }
+
+  .bg-noise {
+    position: absolute;
+    inset: 0;
+    opacity: var(--md-noise-op);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    background-repeat: repeat;
+    mix-blend-mode: overlay;
+  }
+
+  .bg-motifs {
+    position: absolute;
+    inset: 0;
+    color: var(--md-primary);
+    -webkit-mask-image: radial-gradient(ellipse 92% 88% at 50% 42%, #000 32%, rgba(0,0,0,0.45) 70%, transparent 100%);
+    mask-image: radial-gradient(ellipse 92% 88% at 50% 42%, #000 32%, rgba(0,0,0,0.45) 70%, transparent 100%);
+  }
+  .motif {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    transform: scale(1.02);
+    transition: opacity .55s var(--md-ease), transform .7s var(--md-ease);
+  }
+  html[data-theme="blue-eyes"] .motif-blue-eyes,
+  html[data-theme="fire-king"] .motif-fire-king,
+  html[data-theme="dark-magician"] .motif-dark-magician,
+  html[data-theme="mitsurugi"] .motif-mitsurugi,
+  html[data-theme="ryzeal"] .motif-ryzeal {
+    opacity: var(--md-motif-op);
+    transform: scale(1);
+  }
+
+  /* Motif animations (gentle GPU transforms) */
+  .spin-slow {
+    transform-origin: center;
+    transform-box: fill-box;
+    animation: spinCW 96s linear infinite;
+  }
+  .spin-rev {
+    transform-origin: center;
+    transform-box: fill-box;
+    animation: spinCCW 76s linear infinite;
+  }
+  .breathe-ring {
+    transform-origin: center;
+    transform-box: fill-box;
+    animation: breatheRing 9s ease-in-out infinite;
+  }
+  .ember {
+    animation: emberRise 10s ease-in-out infinite;
+    opacity: 0;
+  }
+  .ember.e2 { animation-duration: 13s; animation-delay: -3s; }
+  .ember.e3 { animation-duration: 11s; animation-delay: -6s; }
+  .ember.e4 { animation-duration: 15s; animation-delay: -8s; }
+  .ember.e5 { animation-duration: 12s; animation-delay: -2s; }
+  .ember.e6 { animation-duration: 14s; animation-delay: -5s; }
+  .pulse-node {
+    animation: nodePulse 4.5s ease-in-out infinite;
+  }
+  .pulse-node.p2 { animation-delay: -1.5s; }
+  .pulse-node.p3 { animation-delay: -3s; }
+  @keyframes spinCW { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes spinCCW { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+  @keyframes breatheRing {
+    0%, 100% { transform: scale(0.96); opacity: 0.55; }
+    50%      { transform: scale(1.05); opacity: 0.95; }
+  }
+  @keyframes emberRise {
+    0%   { transform: translateY(36px) scale(0.7); opacity: 0; }
+    20%  { opacity: 0.85; }
+    80%  { opacity: 0.45; }
+    100% { transform: translateY(-130px) scale(1.15); opacity: 0; }
+  }
+  @keyframes nodePulse {
+    0%, 100% { opacity: 0.35; }
+    50%      { opacity: 1; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .orb, .spin-slow, .spin-rev, .breathe-ring, .ember, .pulse-node, .dot.on::after, .winbar > div::after {
+      animation: none !important;
+    }
+  }
+
+  /* Typography helpers */
+  .tabular { font-variant-numeric: tabular-nums; }
+  .muted { color: var(--md-on-surface-variant); }
+
+  /* Controls */
   button, input, select {
-    font: inherit; color: var(--text); background: var(--panel2);
-    border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px;
+    font: inherit;
+    color: var(--md-on-surface);
+    background: var(--md-surface-container-high);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: var(--md-radius-sm);
+    padding: 7px 12px;
+    outline: none;
+    transition:
+      background-color .2s var(--md-ease),
+      border-color .2s var(--md-ease),
+      color .2s var(--md-ease),
+      transform .14s var(--md-spring),
+      box-shadow .2s var(--md-ease);
   }
-  button { cursor: pointer; transition: background .15s, border-color .15s; }
-  button:hover { border-color: var(--cyan); background: #223052; }
-  button.primary { background: #0284c7; border-color: #38bdf8; }
-  button.primary:hover { background: #0369a1; }
-  button.danger { background: #be123c; border-color: #fb7185; }
-  button.danger:hover { background: #9f1239; }
-  button.success { background: #047857; border-color: #34d399; }
-  button.small { padding: 4px 8px; font-size: 12px; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
+  input:focus, select:focus {
+    border-color: var(--md-primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 22%, transparent);
+  }
+  select option {
+    background: var(--md-surface-container-high);
+    color: var(--md-on-surface);
+  }
+  button {
+    cursor: pointer;
+    border-radius: var(--md-radius-pill);
+    font-weight: 500;
+    padding: 7px 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    user-select: none;
+  }
+  button:hover:not(:disabled) {
+    background: var(--md-surface-container-highest);
+    border-color: color-mix(in srgb, var(--md-primary) 45%, var(--md-outline-variant));
+    box-shadow: var(--md-shadow-sm);
+  }
+  button:active:not(:disabled) {
+    transform: scale(0.965);
+  }
+  button.primary {
+    background: var(--md-primary);
+    color: var(--md-on-primary);
+    border-color: transparent;
+    font-weight: 600;
+  }
+  button.primary:hover:not(:disabled) {
+    filter: brightness(1.07);
+    box-shadow: 0 4px 16px color-mix(in srgb, var(--md-primary) 34%, transparent);
+  }
+  button.tonal {
+    background: var(--md-secondary-container);
+    color: var(--md-on-secondary-container);
+    border-color: transparent;
+  }
+  button.tonal:hover:not(:disabled) {
+    background: var(--md-primary-container);
+    color: var(--md-on-primary-container);
+  }
+  button.danger {
+    background: var(--md-err-container);
+    color: var(--md-on-err-container);
+    border-color: color-mix(in srgb, var(--md-err) 35%, transparent);
+    font-weight: 600;
+  }
+  button.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--md-err) 28%, transparent);
+  }
+  button.success {
+    background: var(--md-ok-container);
+    color: var(--md-on-ok-container);
+    border-color: color-mix(in srgb, var(--md-ok) 38%, transparent);
+    font-weight: 600;
+  }
+  button.success:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--md-ok) 28%, transparent);
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--md-ok) 22%, transparent);
+  }
+  button.small { padding: 4px 11px; font-size: 12px; }
+  button:disabled { opacity: 0.42; cursor: not-allowed; }
+  input[type="checkbox"] {
+    accent-color: var(--md-primary);
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  /* Glass Sticky Topbar */
   .topbar {
-    position: sticky; top: 0; z-index: 20;
-    background: rgba(11,16,32,.96); border-bottom: 1px solid var(--border);
-    padding: 10px 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--md-glass);
+    backdrop-filter: blur(16px) saturate(145%);
+    -webkit-backdrop-filter: blur(16px) saturate(145%);
+    border-bottom: 1px solid var(--md-outline-variant);
+    padding: 10px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    transition: background-color .3s var(--md-ease), border-color .3s var(--md-ease);
   }
-  .brand { font-weight: 700; font-size: 16px; color: var(--cyan); margin-right: 6px; }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 15.5px;
+    letter-spacing: -0.01em;
+    color: var(--md-on-surface);
+    margin-right: 4px;
+  }
+  .brand-gem {
+    width: 24px;
+    height: 24px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, var(--md-primary), var(--md-accent-2));
+    color: var(--md-on-primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 800;
+    box-shadow: 0 4px 12px color-mix(in srgb, var(--md-primary) 35%, transparent);
+    transition: background .35s var(--md-ease), box-shadow .35s var(--md-ease), transform .25s var(--md-spring);
+  }
+  .brand:hover .brand-gem { transform: rotate(12deg) scale(1.06); }
+
   .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    background: var(--panel); border: 1px solid var(--border);
-    border-radius: 999px; padding: 4px 10px; font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--md-pill-bg);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid var(--md-outline-variant);
+    box-shadow: inset 0 1px 0 var(--md-glass-hi);
+    border-radius: var(--md-radius-pill);
+    padding: 4px 11px;
+    font-size: 12px;
+    color: var(--md-on-surface);
+    transition: background-color .25s var(--md-ease), border-color .25s var(--md-ease);
   }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); display: inline-block; }
-  .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .dot.warn { background: var(--amber); }
+  .pill select {
+    background: transparent;
+    border: none;
+    padding: 0 2px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--md-primary);
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  /* Animated Status Dot */
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--md-err);
+    display: inline-block;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .dot.on {
+    background: var(--md-ok);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-ok) 25%, transparent);
+  }
+  .dot.on::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: 50%;
+    border: 2px solid var(--md-ok);
+    animation: pulseRing 2.1s ease-out infinite;
+    opacity: 0;
+  }
+  .dot.warn { background: var(--md-warn); }
+  @keyframes pulseRing {
+    0% { transform: scale(0.8); opacity: 0.7; }
+    75%, 100% { transform: scale(1.9); opacity: 0; }
+  }
+
+  /* M3 Theme Swatch Bar & Mode Toggle */
+  .theme-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 6px;
+    border-radius: var(--md-radius-pill);
+    background: var(--md-surface-container-low);
+    border: 1px solid var(--md-outline-variant);
+  }
+  .swatch {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    position: relative;
+    transition: transform .18s var(--md-spring), box-shadow .2s var(--md-ease);
+  }
+  .swatch:hover { transform: scale(1.18); box-shadow: none; }
+  .swatch.active {
+    transform: scale(1.12);
+    box-shadow: 0 0 0 2px var(--md-surface-container-low), 0 0 0 4px var(--md-primary);
+  }
+  .swatch[data-set-theme="blue-eyes"] { background: linear-gradient(135deg, #60a5fa, #38e0e0); }
+  .swatch[data-set-theme="fire-king"] { background: linear-gradient(135deg, #ff9f43, #ff5e3a); }
+  .swatch[data-set-theme="dark-magician"] { background: linear-gradient(135deg, #a78bfa, #f6c967); }
+  .swatch[data-set-theme="mitsurugi"] { background: linear-gradient(135deg, #2dd4bf, #86efac); }
+  .swatch[data-set-theme="ryzeal"] { background: linear-gradient(135deg, #fb7185, #38bdf8); }
+  .mode-btn {
+    padding: 4px 10px;
+    font-size: 12px;
+    background: var(--md-secondary-container);
+    color: var(--md-on-secondary-container);
+    border: none;
+  }
+  .mode-btn:hover:not(:disabled) {
+    background: var(--md-primary-container);
+    color: var(--md-on-primary-container);
+  }
+
+  /* M3 Badges / Chips */
   .badge {
-    display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: var(--md-radius-pill);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
     border: 1px solid transparent;
+    transition: background-color .25s var(--md-ease), color .25s var(--md-ease);
   }
-  .badge.ok { background: rgba(16,185,129,.18); color: #6ee7b7; border-color: rgba(16,185,129,.4); }
-  .badge.warn { background: rgba(245,158,11,.18); color: #fcd34d; border-color: rgba(245,158,11,.4); }
-  .badge.err { background: rgba(244,63,94,.18); color: #fda4af; border-color: rgba(244,63,94,.4); }
-  .badge.info { background: rgba(56,189,248,.16); color: #7dd3fc; border-color: rgba(56,189,248,.35); }
+  .badge.ok { background: var(--md-ok-container); color: var(--md-on-ok-container); }
+  .badge.warn { background: var(--md-warn-container); color: var(--md-on-warn-container); }
+  .badge.err { background: var(--md-err-container); color: var(--md-on-err-container); }
+  .badge.info { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+
   .spacer { flex: 1; }
+
+  /* Floating Pill Navigation with Sliding Indicator */
+  .nav-outer {
+    position: relative;
+    z-index: 10;
+    max-width: 1320px;
+    margin: 14px auto 0;
+    padding: 0 18px;
+  }
   .tabs {
-    display: flex; gap: 6px; padding: 10px 16px 0; border-bottom: 1px solid var(--border);
-    background: #0f1629;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: var(--md-radius-pill);
+    background: var(--md-tabs-bg);
+    backdrop-filter: blur(14px) saturate(135%);
+    -webkit-backdrop-filter: blur(14px) saturate(135%);
+    border: 1px solid var(--md-outline-variant);
+    box-shadow: var(--md-shadow-sm), inset 0 1px 0 var(--md-glass-hi);
+  }
+  .tab-indicator {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    left: 0;
+    width: 0;
+    border-radius: var(--md-radius-pill);
+    background: var(--md-primary-container);
+    box-shadow: 0 2px 10px color-mix(in srgb, var(--md-primary) 20%, transparent);
+    transition: transform .3s var(--md-spring), width .28s var(--md-ease), background-color .3s var(--md-ease);
+    pointer-events: none;
+    z-index: 0;
   }
   .tab {
-    padding: 8px 14px; border: 1px solid transparent; border-bottom: none;
-    border-radius: 8px 8px 0 0; color: var(--muted); background: transparent;
+    position: relative;
+    z-index: 1;
+    padding: 7px 16px;
+    border: none;
+    border-radius: var(--md-radius-pill);
+    color: var(--md-on-surface-variant);
+    background: transparent;
+    font-weight: 500;
+    font-size: 13px;
+    transition: color .2s var(--md-ease), transform .14s var(--md-spring);
+  }
+  .tab:hover:not(:disabled) {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: var(--md-on-surface);
   }
   .tab.active {
-    color: var(--cyan); background: var(--bg); border-color: var(--border); font-weight: 600;
+    color: var(--md-on-primary-container);
+    font-weight: 600;
   }
-  .wrap { max-width: 1320px; margin: 0 auto; padding: 14px 16px 28px; }
+
+  /* Layout & Animated Panes */
+  .wrap {
+    position: relative;
+    z-index: 2;
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 14px 18px 34px;
+  }
   .pane { display: none; }
-  .pane.active { display: block; }
-  .grid { display: grid; gap: 12px; }
+  .pane.active {
+    display: block;
+    animation: paneEnter .28s var(--md-ease);
+  }
+  @keyframes paneEnter {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .grid { display: grid; gap: 14px; }
   .grid-2 { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
-  .grid-4 { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+  .grid-4 { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+
+  /* Layer 3: Frosted Tonal Glass M3 Cards */
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    background: var(--md-card-bg);
+    backdrop-filter: blur(14px) saturate(138%);
+    -webkit-backdrop-filter: blur(14px) saturate(138%);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: var(--md-radius-lg);
+    padding: 16px 18px;
+    box-shadow: var(--md-shadow-sm), inset 0 1px 0 var(--md-glass-hi);
+    transition:
+      background-color .3s var(--md-ease),
+      border-color .22s var(--md-ease),
+      transform .22s var(--md-spring),
+      box-shadow .22s var(--md-ease);
   }
-  .card h3 { margin: 0 0 10px; font-size: 14px; color: var(--cyan); }
-  .kpi-label { font-size: 12px; color: var(--muted); }
-  .kpi-val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+  .kpi-card {
+    position: relative;
+    overflow: hidden;
+  }
+  .kpi-card::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(120% 80% at 100% 0%, color-mix(in srgb, var(--md-primary) 9%, transparent), transparent 55%);
+    pointer-events: none;
+  }
+  .kpi-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--md-shadow-md);
+    border-color: color-mix(in srgb, var(--md-primary) 32%, var(--md-outline-variant));
+  }
+  .card h3 {
+    margin: 0 0 11px;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--md-primary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    transition: color .28s var(--md-ease);
+  }
+  .card h4 {
+    margin: 14px 0 8px;
+    font-size: 13px;
+    color: var(--md-on-surface-variant);
+  }
+  .kpi-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--md-on-surface-variant);
+  }
+  .kpi-val {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-top: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* M3 Segmented Persona Bar */
+  .seg-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--md-outline-variant);
+  }
+  .seg-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--md-on-surface-variant);
+  }
+  .seg-bar {
+    display: inline-flex;
+    flex-wrap: wrap;
+    padding: 3px;
+    border-radius: var(--md-radius-pill);
+    background: var(--md-surface-container);
+    border: 1px solid var(--md-outline-variant);
+    gap: 2px;
+  }
+  .seg-btn {
+    padding: 5px 12px;
+    font-size: 12px;
+    border: none;
+    border-radius: var(--md-radius-pill);
+    background: transparent;
+    color: var(--md-on-surface-variant);
+    font-weight: 500;
+  }
+  .seg-btn:hover:not(:disabled) {
+    background: var(--md-hover-tint);
+    border: none;
+    box-shadow: none;
+    color: var(--md-on-surface);
+  }
+  .seg-btn.active {
+    background: var(--md-primary);
+    color: var(--md-on-primary);
+    font-weight: 600;
+    box-shadow: 0 2px 10px color-mix(in srgb, var(--md-primary) 30%, transparent);
+  }
+
+  /* Expressive Winrate Bar */
   .winbar {
-    height: 12px; background: #1e293b; border-radius: 999px; overflow: hidden;
-    border: 1px solid var(--border); margin-top: 6px;
+    height: 10px;
+    background: var(--md-surface-container-highest);
+    border-radius: var(--md-radius-pill);
+    overflow: hidden;
+    margin-top: 9px;
+    position: relative;
   }
-  .winbar > div { height: 100%; background: linear-gradient(90deg, #0ea5e9, #10b981); transition: width .25s; }
+  .winbar > div {
+    height: 100%;
+    border-radius: var(--md-radius-pill);
+    background: linear-gradient(90deg, var(--md-primary), var(--md-accent-2));
+    transition: width .42s var(--md-ease), background .35s var(--md-ease);
+    position: relative;
+    overflow: hidden;
+  }
+  .winbar > div.adv {
+    background: linear-gradient(90deg, var(--md-ok), color-mix(in srgb, var(--md-accent-2) 85%, var(--md-ok)));
+  }
+  .winbar > div.dis {
+    background: linear-gradient(90deg, var(--md-err), var(--md-warn));
+  }
+  .winbar > div::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.28) 50%, transparent 100%);
+    transform: translateX(-100%);
+    animation: sheen 3.2s ease-in-out infinite;
+  }
+  @keyframes sheen {
+    0%, 55% { transform: translateX(-100%); }
+    100% { transform: translateX(180%); }
+  }
+
   .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+  /* Tables */
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid rgba(38,52,82,.7); }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; }
-  tr:hover td { background: rgba(56,189,248,.05); }
+  th, td {
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--md-outline-variant);
+    font-variant-numeric: tabular-nums;
+  }
+  th {
+    color: var(--md-on-surface-variant);
+    font-weight: 600;
+    font-size: 12px;
+  }
+  tbody tr { transition: background-color .16s var(--md-ease); }
+  tbody tr:hover td { background: var(--md-hover-tint); }
+  tbody tr:last-child td { border-bottom: none; }
+
+  /* Logs & Code */
   .logs {
-    font-family: Consolas, monospace; font-size: 12px; color: var(--muted);
-    background: #0a0f1d; border: 1px solid var(--border); border-radius: 6px;
-    padding: 8px 10px; max-height: 160px; overflow-y: auto; white-space: pre-wrap;
+    font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    font-size: 12px;
+    color: var(--md-on-surface-variant);
+    background: var(--md-code-bg);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: var(--md-radius-md);
+    padding: 10px 12px;
+    max-height: 185px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    line-height: 1.5;
   }
-  .field { display: flex; flex-direction: column; gap: 4px; }
-  .field label { font-size: 12px; color: var(--muted); }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 12px; font-weight: 500; color: var(--md-on-surface-variant); }
   pre.code {
-    background: #0a0f1d; border: 1px solid var(--border); border-radius: 6px;
-    padding: 10px; overflow-x: auto; font-size: 12px; margin: 8px 0 0;
+    font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    background: var(--md-code-bg);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: var(--md-radius-md);
+    padding: 12px;
+    overflow-x: auto;
+    font-size: 12px;
+    margin: 8px 0 0;
   }
-  .split { display: grid; grid-template-columns: 380px 1fr; gap: 12px; }
-  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+
+  /* Split View & List Items */
+  .split { display: grid; grid-template-columns: 380px 1fr; gap: 14px; }
+  @media (max-width: 920px) { .split { grid-template-columns: 1fr; } }
   .list-item {
-    padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px;
-    margin-bottom: 6px; cursor: pointer; background: var(--panel2);
+    padding: 11px 13px;
+    border: 1px solid var(--md-outline-variant);
+    border-radius: var(--md-radius-md);
+    margin-bottom: 8px;
+    cursor: pointer;
+    background: var(--md-surface-container);
+    transition:
+      background-color .18s var(--md-ease),
+      border-color .18s var(--md-ease),
+      transform .18s var(--md-spring);
   }
-  .list-item:hover, .list-item.sel { border-color: var(--cyan); background: #1e2d4f; }
+  .list-item:hover {
+    border-color: color-mix(in srgb, var(--md-primary) 50%, var(--md-outline-variant));
+    background: var(--md-surface-container-high);
+    transform: translateX(2px);
+  }
+  .list-item.sel {
+    border-color: var(--md-primary);
+    background: var(--md-primary-container);
+    color: var(--md-on-primary-container);
+  }
+
+  /* M3 Modal Dialog */
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(0,0,0,.65);
-    display: none; align-items: center; justify-content: center; z-index: 50;
+    position: fixed;
+    inset: 0;
+    background: var(--md-scrim);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
   }
-  .modal-bg.open { display: flex; }
+  .modal-bg.open {
+    display: flex;
+    animation: fadeIn .18s var(--md-ease);
+  }
   .modal {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    width: min(640px, 92vw); max-height: 82vh; overflow-y: auto; padding: 18px;
+    background: var(--md-surface-container-low);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: var(--md-radius-lg);
+    box-shadow: var(--md-shadow-lg);
+    width: min(640px, 92vw);
+    max-height: 82vh;
+    overflow-y: auto;
+    padding: 20px 22px;
+    animation: popIn .24s var(--md-spring);
   }
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes popIn {
+    from { opacity: 0; transform: scale(0.94) translateY(8px); }
+    to { opacity: 1; transform: scale(1) translateY(0); }
+  }
+
+  /* M3 Snackbar Toast */
   .toast {
-    position: fixed; right: 16px; bottom: 16px; z-index: 60;
-    background: #1e293b; border: 1px solid var(--cyan); color: var(--text);
-    padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none;
+    position: fixed;
+    left: 50%;
+    bottom: 22px;
+    transform: translate(-50%, 16px) scale(0.96);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 60;
+    background: var(--md-on-surface);
+    color: var(--md-surface);
+    border-left: 4px solid var(--md-primary);
+    padding: 10px 18px;
+    border-radius: var(--md-radius-md);
+    box-shadow: var(--md-shadow-lg);
+    font-size: 13px;
+    font-weight: 500;
+    transition: opacity .22s var(--md-ease), transform .26s var(--md-spring);
   }
-  .toast.show { display: block; }
-  .muted { color: var(--muted); }
+  .toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+
+  /* Auth Lock Overlay */
+  .auth-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    background: var(--md-scrim);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+  }
+  .auth-overlay.open {
+    display: flex;
+    animation: fadeIn .2s var(--md-ease);
+  }
+  .auth-card {
+    width: min(400px, 100%);
+    background: var(--md-surface-container-low);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: var(--md-radius-lg);
+    padding: 24px 26px;
+    box-shadow: var(--md-shadow-lg);
+    animation: popIn .24s var(--md-spring);
+  }
+  .guide-list {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    line-height: 1.7;
+    color: var(--md-on-surface-variant);
+  }
+  .guide-list strong { color: var(--md-on-surface); }
+  .invite-box {
+    font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    font-size: 12px;
+    background: var(--md-code-bg);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: var(--md-radius-md);
+    padding: 10px 12px;
+    white-space: pre-wrap;
+    color: var(--md-on-surface);
+    margin-top: 10px;
+  }
+
+  /* Mobile Responsive Tuning */
+  @media (max-width: 720px) {
+    .topbar { padding: 8px 10px; gap: 6px; }
+    .brand { font-size: 14px; }
+    .pill { font-size: 11px; padding: 3px 8px; }
+    .nav-outer { padding: 0 10px; margin-top: 10px; }
+    .tabs {
+      display: flex;
+      width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab { padding: 6px 12px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+    .wrap { padding: 10px 10px 28px; }
+    .card { padding: 13px 14px; border-radius: var(--md-radius-md); }
+    .grid-2, .grid-4 { grid-template-columns: 1fr; }
+    .kpi-val { font-size: 19px; }
+    button { padding: 8px 13px; }
+  }
+
+  /* Subtle scrollbars */
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--md-outline) 45%, transparent);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--md-primary) 55%, transparent);
+  }
 </style>
 </head>
 <body>
+<div class="bg-stage" aria-hidden="true">
+  <div class="bg-orbs">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+  <div class="bg-noise"></div>
+  <div class="bg-motifs">
+    <!-- 1. 青眼 (Blue-Eyes): Hexagonal ice-crystal grid + slow rotating octagram star -->
+    <svg class="motif motif-blue-eyes" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <pattern id="pat-be-hex" width="76" height="66" patternUnits="userSpaceOnUse">
+          <path d="M19 0 L57 0 L76 33 L57 66 L19 66 L0 33 Z" fill="none" stroke="currentColor" stroke-width="0.9"/>
+        </pattern>
+      </defs>
+      <rect width="1440" height="900" fill="url(#pat-be-hex)" opacity="0.55"/>
+      <g class="spin-slow" transform="translate(1160 220)">
+        <circle r="210" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="10 10"/>
+        <circle r="158" fill="none" stroke="currentColor" stroke-width="1"/>
+        <polygon points="0,-195 36,-36 195,0 36,36 0,195 -36,36 -195,0 -36,-36" fill="none" stroke="currentColor" stroke-width="1.3"/>
+        <polygon points="0,-150 22,-22 150,0 22,22 0,150 -22,22 -150,0 -22,-22" fill="none" stroke="currentColor" stroke-width="0.9" transform="rotate(45)"/>
+      </g>
+    </svg>
+
+    <!-- 2. 炎王 (Fire King): Concentric solar rings + gently rising embers -->
+    <svg class="motif motif-fire-king" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+      <g class="breathe-ring" transform="translate(1120 740)">
+        <circle r="180" fill="none" stroke="currentColor" stroke-width="1.6"/>
+        <circle r="275" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="22 14"/>
+        <circle r="380" fill="none" stroke="currentColor" stroke-width="0.9"/>
+        <circle r="490" fill="none" stroke="currentColor" stroke-width="0.7" stroke-dasharray="6 18"/>
+      </g>
+      <g transform="translate(240 160)" opacity="0.55">
+        <circle class="breathe-ring" r="190" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="14 14"/>
+      </g>
+      <circle class="ember" cx="220" cy="780" r="3.5" fill="currentColor"/>
+      <circle class="ember e2" cx="460" cy="830" r="2.6" fill="currentColor"/>
+      <circle class="ember e3" cx="760" cy="800" r="3.2" fill="currentColor"/>
+      <circle class="ember e4" cx="1010" cy="820" r="4" fill="currentColor"/>
+      <circle class="ember e5" cx="1220" cy="770" r="2.8" fill="currentColor"/>
+      <circle class="ember e6" cx="1310" cy="840" r="3.4" fill="currentColor"/>
+    </svg>
+
+    <!-- 3. 黑魔导 (Dark Magician): Counter-rotating minimalist millennium circle -->
+    <svg class="motif motif-dark-magician" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+      <g transform="translate(1140 280)">
+        <g class="spin-slow">
+          <circle r="265" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <circle r="245" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="6 8"/>
+          <polygon points="0,-242 209,121 -209,121" fill="none" stroke="currentColor" stroke-width="1.2"/>
+          <polygon points="0,242 209,-121 -209,-121" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        </g>
+        <g class="spin-rev">
+          <circle r="170" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="18 10"/>
+          <circle r="126" fill="none" stroke="currentColor" stroke-width="0.9"/>
+          <rect x="-89" y="-89" width="178" height="178" fill="none" stroke="currentColor" stroke-width="1" transform="rotate(45)"/>
+        </g>
+      </g>
+      <g class="spin-slow" transform="translate(190 740)" opacity="0.48">
+        <circle r="160" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="8 12"/>
+        <circle r="110" fill="none" stroke="currentColor" stroke-width="0.8"/>
+      </g>
+    </svg>
+
+    <!-- 4. 巳剑 (Mitsurugi): Eastern lattice + graceful blade arcs -->
+    <svg class="motif motif-mitsurugi" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <pattern id="pat-ms-wave" width="96" height="48" patternUnits="userSpaceOnUse">
+          <path d="M0 48 A48 48 0 0 1 96 48" fill="none" stroke="currentColor" stroke-width="0.9"/>
+          <path d="M-48 48 A48 48 0 0 1 48 48" fill="none" stroke="currentColor" stroke-width="0.6" opacity="0.65"/>
+        </pattern>
+      </defs>
+      <rect width="1440" height="900" fill="url(#pat-ms-wave)" opacity="0.52"/>
+      <g class="breathe-ring">
+        <path d="M-80 780 Q 520 520 1520 110" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M-40 845 Q 600 560 1540 190" fill="none" stroke="currentColor" stroke-width="1.1" stroke-dasharray="28 14"/>
+      </g>
+      <g transform="translate(1200 240)" opacity="0.7">
+        <path d="M0 -130 L42 0 L0 130 L-42 0 Z" fill="none" stroke="currentColor" stroke-width="1.3"/>
+        <path d="M0 -190 L64 0 L0 190 L-64 0 Z" fill="none" stroke="currentColor" stroke-width="0.8"/>
+      </g>
+    </svg>
+
+    <!-- 5. 雷火 (Ryzeal): Precision circuit grid + pulsing plasma nodes -->
+    <svg class="motif motif-ryzeal" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <pattern id="pat-rz-grid" width="80" height="80" patternUnits="userSpaceOnUse">
+          <path d="M80 0 L0 0 0 80" fill="none" stroke="currentColor" stroke-width="0.7" opacity="0.55"/>
+          <circle cx="0" cy="0" r="1.8" fill="currentColor" opacity="0.65"/>
+        </pattern>
+      </defs>
+      <rect width="1440" height="900" fill="url(#pat-rz-grid)" opacity="0.65"/>
+      <g fill="none" stroke="currentColor" stroke-width="1.5">
+        <path d="M120 160 L340 160 L410 230 L640 230 L720 150 L980 150"/>
+        <path d="M1420 620 L1180 620 L1110 550 L900 550 L820 630 L560 630"/>
+        <path d="M980 150 L1080 250 L1280 250"/>
+        <path d="M220 740 L440 740 L520 660 L560 630"/>
+      </g>
+      <g fill="currentColor">
+        <circle class="pulse-node" cx="410" cy="230" r="4.5"/>
+        <circle class="pulse-node p2" cx="720" cy="150" r="5"/>
+        <circle class="pulse-node p3" cx="1080" cy="250" r="4.5"/>
+        <circle class="pulse-node p2" cx="1110" cy="550" r="5"/>
+        <circle class="pulse-node" cx="820" cy="630" r="4.5"/>
+        <circle class="pulse-node p3" cx="440" cy="740" r="4.2"/>
+      </g>
+    </svg>
+  </div>
+</div>
 <div class="topbar">
-  <span class="brand">ygo-duel-ai 控制台</span>
-  <span class="pill"><span id="port-dot" class="dot"></span><span id="port-text">127.0.0.1:7911</span></span>
-  <span class="pill">卡组: <strong id="top-deck">-</strong> <span id="top-deck-badge" class="badge info">-</span></span>
-  <span class="pill">模型: <span id="top-model">-</span></span>
-  <span class="pill">难度:
-    <select id="top-persona" style="padding:2px 6px;font-size:12px">
+  <span class="brand"><span class="brand-gem">✦</span>ygo-duel-ai 控制台</span>
+  <span class="pill"><span id="port-dot" class="dot"></span><span id="port-text" class="tabular">127.0.0.1:7911</span></span>
+  <span class="pill">卡组 <strong id="top-deck">-</strong> <span id="top-deck-badge" class="badge info">-</span></span>
+  <span class="pill">模型 <span id="top-model">-</span></span>
+  <span class="pill">难度
+    <select id="top-persona">
       <option value="instant">极速测试 (无延迟)</option>
       <option value="casual">休闲 (轻松娱乐)</option>
       <option value="normal" selected>进阶 (拟人推荐)</option>
@@ -897,59 +2504,113 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <option value="tryhard">全力 (深度搜索)</option>
     </select>
   </span>
-  <span class="pill">先后攻/猜拳: <span id="top-meta">-</span></span>
+  <span class="pill">先后攻/猜拳 <span id="top-meta">-</span></span>
   <span class="spacer"></span>
-  <button id="btn-reload-exp" class="small" title="重新扫描 MDPro3 expansions 与 data/diy_expansions">🔄 刷新 DIY / 扩展卡库 <span id="exp-badge" class="badge info">0</span></button>
+  <div class="theme-bar" title="切换卡组主题色">
+    <button type="button" class="swatch active" data-set-theme="blue-eyes" title="青眼 · 冰晶钴蓝" aria-label="青眼主题"></button>
+    <button type="button" class="swatch" data-set-theme="fire-king" title="炎王 · 炽焰琥珀" aria-label="炎王主题"></button>
+    <button type="button" class="swatch" data-set-theme="dark-magician" title="黑魔导 · 千年紫金" aria-label="黑魔导主题"></button>
+    <button type="button" class="swatch" data-set-theme="mitsurugi" title="巳剑 · 翠玉青竹" aria-label="巳剑主题"></button>
+    <button type="button" class="swatch" data-set-theme="ryzeal" title="雷火 · 电浆绯红" aria-label="雷火主题"></button>
+  </div>
+  <button type="button" id="btn-mode-toggle" class="mode-btn" title="切换深色 / 浅色模式">🌙 深色</button>
+  <button id="btn-reload-exp" class="small tonal" title="重新扫描 MDPro3 expansions 与 data/diy_expansions">🔄 DIY <span id="exp-badge" class="badge info">0</span></button>
   <label class="pill" style="cursor:pointer"><input type="checkbox" id="chk-autowatch"> 自动守候 <span id="aw-cool" class="muted"></span></label>
   <button id="btn-connect" class="primary">连接</button>
   <button id="btn-disconnect" class="danger" disabled>断开</button>
 </div>
 
-<div class="tabs">
-  <button class="tab active" data-tab="monitor">对局监控</button>
-  <button class="tab" data-tab="decks">卡组池（只读）</button>
-  <button class="tab" data-tab="replays">复盘回看</button>
-  <button class="tab" data-tab="settings">设置与 MCP</button>
+<div class="nav-outer">
+  <div class="tabs" id="nav-tabs">
+    <div class="tab-indicator" id="tab-indicator"></div>
+    <button class="tab active" data-tab="monitor">对局监控</button>
+    <button class="tab" data-tab="decks">卡组池（只读）</button>
+    <button class="tab" data-tab="replays">复盘回看</button>
+    <button class="tab" data-tab="remote">远程联机</button>
+    <button class="tab" data-tab="settings">设置与 MCP</button>
+  </div>
 </div>
 
 <div class="wrap">
   <!-- Monitor Tab -->
   <div id="tab-monitor" class="pane active">
-    <div id="lobby-card" class="card" style="margin-bottom:12px">
+    <div id="lobby-card" class="card" style="margin-bottom:14px">
       <h3>大厅准备与热控制（不断线）</h3>
       <div class="row" style="margin-bottom:10px">
         <span class="badge info" id="bridge-state-badge">未连接</span>
         <span id="seat-info" class="muted">席位: -</span>
-        <span id="ver-info" class="muted">协议: -</span>
+        <span id="ver-info" class="muted tabular">协议: -</span>
       </div>
       <div class="row" style="margin-bottom:10px">
-        <button id="btn-cmd-swap">热切当前选中卡组</button>
+        <button id="btn-cmd-swap" class="tonal">热切当前选中卡组</button>
         <button id="btn-cmd-obs">切观战参谋（只读）</button>
         <button id="btn-cmd-duelist">切回玩家席</button>
         <button id="btn-cmd-toggle">换座</button>
         <button id="btn-cmd-start" class="success">房主开局</button>
       </div>
       <div id="lobby-players" class="muted">等待房间玩家列表...</div>
+      <div class="seg-wrap">
+        <span class="seg-label">拟人难度快切</span>
+        <div class="seg-bar" id="seg-persona-bar">
+          <button type="button" class="seg-btn" data-persona="instant">极速</button>
+          <button type="button" class="seg-btn" data-persona="casual">休闲</button>
+          <button type="button" class="seg-btn active" data-persona="normal">进阶</button>
+          <button type="button" class="seg-btn" data-persona="serious">认真</button>
+          <button type="button" class="seg-btn" data-persona="tryhard">全力</button>
+        </div>
+      </div>
     </div>
 
-    <div class="grid grid-4" style="margin-bottom:12px">
-      <div class="card">
+    <div id="live-rl-card" class="card" style="margin-bottom:14px">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+        <div class="row" style="align-items:center;gap:10px">
+          <h3 style="margin:0">Live RL Loop</h3>
+          <span class="badge warn" id="lrl-train-badge">训练未启动</span>
+          <span class="muted tabular" id="lrl-model-meta">代数: - · hash: -</span>
+        </div>
+        <button id="btn-lrl-start" class="tonal">启动 Live RL（后台独立）</button>
+      </div>
+      <div class="grid grid-4" style="gap:10px">
+        <div>
+          <div class="kpi-label">录像归档 (1v1 / Tag)</div>
+          <div class="tabular" id="lrl-replays">0 / 0</div>
+        </div>
+        <div>
+          <div class="kpi-label">已回流人类样本 / 卡组</div>
+          <div class="tabular" id="lrl-samples">0 / 0</div>
+        </div>
+        <div>
+          <div class="kpi-label">L2 反事实进度 (完成 / 待跑)</div>
+          <div class="tabular" id="lrl-l2">0 / 0</div>
+        </div>
+        <div>
+          <div class="kpi-label">热重载 (服务哈希 / 次数 / 时间)</div>
+          <div class="tabular" id="lrl-reload">- · 0次 · -</div>
+        </div>
+      </div>
+      <div class="muted" style="margin-top:8px;font-size:12px">
+        只读聚合状态 · 后台训练以 DETACHED_PROCESS 独立运行，关闭或重启 WebUI 绝不中断训练。
+      </div>
+    </div>
+
+    <div class="grid grid-4" style="margin-bottom:14px">
+      <div class="card kpi-card">
         <div class="kpi-label">回合 / 阶段</div>
         <div class="kpi-val" id="hud-turn">T0 · -</div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <div class="kpi-label">双方 LP (P0 vs P1)</div>
         <div class="kpi-val" id="hud-lp">8000 / 8000</div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <div class="kpi-label">胜率预估</div>
         <div class="kpi-val" id="hud-winprob">50.0%</div>
         <div class="winbar"><div id="hud-winbar" style="width:50%"></div></div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <div class="kpi-label">决策耗时 / 空连锁 / RETRY</div>
-        <div class="kpi-val" id="hud-perf" style="font-size:15px">0.0ms | 0 | 0</div>
-        <div class="kpi-label" id="hud-perf-sub">最大 0.0ms · 决策 0 步</div>
+        <div class="kpi-val" id="hud-perf" style="font-size:15.5px">0.0ms | 0 | 0</div>
+        <div class="kpi-label tabular" id="hud-perf-sub" style="margin-top:4px">最大 0.0ms · 决策 0 步</div>
       </div>
     </div>
 
@@ -971,18 +2632,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <!-- Decks Tab -->
   <div id="tab-decks" class="pane">
     <div class="card">
-      <div class="row" style="margin-bottom:10px">
-        <input id="deck-search" type="text" placeholder="搜索卡组名称或路径..." style="min-width:240px">
+      <div class="row" style="margin-bottom:12px">
+        <input id="deck-search" type="text" placeholder="搜索卡组名称或路径..." style="min-width:240px;border-radius:999px;padding:7px 14px">
         <select id="deck-source">
           <option value="ALL">全部来源</option>
           <option value="MDPro3">仅 MDPro3</option>
           <option value="Repo">仅 Repo</option>
         </select>
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+        <label class="pill" style="cursor:pointer">
           <input type="checkbox" id="deck-only-ok"> 仅看 0 违规
         </label>
         <span class="spacer"></span>
-        <span id="deck-meta" class="muted">-</span>
+        <span id="deck-meta" class="muted tabular">-</span>
       </div>
       <div style="overflow-x:auto">
         <table>
@@ -997,12 +2658,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div id="tab-replays" class="pane">
     <div class="split">
       <div class="card">
-        <div class="row" style="margin-bottom:8px">
+        <div class="row" style="margin-bottom:10px">
           <h3 style="margin:0">录像与复盘列表</h3>
           <span class="spacer"></span>
-          <button id="btn-refresh-replays" class="small">刷新</button>
+          <button id="btn-refresh-replays" class="small tonal">刷新</button>
         </div>
-        <div id="replay-list" style="max-height:62vh;overflow-y:auto"></div>
+        <div id="replay-list" style="max-height:62vh;overflow-y:auto;padding-right:2px"></div>
       </div>
       <div class="card">
         <h3>复盘详情</h3>
@@ -1016,7 +2677,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="grid grid-2">
       <div class="card">
         <h3>连接与对局配置（持久化至 data/tui_last_config.json）</h3>
-        <div class="grid grid-2" style="margin-bottom:10px">
+        <div class="grid grid-2" style="margin-bottom:14px">
           <div class="field"><label>主机 Host</label><input id="cfg-host" type="text"></div>
           <div class="field"><label>端口 Port</label><input id="cfg-port" type="number" min="1" max="65535"></div>
           <div class="field"><label>昵称 Name</label><input id="cfg-name" type="text"></div>
@@ -1056,20 +2717,128 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="row">
           <button id="btn-save-cfg" class="primary">保存配置</button>
-          <span id="cfg-save-hint" class="muted"></span>
+          <span id="cfg-save-hint" class="muted tabular"></span>
         </div>
       </div>
 
       <div class="card">
-        <div class="row" style="margin-bottom:8px">
+        <div class="row" style="margin-bottom:10px">
           <h3 style="margin:0">MCP 外交官状态与配置</h3>
           <span class="spacer"></span>
-          <button id="btn-copy-mcp" class="small">一键复制 JSON</button>
+          <button id="btn-copy-mcp" class="small tonal">一键复制 JSON</button>
         </div>
         <div id="mcp-targets"></div>
         <pre id="mcp-json" class="code">加载中...</pre>
       </div>
     </div>
+  </div>
+
+  <!-- Remote SakuraFrp & Mobile Tab -->
+  <div id="tab-remote" class="pane">
+    <div class="card" style="margin-bottom:14px">
+      <h3>自建 YGOPro 多房间服务器（:7911 · 免开电脑 MDPro3 · 常驻待连）</h3>
+      <div class="row" style="margin-bottom:10px">
+        <span class="badge info" id="room-state-badge">检测中...</span>
+        <span class="muted tabular" id="room-detail-info">支持 S# 单局 · M# BO3 · T# 双打 · 真人满员时 AI 自动让位转为观战学习</span>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <div class="seg-bar" id="seg-room-mode">
+          <button type="button" class="seg-btn active" data-room-mode="single" data-room-prefix="S#">S# 单局 (8000)</button>
+          <button type="button" class="seg-btn" data-room-mode="match" data-room-prefix="M#">M# BO3 (换备)</button>
+          <button type="button" class="seg-btn" data-room-mode="tag" data-room-prefix="T#">T# 双打 (16000)</button>
+        </div>
+        <span class="spacer"></span>
+        <label class="pill" style="cursor:pointer"><input type="checkbox" id="chk-room-autostart" checked> 随控制台自动开服</label>
+        <button type="button" id="btn-room-start" class="primary small">启动 / 重启服务</button>
+        <button type="button" id="btn-room-stop" class="danger small">停止服务</button>
+      </div>
+    </div>
+
+    <div class="grid grid-2" style="margin-bottom:14px">
+      <div class="card">
+        <h3>樱花 Frp 联机与一键邀请</h3>
+        <div class="row" style="margin-bottom:12px">
+          <span class="badge info" id="rem-sakura-badge">检测中...</span>
+          <span class="badge info" id="rem-local-badge">本地房检测中...</span>
+          <span class="badge warn" id="rem-auth-badge">口令未开启</span>
+        </div>
+        <div class="grid grid-2" style="margin-bottom:12px">
+          <div class="field">
+            <label>游戏房公网地址（host:port）</label>
+            <input id="rem-game-addr" type="text" placeholder="例如 cn-hk-bgp.natfrp.cloud:34567">
+          </div>
+          <div class="field">
+            <label>WebUI 公网地址（可选，手机控 AI）</label>
+            <input id="rem-webui-addr" type="text" placeholder="例如 cn-hk-bgp.natfrp.cloud:45678">
+          </div>
+          <div class="field">
+            <label>房间密码（同步至联机设置）</label>
+            <input id="rem-room-pass" type="text" placeholder="留空表示无密码">
+          </div>
+        </div>
+        <div class="row">
+          <button id="btn-rem-save" class="primary">保存远程配置</button>
+          <button id="btn-rem-probe" class="tonal">测试隧道 RTT</button>
+          <button id="btn-rem-invite" class="success">一键复制邀请</button>
+          <span id="rem-probe-res" class="muted tabular"></span>
+        </div>
+        <div id="rem-invite-preview" class="invite-box">填写游戏房公网地址后，可一键复制给好友或手机 MDPro3 使用。</div>
+      </div>
+
+      <div class="card">
+        <h3>WebUI 公网访问安全锁</h3>
+        <p class="muted" style="margin:0 0 10px;font-size:12.5px">
+          由于樱花 Frp 经本机 <code>127.0.0.1</code> 转发，<strong>开启口令后所有 API（含本机访问）均需登录 Cookie</strong>，彻底防公网裸奔。
+        </p>
+        <div class="field" style="margin-bottom:10px">
+          <label>访问口令（至少 4 位）</label>
+          <input id="auth-token-input" type="text" placeholder="输入或点击随机生成强口令" autocomplete="off">
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <button type="button" id="btn-auth-gen" class="tonal small">🎲 随机生成</button>
+          <button type="button" id="btn-auth-enable" class="primary small">启用 / 更新口令</button>
+          <button type="button" id="btn-auth-disable" class="danger small">关闭口令</button>
+          <button type="button" id="btn-auth-logout" class="small">退出登录</button>
+        </div>
+        <div id="auth-status-hint" class="muted" style="font-size:12px">当前未设置口令（仅建议纯本地使用）。</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>樱花 Frp 建隧道速查 &amp; 手机打自家 AI（4 步）</h3>
+      <div class="grid grid-2">
+        <div>
+          <h4>① 在 SakuraLauncher 新建 2 条 TCP 隧道</h4>
+          <ol class="guide-list">
+            <li><strong>游戏房隧道</strong>：类型 <code>TCP</code> · 本地 IP <code>127.0.0.1</code> · 本地端口 <code>7911</code>（启动后记下公网 <code>域名:端口</code> 填到上方）</li>
+            <li><strong>控制台隧道（可选）</strong>：类型 <code>TCP</code> · 本地 IP <code>127.0.0.1</code> · 本地端口 <code>18765</code>（<strong>务必先启用上方安全锁口令再开启此隧道！</strong>）</li>
+          </ol>
+        </div>
+        <div>
+          <h4>② 密码代码开房（自建服务器玩法）</h4>
+          <ol class="guide-list">
+            <li><strong>单局 1v1</strong>：密码填 <code>S#123</code>（或 <code>S#</code>），8000 LP，打完自动回大厅；</li>
+            <li><strong>BO3 三局两胜</strong>：密码填 <code>M#123</code>，自动支持局间换副卡组与败方选先后攻；</li>
+            <li><strong>2v2 双打 Tag</strong>：密码填 <code>T#123</code>，4 席位 16000 LP；</li>
+            <li><strong>AI 自动让位学习</strong>：如果房间被 AI 占满，<strong>真人进房时 AI 会自动让出位置并切为只读观战学习模式</strong>！</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Auth Lock Overlay -->
+<div id="auth-overlay" class="auth-overlay">
+  <div class="auth-card">
+    <h3 style="margin:0 0 6px;color:var(--md-primary)">🔒 ygo-duel-ai 控制台已锁定</h3>
+    <p class="muted" style="margin:0 0 14px;font-size:12.5px">请输入访问口令以解锁远程控制面板。</p>
+    <div class="field" style="margin-bottom:12px">
+      <label>访问口令</label>
+      <input id="login-token-input" type="password" placeholder="请输入口令..." autocomplete="current-password">
+    </div>
+    <div id="login-err" style="color:var(--md-err);font-size:12px;margin-bottom:10px;min-height:16px"></div>
+    <button type="button" id="btn-login-submit" class="primary" style="width:100%">解锁进入控制台</button>
   </div>
 </div>
 
@@ -1079,7 +2848,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="row" style="margin-bottom:10px">
       <h3 id="modal-title" style="margin:0">卡组禁卡表详情</h3>
       <span class="spacer"></span>
-      <button id="btn-close-modal" class="small">关闭</button>
+      <button id="btn-close-modal" class="small tonal">关闭</button>
     </div>
     <div id="modal-body"></div>
   </div>
@@ -1097,35 +2866,139 @@ let selectedReplayIdx = -1;
 let allReplays = [];
 let settingsLoaded = false;
 
+const THEME_LABELS = {
+  'blue-eyes': '青眼 · 冰晶钴蓝',
+  'fire-king': '炎王 · 炽焰琥珀',
+  'dark-magician': '黑魔导 · 千年紫金',
+  'mitsurugi': '巳剑 · 翠玉青竹',
+  'ryzeal': '雷火 · 电浆绯红',
+};
+
+function applyMode(mode, save = true) {
+  const m = mode === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-mode', m);
+  const btn = $('btn-mode-toggle');
+  if (btn) btn.textContent = m === 'dark' ? '🌙 深色' : '☀️ 浅色';
+  if (save) { try { localStorage.setItem('ygo_webui_mode', m); } catch {} }
+}
+
+function applyTheme(theme, save = true) {
+  const t = THEME_LABELS[theme] ? theme : 'blue-eyes';
+  document.documentElement.setAttribute('data-theme', t);
+  document.querySelectorAll('.swatch').forEach(sw => {
+    sw.classList.toggle('active', sw.dataset.setTheme === t);
+  });
+  if (save) { try { localStorage.setItem('ygo_webui_theme', t); } catch {} }
+}
+
+// Hydrate saved theme & mode immediately
+(function initAppearance() {
+  let savedMode = 'dark';
+  let savedTheme = 'blue-eyes';
+  try {
+    savedMode = localStorage.getItem('ygo_webui_mode') || 'dark';
+    savedTheme = localStorage.getItem('ygo_webui_theme') || 'blue-eyes';
+  } catch {}
+  applyMode(savedMode, false);
+  applyTheme(savedTheme, false);
+})();
+
+$('btn-mode-toggle').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-mode');
+  const next = cur === 'dark' ? 'light' : 'dark';
+  applyMode(next, true);
+  toast(next === 'dark' ? '已切换至深色模式' : '已切换至浅色模式');
+});
+
+document.querySelectorAll('.swatch').forEach(sw => {
+  sw.addEventListener('click', () => {
+    const t = sw.dataset.setTheme;
+    applyTheme(t, true);
+    toast(`主题已切换: ${THEME_LABELS[t] || t}`);
+  });
+});
+
 function toast(msg, isErr = false) {
   const el = $('toast');
   el.textContent = msg;
-  el.style.borderColor = isErr ? '#f43f5e' : '#38bdf8';
+  el.style.borderLeftColor = isErr ? 'var(--md-err)' : 'var(--md-primary)';
   el.classList.add('show');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove('show'), 2600);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2500);
+}
+
+let authLocked = false;
+
+function setAuthLocked(locked) {
+  authLocked = !!locked;
+  const ov = $('auth-overlay');
+  if (ov) ov.classList.toggle('open', authLocked);
+  if (authLocked && $('login-token-input')) {
+    setTimeout(() => $('login-token-input').focus(), 80);
+  }
 }
 
 async function api(url, method = 'GET', body = null) {
-  const opts = { method, headers: {} };
+  const opts = { method, headers: {}, credentials: 'same-origin' };
   if (body !== null) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
   const resp = await fetch(url, opts);
   const data = await resp.json();
+  if (resp.status === 401 && !url.startsWith('/api/auth/login')) {
+    setAuthLocked(true);
+  }
   return { status: resp.status, data };
 }
 
-// Tabs
+// Sliding pill tab indicator
+function updateTabIndicator() {
+  const active = document.querySelector('#nav-tabs .tab.active');
+  const ind = $('tab-indicator');
+  if (!active || !ind) return;
+  ind.style.width = active.offsetWidth + 'px';
+  ind.style.transform = `translateX(${active.offsetLeft}px)`;
+}
+
 document.querySelectorAll('.tab').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
     document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + btn.dataset.tab));
+    updateTabIndicator();
     if (btn.dataset.tab === 'decks' && !allDecks.length) loadAssets();
     if (btn.dataset.tab === 'replays') loadReplays();
+    if (btn.dataset.tab === 'remote') loadRemoteStatus();
     if (btn.dataset.tab === 'settings') { loadMcp(); if (!allModels.length) loadAssets(); }
   });
+});
+window.addEventListener('resize', updateTabIndicator);
+requestAnimationFrame(updateTabIndicator);
+
+function syncPersonaUI(persona) {
+  if ($('top-persona') && document.activeElement !== $('top-persona')) {
+    $('top-persona').value = persona;
+  }
+  document.querySelectorAll('#seg-persona-bar .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.persona === persona);
+  });
+}
+
+async function switchPersona(val) {
+  const { data } = await api('/api/config', 'POST', { persona: val });
+  if (data.ok) {
+    const p = data.persona || val;
+    syncPersonaUI(p);
+    if ($('cfg-persona')) $('cfg-persona').value = p;
+    toast(`已切换难度: ${data.persona_label || p}`);
+    pollState();
+  } else {
+    toast(data.error || '切换失败', true);
+  }
+}
+
+document.querySelectorAll('#seg-persona-bar .seg-btn').forEach(btn => {
+  btn.addEventListener('click', () => switchPersona(btn.dataset.persona));
 });
 
 function renderState(s) {
@@ -1147,19 +3020,17 @@ function renderState(s) {
   $('top-model').textContent = String(cfg.model || '-').split(/[\\/]/).pop();
   const curPersona = s.persona || cfg.persona || 'normal';
   const curPersonaLabel = s.persona_label || curPersona;
-  if ($('top-persona') && document.activeElement !== $('top-persona')) {
-    $('top-persona').value = curPersona;
-  }
+  syncPersonaUI(curPersona);
   $('top-meta').textContent = `${cfg.turn_order || 'auto'} / ${cfg.hand_choice || 'random'}`;
 
   const exp = s.expansions || {};
   const expCount = exp.expansion_cards_count || 0;
   const expB = $('exp-badge');
-  expB.textContent = exp.has_expansions ? `${expCount} DIY` : '0';
+  expB.textContent = exp.has_expansions ? `${expCount}` : '0';
   expB.className = 'badge ' + (exp.has_expansions ? 'ok' : 'info');
 
   $('chk-autowatch').checked = !!s.auto_watch && !s.auto_watch_paused_by_user;
-  $('aw-cool').textContent = s.auto_watch_cooldown_s > 0 ? `(冷却 ${s.auto_watch_cooldown_s}s)` : (s.auto_watch_paused_by_user ? '(手动已暂停)' : '');
+  $('aw-cool').textContent = s.auto_watch_cooldown_s > 0 ? `(冷却 ${s.auto_watch_cooldown_s}s)` : (s.auto_watch_paused_by_user ? '(已暂停)' : '');
   $('btn-connect').disabled = !!s.bridge_alive;
   $('btn-disconnect').disabled = !s.bridge_alive;
 
@@ -1202,8 +3073,12 @@ function renderState(s) {
   $('hud-lp').textContent = `${lp[0]} / ${lp[1]}`;
   const wp = (lastAdv && lastAdv.advice && typeof lastAdv.advice.root_win_prob === 'number')
     ? lastAdv.advice.root_win_prob : 0.5;
-  $('hud-winprob').textContent = `${(wp * 100).toFixed(1)}%`;
-  $('hud-winbar').style.width = `${Math.max(0, Math.min(100, wp * 100)).toFixed(1)}%`;
+  const pct = Math.max(0, Math.min(100, wp * 100));
+  $('hud-winprob').textContent = `${pct.toFixed(1)}%`;
+  const bar = $('hud-winbar');
+  bar.style.width = `${pct.toFixed(1)}%`;
+  bar.classList.toggle('adv', wp >= 0.6);
+  bar.classList.toggle('dis', wp <= 0.4);
 
   const avgMs = Number(st.avg_advise_ms || 0);
   const maxMs = Number(st.max_advise_ms || 0);
@@ -1217,7 +3092,7 @@ function renderState(s) {
   const cands = (lastAdv && lastAdv.advice && Array.isArray(lastAdv.advice.candidates)) ? lastAdv.advice.candidates.slice(0, 3) : [];
   if (cands.length) {
     $('hud-cands').innerHTML = cands.map((c, i) =>
-      `<tr><td>#${i+1}</td><td>${esc(c.category || 'act')}</td><td>${esc(c.card_name || '-')}</td><td>${(Number(c.prior||0)*100).toFixed(1)}%</td><td>${(Number(c.q_value||0)*100).toFixed(1)}%</td></tr>`
+      `<tr><td><span class="badge ${i===0?'info':''}">#${i+1}</span></td><td>${esc(c.category || 'act')}</td><td><strong>${esc(c.card_name || '-')}</strong></td><td>${(Number(c.prior||0)*100).toFixed(1)}%</td><td>${(Number(c.q_value||0)*100).toFixed(1)}%</td></tr>`
     ).join('');
   } else {
     $('hud-cands').innerHTML = '<tr><td colspan="5" class="muted">等待实战决策...</td></tr>';
@@ -1277,11 +3152,11 @@ function renderDecks() {
     const bCls = d.ok_all ? 'ok' : 'warn';
     return `<tr>
       <td><span class="badge info">${esc(d.source)}</span></td>
-      <td>${esc(d.name)}</td>
+      <td><strong>${esc(d.name)}</strong></td>
       <td>${d.main}/${d.extra}/${d.side}</td>
       <td><span class="badge ${bCls}">${esc(d.badge)}</span></td>
       <td class="row">
-        <button class="small" onclick="showDeckDetail(${idx})">详情</button>
+        <button class="small tonal" onclick="showDeckDetail(${idx})">详情</button>
         <button class="small primary" onclick="pickDeck(${idx})">选中/热切</button>
       </td>
     </tr>`;
@@ -1296,7 +3171,7 @@ window.showDeckDetail = function(idx) {
   let html = `<p class="muted">路径: ${esc(d.path)} · 主${d.main} / 额${d.extra} / 副${d.side}</p>`;
   checks.forEach(c => {
     const cls = c.ok ? 'ok' : 'err';
-    html += `<div style="border-top:1px solid var(--border);padding:8px 0">
+    html += `<div style="border-top:1px solid var(--md-outline-variant);padding:10px 0">
       <span class="badge ${cls}">${c.ok ? '0 违规' : c.violations.length + ' 项违规'}</span> <strong>${esc(c.lflist_name)}</strong>`;
     if (c.violations && c.violations.length) {
       html += '<ul style="margin:6px 0 0 18px;font-size:12px">';
@@ -1347,7 +3222,7 @@ async function loadReplays() {
     const tag = r.is_yrp3d ? '<span class="badge warn">.yrp3d</span>' : (r.advice_jsonl ? '<span class="badge ok">复盘</span>' : '<span class="badge info">.yrp</span>');
     return `<div class="list-item ${i===selectedReplayIdx?'sel':''}" onclick="openReplay(${i})">
       <div class="row"><span class="badge info">${esc(r.source)}</span> ${tag} <strong>${esc(r.label)}</strong></div>
-      <div class="muted" style="font-size:11px;margin-top:4px">${esc(r.mtime_str)} ${r.turns ? `· T${r.turns}` : ''}</div>
+      <div class="muted tabular" style="font-size:11px;margin-top:4px">${esc(r.mtime_str)} ${r.turns ? `· T${r.turns}` : ''}</div>
     </div>`;
   }).join('');
 }
@@ -1373,7 +3248,7 @@ window.openReplay = async function(idx, deep = false) {
   if (data.kind === 'advice') {
     const rev = data.review || {};
     const tps = rev.turning_points || [];
-    let html = `<div class="row" style="margin-bottom:8px">
+    let html = `<div class="row" style="margin-bottom:10px">
       <span class="badge info">总步数 ${rev.total_decisions || 0}</span>
       <span class="badge info">回合 ${rev.turns || '-'}</span>
       <span class="badge info">${esc(rev.outcome_label || '')}</span>
@@ -1389,7 +3264,7 @@ window.openReplay = async function(idx, deep = false) {
     } else {
       html += tps.map(tp => `<div class="list-item" style="cursor:default">
         <strong>T${esc(tp.turn)} ${esc(tp.phase_name || '')} · ΔWin ${(Number(tp.delta||0)*100).toFixed(1)}%</strong>
-        <span class="muted">(${(Number(tp.prev_win_prob||0)*100).toFixed(1)}% → ${(Number(tp.win_prob||0)*100).toFixed(1)}%)</span>
+        <span class="muted tabular">(${(Number(tp.prev_win_prob||0)*100).toFixed(1)}% → ${(Number(tp.win_prob||0)*100).toFixed(1)}%)</span>
         <div style="font-size:12px;margin-top:4px">${esc(tp.action || '')}</div>
         ${Array.isArray(tp.alternatives) && tp.alternatives.length ? `<div class="muted" style="font-size:11px;margin-top:2px">备选: ${esc(tp.alternatives.join(' / '))}</div>` : ''}
       </div>`).join('');
@@ -1415,7 +3290,7 @@ async function loadMcp() {
   if (!data || !data.ok) return;
   $('mcp-json').textContent = data.snippet_json || '';
   $('mcp-targets').innerHTML = (data.targets || []).map(t =>
-    `<div class="row" style="margin-bottom:6px">
+    `<div class="row" style="margin-bottom:8px">
       <span class="badge ${t.configured ? 'ok' : (t.exists ? 'warn' : 'err')}">${t.configured ? '已挂载' : (t.exists ? '未挂载' : '不存在')}</span>
       <strong>${esc(t.label)}</strong>
       <span class="muted" style="font-size:12px">${esc(t.path)}</span>
@@ -1472,17 +3347,7 @@ $('btn-cmd-duelist').onclick = () => sendLobbyCmd({ cmd: 'switch_seat', target: 
 $('btn-cmd-toggle').onclick = () => sendLobbyCmd({ cmd: 'switch_seat', target: 'toggle_seat' });
 $('btn-cmd-start').onclick = () => sendLobbyCmd({ cmd: 'start_duel' });
 
-$('top-persona').onchange = async e => {
-  const val = e.target.value;
-  const { data } = await api('/api/config', 'POST', { persona: val });
-  if (data.ok) {
-    if ($('cfg-persona')) $('cfg-persona').value = data.persona || val;
-    toast(`已切换难度: ${data.persona_label || val}`);
-    pollState();
-  } else {
-    toast(data.error || '切换失败', true);
-  }
-};
+$('top-persona').onchange = async e => switchPersona(e.target.value);
 
 $('btn-save-cfg').onclick = async () => {
   const body = {
@@ -1506,10 +3371,306 @@ $('btn-save-cfg').onclick = async () => {
   }
 };
 
+async function loadLiveRlStatus() {
+  try {
+    const { status, data } = await api('/api/live-rl/status');
+    if (status === 401 || !data || !data.ok) return;
+    const tb = $('lrl-train-badge');
+    if (tb) {
+      tb.textContent = data.train_alive ? `后台训练运行中 (PID=${data.train_pid})` : '训练未启动';
+      tb.className = 'badge ' + (data.train_alive ? 'ok' : 'warn');
+    }
+    const mm = $('lrl-model-meta');
+    if (mm) {
+      mm.textContent = `代数: iter${data.champion_iter || 0}/${data.train_iter || 0} · champion: ${data.champion_sha8 || '-'}`;
+    }
+    if ($('lrl-replays')) $('lrl-replays').textContent = `${data.replays_1v1 || 0} / ${data.replays_tag || 0}`;
+    if ($('lrl-samples')) $('lrl-samples').textContent = `${data.human_samples || 0} / ${data.human_unique_decks || 0}`;
+    if ($('lrl-l2')) $('lrl-l2').textContent = `${data.l2_completed || 0} / ${data.l2_pending || 0}`;
+    if ($('lrl-reload')) {
+      const t = data.serve_last_reload_at ? data.serve_last_reload_at.slice(11, 19) : '-';
+      $('lrl-reload').textContent = `${data.serve_model_sha8 || '-'} · ${data.serve_reload_count || 0}次 · ${t}`;
+    }
+    const sb = $('btn-lrl-start');
+    if (sb) sb.disabled = !!data.train_alive;
+  } catch (e) {}
+}
+
+if ($('btn-lrl-start')) {
+  $('btn-lrl-start').onclick = async () => {
+    try {
+      const { status, data } = await api('/api/live-rl/start', { method: 'POST', body: {} });
+      if (status === 200 && data && data.ok) {
+        toast(`已独立启动 Live RL (PID=${data.pid})`);
+      } else {
+        toast((data && data.error) || '启动失败', true);
+      }
+      loadLiveRlStatus();
+    } catch (e) {
+      toast('启动请求异常: ' + e, true);
+    }
+  };
+}
+
 pollState();
 loadAssets();
 loadMcp();
-setInterval(pollState, 1000);
+loadRemoteStatus();
+loadLiveRlStatus();
+setInterval(() => { if (!authLocked) pollState(); }, 1000);
+setInterval(() => { if (!authLocked) loadLiveRlStatus(); }, 5000);
+
+// ---- Remote SakuraFrp & Auth Lock handlers ----
+let remoteLoaded = false;
+
+function buildInviteText() {
+  const g = ($('rem-game-addr') && $('rem-game-addr').value.trim()) || '';
+  const w = ($('rem-webui-addr') && $('rem-webui-addr').value.trim()) || '';
+  const p = ($('rem-room-pass') && $('rem-room-pass').value) || '';
+  if (!g) return '填写游戏房公网地址后，可一键复制给好友或手机 MDPro3 使用。';
+  let txt = `【ygo-duel-ai 远程约战邀请】\nMDPro3 直连地址: ${g}`;
+  if (p) txt += `\n房间密码: ${p}`;
+  if (w) txt += `\n手机控 AI 面板: http://${w.replace(/^https?:\/\//i, '')}`;
+  txt += `\n提示: 进房后等待 AI 准备或由房主开局即可！`;
+  return txt;
+}
+
+function updateInvitePreview() {
+  const el = $('rem-invite-preview');
+  if (el) el.textContent = buildInviteText();
+}
+
+function updateAuthUI(enabled) {
+  const b = $('rem-auth-badge');
+  const h = $('auth-status-hint');
+  if (b) {
+    b.textContent = enabled ? '口令保护已开启' : '口令未开启';
+    b.className = 'badge ' + (enabled ? 'ok' : 'warn');
+  }
+  if (h) {
+    h.textContent = enabled
+      ? '已启用 HMAC 签名 Cookie 鉴权（公网穿透可放心使用）。'
+      : '当前未设置口令（开启樱花 Frp 控制台隧道前务必先设置）。';
+  }
+  const logoutBtn = $('btn-auth-logout');
+  if (logoutBtn) logoutBtn.disabled = !enabled;
+}
+
+async function loadRemoteStatus() {
+  try {
+    const { status, data } = await api('/api/remote/status');
+    if (status === 401 || !data || !data.ok) return;
+    const sb = $('rem-sakura-badge');
+    if (sb) {
+      sb.textContent = data.sakura_running ? '樱花 Frp 运行中' : '未检测到樱花 Frp';
+      sb.className = 'badge ' + (data.sakura_running ? 'ok' : 'warn');
+    }
+    const lb = $('rem-local-badge');
+    if (lb) {
+      lb.textContent = data.local_game_alive
+        ? `本地房 :${data.local_game_port} 已开`
+        : `本地房 :${data.local_game_port} 未开`;
+      lb.className = 'badge ' + (data.local_game_alive ? 'ok' : 'info');
+    }
+    updateAuthUI(!!data.auth_enabled);
+    updateRoomUI(data);
+    if (!remoteLoaded) {
+      if ($('rem-game-addr')) $('rem-game-addr').value = data.remote_game_addr || '';
+      if ($('rem-webui-addr')) $('rem-webui-addr').value = data.remote_webui_addr || '';
+      if ($('rem-room-pass')) $('rem-room-pass').value = data.room_pass || '';
+      remoteLoaded = true;
+    }
+    updateInvitePreview();
+  } catch (e) {}
+}
+
+function updateRoomUI(data) {
+  const rb = $('room-state-badge');
+  const ri = $('room-detail-info');
+  const chk = $('chk-room-autostart');
+  const curPass = ($('rem-room-pass') && $('rem-room-pass').value.trim()) || data.room_pass || '';
+  const upPass = curPass.toUpperCase();
+  const activeMode = upPass.startsWith('M#') ? 'match' : (upPass.startsWith('T#') ? 'tag' : (upPass.startsWith('S#') ? 'single' : (data.headless_room_mode || 'single')));
+  if (rb) {
+    if (data.headless_room_running) {
+      rb.textContent = `多房间服务运行中`;
+      rb.className = 'badge ok';
+    } else if (data.local_game_alive) {
+      rb.textContent = `外部房已占用 :${data.local_game_port}`;
+      rb.className = 'badge info';
+    } else {
+      rb.textContent = '已停止';
+      rb.className = 'badge warn';
+    }
+  }
+  if (ri) {
+    ri.textContent = data.headless_room_running
+      ? `127.0.0.1:${data.local_game_port} · S#单局 / M#BO3 / T#双打 · 真人满员 AI 自动让位 · PID=${data.headless_room_pid || '-'}`
+      : (data.local_game_alive ? `检测到外部程序正在监听 :${data.local_game_port}` : '点击「启动 / 重启服务」即可随时开服');
+  }
+  if (chk) chk.checked = data.headless_room_enabled !== false;
+  document.querySelectorAll('#seg-room-mode .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.roomMode === activeMode);
+  });
+}
+
+async function sendRoomAction(payload, okMsg) {
+  const { status, data } = await api('/api/remote/room', 'POST', payload);
+  if (status === 200 && data && data.ok) {
+    toast(data.message || okMsg);
+    loadRemoteStatus();
+    pollState();
+  } else {
+    toast((data && data.error) || '房间操作失败', true);
+  }
+}
+
+document.querySelectorAll('#seg-room-mode .seg-btn').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    const m = btn.dataset.roomMode;
+    const pfx = btn.dataset.roomPrefix || 'S#';
+    const cur = ($('rem-room-pass') && $('rem-room-pass').value.trim()) || '';
+    const suffix = cur.includes('#') ? cur.split('#').slice(1).join('#') : cur;
+    const nextPass = pfx + suffix;
+    if ($('rem-room-pass')) $('rem-room-pass').value = nextPass;
+    if ($('cfg-pass')) $('cfg-pass').value = nextPass;
+    await api('/api/config', 'POST', { room_pass: nextPass });
+    updateInvitePreview();
+    sendRoomAction({ action: 'start', mode: m, enabled: true }, `已切 AI 房间代码为 ${nextPass}`);
+  });
+});
+
+if ($('btn-room-start')) {
+  $('btn-room-start').onclick = () => sendRoomAction({ action: 'restart', enabled: true }, '内置无头房间已启动/重启');
+}
+if ($('btn-room-stop')) {
+  $('btn-room-stop').onclick = () => sendRoomAction({ action: 'stop' }, '内置无头房间已停止');
+}
+if ($('chk-room-autostart')) {
+  $('chk-room-autostart').onchange = e => sendRoomAction({ enabled: e.target.checked }, e.target.checked ? '已开启随控制台自动开房' : '已关闭自动开房');
+}
+
+['rem-game-addr', 'rem-webui-addr', 'rem-room-pass'].forEach(id => {
+  if ($(id)) $(id).addEventListener('input', updateInvitePreview);
+});
+
+if ($('btn-rem-save')) {
+  $('btn-rem-save').onclick = async () => {
+    const body = {
+      remote_game_addr: $('rem-game-addr').value.trim(),
+      remote_webui_addr: $('rem-webui-addr').value.trim(),
+      room_pass: $('rem-room-pass').value,
+    };
+    const { data } = await api('/api/config', 'POST', body);
+    if (data.ok) {
+      if ($('cfg-pass')) $('cfg-pass').value = body.room_pass;
+      updateInvitePreview();
+      toast('远程联机配置已保存');
+      pollState();
+    } else {
+      toast(data.error || '保存失败', true);
+    }
+  };
+}
+
+if ($('btn-rem-probe')) {
+  $('btn-rem-probe').onclick = async () => {
+    const addr = $('rem-game-addr').value.trim();
+    if (!addr) { toast('请先填写游戏房公网地址', true); return; }
+    $('rem-probe-res').textContent = '探测中...';
+    const { data } = await api('/api/remote/probe', 'POST', { addr });
+    if (data.ok && data.reachable) {
+      $('rem-probe-res').textContent = `✅ 连通 (${data.rtt_ms}ms)`;
+      toast(`隧道连通: ${data.host}:${data.port} (${data.rtt_ms}ms)`);
+    } else {
+      $('rem-probe-res').textContent = `❌ 不可达`;
+      toast(data.error || '隧道未连通（请确认隧道和游戏房已开启）', true);
+    }
+  };
+}
+
+if ($('btn-rem-invite')) {
+  $('btn-rem-invite').onclick = async () => {
+    const txt = buildInviteText();
+    try {
+      await navigator.clipboard.writeText(txt);
+      toast('已复制远程约战邀请卡片');
+    } catch {
+      toast('复制失败，请手动选中下方文本复制', true);
+    }
+  };
+}
+
+if ($('btn-auth-gen')) {
+  $('btn-auth-gen').onclick = () => {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    let out = '';
+    const arr = new Uint32Array(12);
+    crypto.getRandomValues(arr);
+    for (let i = 0; i < arr.length; i++) out += chars[arr[i] % chars.length];
+    $('auth-token-input').value = out;
+    toast('已生成 12 位强口令，记得点击「启用 / 更新口令」');
+  };
+}
+
+if ($('btn-auth-enable')) {
+  $('btn-auth-enable').onclick = async () => {
+    const tok = $('auth-token-input').value.trim();
+    if (tok.length < 4) { toast('口令长度至少需要 4 位', true); return; }
+    const { data } = await api('/api/auth/set-token', 'POST', { token: tok });
+    if (data.ok) {
+      updateAuthUI(true);
+      toast('已启用访问口令保护（当前浏览器已自动保持登录）');
+    } else {
+      toast(data.error || '设置失败', true);
+    }
+  };
+}
+
+if ($('btn-auth-disable')) {
+  $('btn-auth-disable').onclick = async () => {
+    const { data } = await api('/api/auth/set-token', 'POST', { token: '' });
+    if (data.ok) {
+      updateAuthUI(false);
+      $('auth-token-input').value = '';
+      toast('已关闭访问口令保护');
+    } else {
+      toast(data.error || '操作失败', true);
+    }
+  };
+}
+
+if ($('btn-auth-logout')) {
+  $('btn-auth-logout').onclick = async () => {
+    await api('/api/auth/logout', 'POST', {});
+    setAuthLocked(true);
+    toast('已退出登录');
+  };
+}
+
+async function doLogin() {
+  const tok = $('login-token-input').value;
+  $('login-err').textContent = '';
+  const { status, data } = await api('/api/auth/login', 'POST', { token: tok });
+  if (status === 200 && data.ok) {
+    $('login-token-input').value = '';
+    setAuthLocked(false);
+    toast('解锁成功');
+    pollState();
+    loadAssets();
+    loadMcp();
+    loadRemoteStatus();
+  } else {
+    $('login-err').textContent = data.error || '口令错误';
+  }
+}
+
+if ($('btn-login-submit')) $('btn-login-submit').onclick = doLogin;
+if ($('login-token-input')) {
+  $('login-token-input').addEventListener('keydown', e => {
+    if (e.key === 'Enter') doLogin();
+  });
+}
 </script>
 </body>
 </html>
@@ -1521,12 +3682,14 @@ def make_handler(state: WebUIState):
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
+        def _send_json(self, code: int, obj: Dict[str, Any], extra_headers: Optional[List[Tuple[str, str]]] = None) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in (extra_headers or []):
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -1557,18 +3720,46 @@ def make_handler(state: WebUIState):
                 return None, "JSON body must be an object"
             return obj, None
 
+        def _require_auth(self) -> bool:
+            if state.verify_request_auth(self.headers):
+                return True
+            self._send_json(401, {"ok": False, "error": "Unauthorized", "auth_required": True})
+            return False
+
         def do_GET(self) -> None:
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 self._send_html(INDEX_HTML)
+            elif path == "/api/auth/status":
+                self._send_json(200, {
+                    "ok": True,
+                    "auth_enabled": state.is_auth_enabled(),
+                    "authenticated": state.verify_request_auth(self.headers),
+                })
             elif path == "/api/state":
+                if not self._require_auth():
+                    return
                 self._send_json(200, state.get_state_snapshot())
             elif path == "/api/assets":
+                if not self._require_auth():
+                    return
                 self._send_json(200, state.get_assets_snapshot())
             elif path == "/api/replays":
+                if not self._require_auth():
+                    return
                 self._send_json(200, state.get_replays_snapshot())
             elif path == "/api/mcp-config":
+                if not self._require_auth():
+                    return
                 self._send_json(200, state.get_mcp_config_snapshot())
+            elif path == "/api/remote/status":
+                if not self._require_auth():
+                    return
+                self._send_json(200, state.get_remote_status())
+            elif path == "/api/live-rl/status":
+                if not self._require_auth():
+                    return
+                self._send_json(200, state.get_live_rl_status())
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -1578,7 +3769,49 @@ def make_handler(state: WebUIState):
             if err is not None or body is None:
                 self._send_json(400, {"ok": False, "error": err or "Bad request"})
                 return
-            if path == "/api/config":
+            if path == "/api/auth/login":
+                client_key = str(self.client_address[0]) if self.client_address else "local"
+                allowed, retry_s = state.check_login_rate_limit(client_key)
+                if not allowed:
+                    self._send_json(429, {"ok": False, "error": f"失败次数过多，请在 {retry_s:.0f}s 后重试"})
+                    return
+                tok = str(body.get("token", "") or "")
+                if state.verify_token_value(tok):
+                    state.record_login_result(client_key, True)
+                    self._send_json(
+                        200,
+                        {"ok": True, "auth_enabled": state.is_auth_enabled()},
+                        extra_headers=[("Set-Cookie", state.make_auth_cookie_header(clear=False))],
+                    )
+                else:
+                    state.record_login_result(client_key, False)
+                    self._send_json(401, {"ok": False, "error": "口令错误"})
+                return
+            if path == "/api/auth/logout":
+                self._send_json(
+                    200,
+                    {"ok": True},
+                    extra_headers=[("Set-Cookie", state.make_auth_cookie_header(clear=True))],
+                )
+                return
+
+            if not self._require_auth():
+                return
+
+            if path == "/api/auth/set-token":
+                res = state.set_remote_token(str(body.get("token", "") or ""))
+                if not res.get("ok"):
+                    self._send_json(400, res)
+                    return
+                hdr = state.make_auth_cookie_header(clear=not bool(res.get("auth_enabled")))
+                self._send_json(200, res, extra_headers=[("Set-Cookie", hdr)])
+            elif path == "/api/remote/probe":
+                res = state.probe_remote_addr(str(body.get("addr", "") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/remote/room":
+                res = state.manage_headless_room(body)
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/config":
                 res = state.update_config(body)
                 self._send_json(200 if res.get("ok") else 400, res)
             elif path == "/api/expansions/reload":
@@ -1599,21 +3832,31 @@ def make_handler(state: WebUIState):
             elif path == "/api/replays/review":
                 code, res = state.review_replay(body)
                 self._send_json(code, res)
+            elif path == "/api/live-rl/start":
+                res = state.start_live_rl_loop(body)
+                self._send_json(200 if res.get("ok") else 400, res)
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
     return YgoWebHandler
 
 
-def _http_req(url: str, method: str = "GET", body: Optional[Dict[str, Any]] = None) -> Tuple[int, str]:
+def _http_req(
+    url: str,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, str, Any]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req_hdrs = dict(headers or {})
+    if data is not None:
+        req_hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_hdrs, method=method)
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return int(resp.status), resp.read().decode("utf-8")
+            return int(resp.status), resp.read().decode("utf-8"), resp.headers
     except urllib.error.HTTPError as e:
-        return int(e.code), e.read().decode("utf-8", errors="ignore")
+        return int(e.code), e.read().decode("utf-8", errors="ignore"), e.headers
 
 
 def run_self_test() -> int:
@@ -1643,6 +3886,7 @@ def run_self_test() -> int:
             expansion_dirs=[empty_exp],
             expansion_cache_dir=exp_cache,
             config_path=legacy_cfg,
+            auto_start_headless_room=False,
         )
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
         port = int(srv.server_address[1])
@@ -1651,29 +3895,30 @@ def run_self_test() -> int:
         t.start()
         try:
             # 1) GET /
-            c, html = _http_req(f"{base}/")
-            assert c == 200 and "ygo-duel-ai 控制台" in html, c
+            c, html, _ = _http_req(f"{base}/")
+            assert c == 200 and "ygo-duel-ai 控制台" in html and "tab-remote" in html, c
 
             # 2) GET /api/state (including persona & Chinese label + legacy fallback)
-            c, raw = _http_req(f"{base}/api/state")
+            c, raw, _ = _http_req(f"{base}/api/state")
             assert c == 200
             st = json.loads(raw)
             assert st["ok"] is True and "config" in st and "expansions" in st
+            assert "remote_access_token" not in st["config"] and st["auth_enabled"] is False
             assert st["persona"] == "normal" and st["persona_label"] == ygo_tui.PERSONA_LABELS["normal"], st
             assert len(st.get("persona_options", [])) == 5, st
 
             # 2b) POST /api/config persona switching & invalid persona rejection
-            c, raw = _http_req(f"{base}/api/config", method="POST", body={"persona": "serious"})
+            c, raw, _ = _http_req(f"{base}/api/config", method="POST", body={"persona": "serious"})
             assert c == 200, (c, raw)
             upd = json.loads(raw)
             assert upd["ok"] is True and upd["persona"] == "serious" and upd["persona_label"] == ygo_tui.PERSONA_LABELS["serious"]
-            c, raw = _http_req(f"{base}/api/state")
+            c, raw, _ = _http_req(f"{base}/api/state")
             assert c == 200 and json.loads(raw)["persona"] == "serious"
-            c, raw = _http_req(f"{base}/api/config", method="POST", body={"persona": "invalid_tier"})
+            c, raw, _ = _http_req(f"{base}/api/config", method="POST", body={"persona": "invalid_tier"})
             assert c == 400, (c, raw)
 
             # 3) GET /api/assets
-            c, raw = _http_req(f"{base}/api/assets")
+            c, raw, _ = _http_req(f"{base}/api/assets")
             assert c == 200
             assets = json.loads(raw)
             assert assets["ok"] is True and len(assets["models"]) >= 1
@@ -1684,34 +3929,67 @@ def run_self_test() -> int:
             assert fk_p0 is not None and fk_p0["ok_all"] is True, fk_p0
 
             # 4) GET /api/replays
-            c, raw = _http_req(f"{base}/api/replays")
+            c, raw, _ = _http_req(f"{base}/api/replays")
             assert c == 200 and json.loads(raw)["ok"] is True
 
             # 5) GET /api/mcp-config
-            c, raw = _http_req(f"{base}/api/mcp-config")
+            c, raw, _ = _http_req(f"{base}/api/mcp-config")
             assert c == 200
             mcp = json.loads(raw)
             assert mcp["ok"] is True and "ygo-duel-ai" in mcp["snippet_json"]
 
             # 6) POST /api/expansions/reload
-            c, raw = _http_req(f"{base}/api/expansions/reload", method="POST", body={})
+            c, raw, _ = _http_req(f"{base}/api/expansions/reload", method="POST", body={})
             assert c == 200 and json.loads(raw)["ok"] is True
 
             # 7) POST /api/replays/review (valid mock .advice.jsonl)
-            c, raw = _http_req(f"{base}/api/replays/review", method="POST", body={"advice_jsonl": str(advice_path)})
+            c, raw, _ = _http_req(f"{base}/api/replays/review", method="POST", body={"advice_jsonl": str(advice_path)})
             assert c == 200, (c, raw)
             rev = json.loads(raw)
             assert rev["ok"] is True and len(rev["review"]["turning_points"]) >= 1, rev
 
             # 8) POST /api/replays/review (.yrp3d friendly hint, not 500)
-            c, raw = _http_req(f"{base}/api/replays/review", method="POST", body={"replay_yrp": str(yrp3d_path)})
+            c, raw, _ = _http_req(f"{base}/api/replays/review", method="POST", body={"replay_yrp": str(yrp3d_path)})
             assert c == 200 and json.loads(raw).get("is_yrp3d") is True, (c, raw)
 
             # 9) Security: path traversal rejected with HTTP 400
-            c, raw = _http_req(f"{base}/api/replays/review", method="POST", body={"advice_jsonl": r"..\..\Windows\System32\cmd.exe"})
+            c, raw, _ = _http_req(f"{base}/api/replays/review", method="POST", body={"advice_jsonl": r"..\..\Windows\System32\cmd.exe"})
             assert c == 400, (c, raw)
-            c, raw = _http_req(f"{base}/api/bridge/command", method="POST", body={"cmd": "swap_deck", "deck": r"..\..\secret.ydk"})
+            c, raw, _ = _http_req(f"{base}/api/bridge/command", method="POST", body={"cmd": "swap_deck", "deck": r"..\..\secret.ydk"})
             assert c == 400, (c, raw)
+
+            # 10) Remote status & loopback TCP RTT probe
+            c, raw, _ = _http_req(f"{base}/api/remote/status")
+            assert c == 200 and json.loads(raw)["ok"] is True, (c, raw)
+            c, raw, _ = _http_req(f"{base}/api/remote/probe", method="POST", body={"addr": f"127.0.0.1:{port}"})
+            pr = json.loads(raw)
+            assert c == 200 and pr["reachable"] is True and pr["rtt_ms"] >= 0, (c, raw)
+
+            # 11) Remote access token lock (must NOT exempt 127.0.0.1)
+            c, raw, hdrs = _http_req(f"{base}/api/auth/set-token", method="POST", body={"token": "TestPass99"})
+            assert c == 200 and json.loads(raw)["auth_enabled"] is True, (c, raw)
+            # Without cookie -> 401
+            c, raw, _ = _http_req(f"{base}/api/state")
+            assert c == 401, (c, raw)
+            # Wrong password -> 401
+            c, raw, _ = _http_req(f"{base}/api/auth/login", method="POST", body={"token": "wrong"})
+            assert c == 401, (c, raw)
+            # Correct password -> 200 + Set-Cookie
+            c, raw, hdrs = _http_req(f"{base}/api/auth/login", method="POST", body={"token": "TestPass99"})
+            assert c == 200, (c, raw)
+            set_cookie = str(hdrs.get("Set-Cookie", "")).split(";", 1)[0]
+            assert AUTH_COOKIE_NAME in set_cookie, set_cookie
+            # With cookie -> 200 and token NEVER leaked in config
+            c, raw, _ = _http_req(f"{base}/api/state", headers={"Cookie": set_cookie})
+            assert c == 200
+            st_auth = json.loads(raw)
+            assert st_auth["auth_enabled"] is True and "remote_access_token" not in st_auth["config"]
+            assert "TestPass99" not in raw
+            # Clear token -> unauthenticated 200 again
+            c, raw, _ = _http_req(f"{base}/api/auth/set-token", method="POST", body={"token": ""}, headers={"Cookie": set_cookie})
+            assert c == 200 and json.loads(raw)["auth_enabled"] is False
+            c, raw, _ = _http_req(f"{base}/api/state")
+            assert c == 200
         finally:
             srv.shutdown()
             srv.server_close()
@@ -1727,6 +4005,7 @@ def run_self_test() -> int:
         "expansions_reload": "PASS",
         "replay_review_and_yrp3d": "PASS",
         "whitelist_security_400": "PASS",
+        "remote_probe_and_auth_lock": "PASS",
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -1735,13 +4014,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="ygo-duel-ai local zero-dependency WebUI console.")
     parser.add_argument("--port", type=int, default=DEFAULT_WEBUI_PORT)
     parser.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
+    parser.add_argument("--token", type=str, default=os.environ.get("YGO_WEBUI_TOKEN", ""), help="Optional remote access password")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     if args.self_test:
         return run_self_test()
 
-    state = WebUIState()
+    state = WebUIState(initial_token=args.token)
     state.start_background()
     server = ThreadingHTTPServer(("127.0.0.1", int(args.port)), make_handler(state))
     url = f"http://127.0.0.1:{int(server.server_address[1])}/"

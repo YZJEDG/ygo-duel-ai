@@ -68,6 +68,7 @@ class YgoDataset(Dataset):
         indices: np.ndarray,
         histories_flat: np.ndarray | None = None,
         history_offsets: np.ndarray | None = None,
+        is_human: np.ndarray | None = None,
     ) -> None:
         self.globals_arr = globals_arr
         self.entities_flat = entities_flat
@@ -88,6 +89,11 @@ class YgoDataset(Dataset):
         self.z_arr = z_arr
         self.match_ids = match_ids
         self.indices = indices
+        self.is_human = (
+            np.asarray(is_human, dtype=bool)
+            if is_human is not None
+            else np.zeros((int(z_arr.shape[0]),), dtype=bool)
+        )
 
     def __len__(self) -> int:
         return int(self.indices.shape[0])
@@ -107,6 +113,7 @@ class YgoDataset(Dataset):
             "history": self.histories_flat[h0:h1],
             "action_idx": int(self.action_idx[idx]),
             "z": float(self.z_arr[idx]),
+            "is_human": bool(self.is_human[idx]),
         }
 
 
@@ -127,6 +134,7 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
     targets_a = np.zeros((bsz,), dtype=np.int64)
     targets_z = np.zeros((bsz,), dtype=np.float32)
     action_counts = np.zeros((bsz,), dtype=np.int64)
+    is_human_t = np.zeros((bsz,), dtype=bool)
 
     for i, s in enumerate(batch):
         globals_t[i] = s["global"]
@@ -149,6 +157,7 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
         targets_a[i] = int(s["action_idx"])
         targets_z[i] = float(s["z"])
         action_counts[i] = na
+        is_human_t[i] = bool(s.get("is_human", False))
 
     return {
         "global": torch.from_numpy(globals_t),
@@ -161,6 +170,7 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
         "target_action": torch.from_numpy(targets_a),
         "target_z": torch.from_numpy(targets_z),
         "action_counts": torch.from_numpy(action_counts),
+        "is_human": torch.from_numpy(is_human_t),
     }
 
 
@@ -743,6 +753,169 @@ def split_indices_by_match(match_ids: np.ndarray, val_ratio: float, seed: int) -
     return train_idx, val_idx
 
 
+def parse_awr_clip(raw: str) -> Tuple[float, float]:
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid --human-awr-clip '{raw}', expected 'min,max' e.g. '0.05,4.0'")
+    lo, hi = float(parts[0]), float(parts[1])
+    if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo <= hi):
+        raise ValueError(f"Invalid --human-awr-clip bounds ({lo}, {hi})")
+    return lo, hi
+
+
+def select_human_sample_indices(
+    n_selfplay: int,
+    n_human_total: int,
+    mix_ratio: float,
+    max_repeats: int,
+    seed: int = 20261240,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Dual-cap human sample selection preventing small-sample overfitting:
+    N_human_used = min(floor(N_selfplay * r / (1 - r)), N_human_total * max_repeats).
+    Each human sample appears at most max_repeats times."""
+    r = float(mix_ratio)
+    mr = max(0, int(max_repeats))
+    if n_selfplay <= 0 or n_human_total <= 0 or r <= 0.0 or mr <= 0:
+        return np.zeros((0,), dtype=np.int64), {
+            "n_selfplay": int(n_selfplay),
+            "n_human_total": int(n_human_total),
+            "cap_ratio": 0,
+            "cap_repeat": int(n_human_total * mr),
+            "n_human_used": 0,
+            "effective_ratio": 0.0,
+            "max_sample_repeats": 0,
+        }
+    if r >= 1.0:
+        raise ValueError("--human-mix-ratio must be in [0.0, 1.0)")
+    cap_ratio = int(math.floor(n_selfplay * (r / (1.0 - r))))
+    cap_repeat = int(n_human_total * mr)
+    n_used = min(cap_ratio, cap_repeat)
+    if n_used <= 0:
+        return np.zeros((0,), dtype=np.int64), {
+            "n_selfplay": int(n_selfplay),
+            "n_human_total": int(n_human_total),
+            "cap_ratio": cap_ratio,
+            "cap_repeat": cap_repeat,
+            "n_human_used": 0,
+            "effective_ratio": 0.0,
+            "max_sample_repeats": 0,
+        }
+    rng = np.random.default_rng(seed)
+    full_reps, rem = divmod(n_used, n_human_total)
+    parts: List[np.ndarray] = [np.arange(n_human_total, dtype=np.int64) for _ in range(full_reps)]
+    if rem > 0:
+        parts.append(rng.choice(n_human_total, size=rem, replace=False).astype(np.int64))
+    sel = np.concatenate(parts, axis=0)
+    eff_max_rep = full_reps + (1 if rem > 0 else 0)
+    return sel, {
+        "n_selfplay": int(n_selfplay),
+        "n_human_total": int(n_human_total),
+        "cap_ratio": cap_ratio,
+        "cap_repeat": cap_repeat,
+        "n_human_used": int(sel.shape[0]),
+        "effective_ratio": round(float(sel.shape[0]) / float(n_selfplay + sel.shape[0]), 6),
+        "max_sample_repeats": int(eff_max_rep),
+    }
+
+
+def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
+    idx_arr = np.asarray(indices, dtype=np.int64)
+    n = int(idx_arr.shape[0])
+    g_dim = int(csr["globals"].shape[1])
+    if n == 0:
+        return {
+            "globals": np.zeros((0, g_dim), dtype=np.float32),
+            "entities": np.zeros((0, ENTITY_DIM), dtype=np.float32),
+            "entity_offsets": np.zeros((1,), dtype=np.int64),
+            "actions": np.zeros((0, ACTION_DIM), dtype=np.float32),
+            "action_offsets": np.zeros((1,), dtype=np.int64),
+            "histories": np.zeros((0, HISTORY_DIM), dtype=np.float32),
+            "history_offsets": np.zeros((1,), dtype=np.int64),
+            "action_idx": np.zeros((0,), dtype=np.int64),
+            "z": np.zeros((0,), dtype=np.float32),
+            "match_id": np.zeros((0,), dtype=np.uint64),
+        }
+    eo = csr["entity_offsets"]
+    ao = csr["action_offsets"]
+    ho = csr["history_offsets"]
+    e_flat = csr["entities"]
+    a_flat = csr["actions"]
+    h_flat = csr["histories"]
+
+    g_out = np.asarray(csr["globals"][idx_arr], dtype=np.float32)
+    e_parts: List[np.ndarray] = []
+    a_parts: List[np.ndarray] = []
+    h_parts: List[np.ndarray] = []
+    e_off = np.empty((n + 1,), dtype=np.int64)
+    a_off = np.empty((n + 1,), dtype=np.int64)
+    h_off = np.empty((n + 1,), dtype=np.int64)
+    e_off[0] = 0
+    a_off[0] = 0
+    h_off[0] = 0
+    for i, k_raw in enumerate(idx_arr):
+        k = int(k_raw)
+        e0, e1 = int(eo[k]), int(eo[k + 1])
+        a0, a1 = int(ao[k]), int(ao[k + 1])
+        h0, h1 = int(ho[k]), int(ho[k + 1])
+        if e1 > e0:
+            e_parts.append(e_flat[e0:e1])
+        if a1 > a0:
+            a_parts.append(a_flat[a0:a1])
+        if h1 > h0:
+            h_parts.append(h_flat[h0:h1])
+        e_off[i + 1] = e_off[i] + (e1 - e0)
+        a_off[i + 1] = a_off[i] + (a1 - a0)
+        h_off[i + 1] = h_off[i] + (h1 - h0)
+
+    return {
+        "globals": g_out,
+        "entities": np.concatenate(e_parts, axis=0).astype(np.float32) if e_parts else np.zeros((0, ENTITY_DIM), dtype=np.float32),
+        "entity_offsets": e_off,
+        "actions": np.concatenate(a_parts, axis=0).astype(np.float32) if a_parts else np.zeros((0, ACTION_DIM), dtype=np.float32),
+        "action_offsets": a_off,
+        "histories": np.concatenate(h_parts, axis=0).astype(np.float32) if h_parts else np.zeros((0, HISTORY_DIM), dtype=np.float32),
+        "history_offsets": h_off,
+        "action_idx": np.asarray(csr["action_idx"][idx_arr], dtype=np.int64),
+        "z": np.asarray(csr["z"][idx_arr], dtype=np.float32),
+        "match_id": np.asarray(csr["match_id"][idx_arr], dtype=np.uint64),
+    }
+
+
+def _merge_train_csr_with_human(
+    sp_csr: dict,
+    sp_train_idx: np.ndarray,
+    human_csr: dict,
+    human_sel_idx: np.ndarray,
+) -> Tuple[dict, np.ndarray, np.ndarray]:
+    sp_sub = _gather_csr_by_indices(sp_csr, sp_train_idx)
+    hu_sub = _gather_csr_by_indices(human_csr, human_sel_idx)
+
+    e_base = int(sp_sub["entities"].shape[0])
+    a_base = int(sp_sub["actions"].shape[0])
+    h_base = int(sp_sub["histories"].shape[0])
+    sp_n = int(sp_sub["z"].shape[0])
+    hu_n = int(hu_sub["z"].shape[0])
+    mid_offset = np.uint64(int(np.max(sp_sub["match_id"])) + 1) if sp_n > 0 else np.uint64(1)
+
+    merged = {
+        "globals": np.concatenate([sp_sub["globals"], hu_sub["globals"]], axis=0),
+        "entities": np.concatenate([sp_sub["entities"], hu_sub["entities"]], axis=0),
+        "entity_offsets": np.concatenate([sp_sub["entity_offsets"], hu_sub["entity_offsets"][1:] + e_base], axis=0),
+        "actions": np.concatenate([sp_sub["actions"], hu_sub["actions"]], axis=0),
+        "action_offsets": np.concatenate([sp_sub["action_offsets"], hu_sub["action_offsets"][1:] + a_base], axis=0),
+        "histories": np.concatenate([sp_sub["histories"], hu_sub["histories"]], axis=0),
+        "history_offsets": np.concatenate([sp_sub["history_offsets"], hu_sub["history_offsets"][1:] + h_base], axis=0),
+        "action_idx": np.concatenate([sp_sub["action_idx"], hu_sub["action_idx"]], axis=0),
+        "z": np.concatenate([sp_sub["z"], hu_sub["z"]], axis=0),
+        "match_id": np.concatenate([sp_sub["match_id"], hu_sub["match_id"] + mid_offset], axis=0),
+    }
+    is_human = np.zeros((sp_n + hu_n,), dtype=bool)
+    if hu_n > 0:
+        is_human[sp_n:] = True
+    train_indices = np.arange(sp_n + hu_n, dtype=np.int64)
+    return merged, train_indices, is_human
+
+
 def compute_losses(
     logits: torch.Tensor,
     value: torch.Tensor,
@@ -751,19 +924,40 @@ def compute_losses(
     action_counts: torch.Tensor,
     weight_mode: str = "uniform",
     adv_beta: float = 0.8,
+    is_human: torch.Tensor | None = None,
+    human_awr_beta: float = 0.5,
+    human_awr_clip: Tuple[float, float] = (0.05, 4.0),
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     multi_mask = action_counts > 1
     if multi_mask.any():
         ce = F.cross_entropy(logits[multi_mask], target_action[multi_mask], reduction="none")
+        tz_m = target_z[multi_mask]
+        v_det = value[multi_mask].detach()
         if weight_mode == "outcome":
-            w = torch.clamp(1.0 + 0.6 * target_z[multi_mask], 0.2, 1.6)
-            policy_loss = (ce * w).mean()
+            w_sp = torch.clamp(1.0 + 0.6 * tz_m, 0.2, 1.6)
         elif weight_mode == "advantage":
-            adv = target_z[multi_mask] - value[multi_mask].detach()
-            w = torch.clamp(torch.exp(adv_beta * adv), 0.25, 3.0)
-            policy_loss = (ce * w).mean()
+            adv_sp = tz_m - v_det
+            w_sp = torch.clamp(torch.exp(adv_beta * adv_sp), 0.25, 3.0)
         else:
+            w_sp = torch.ones_like(ce)
+
+        if is_human is not None:
+            hm = is_human[multi_mask].to(dtype=torch.bool, device=ce.device)
+            if hm.any():
+                adv_h = tz_m - v_det
+                beta_safe = max(1e-4, float(human_awr_beta))
+                w_lo, w_hi = float(human_awr_clip[0]), float(human_awr_clip[1])
+                w_h = torch.clamp(torch.exp(adv_h / beta_safe), w_lo, w_hi)
+                w = torch.where(hm, w_h, w_sp)
+            else:
+                w = w_sp
+        else:
+            w = w_sp
+
+        if weight_mode == "uniform" and (is_human is None or not is_human[multi_mask].any()):
             policy_loss = ce.mean()
+        else:
+            policy_loss = (ce * w).mean()
     else:
         policy_loss = logits.new_tensor(0.0)
     value_loss = F.mse_loss(value, target_z)
@@ -1317,9 +1511,22 @@ def main() -> int:
     parser.add_argument("--onnx-rtol", type=float, default=1e-3, help="Max allowed rel error (rtol) for ONNX policy logits")
     parser.add_argument("--max-minutes", type=float, default=15.0)
     parser.add_argument("--seed", type=int, default=20261240)
+    parser.add_argument("--human-shards-dir", type=str, default="", help="Optional dir of human replay .csr.npz shards for AWR mixing")
+    parser.add_argument("--human-mix-ratio", type=float, default=0.15, help="Target human sample ratio in training set")
+    parser.add_argument("--human-max-repeats", type=int, default=3, help="Max repeats per human sample per iteration")
+    parser.add_argument("--human-awr-beta", type=float, default=0.5, help="AWR temperature beta for human policy loss")
+    parser.add_argument("--human-awr-clip", type=str, default="0.05,4.0", help="AWR weight clip bounds 'min,max'")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()
+
+    human_awr_clip = parse_awr_clip(args.human_awr_clip)
+    if not (0.0 <= args.human_mix_ratio < 1.0):
+        parser.error("--human-mix-ratio must be in [0.0, 1.0).")
+    if args.human_max_repeats < 0:
+        parser.error("--human-max-repeats must be >= 0.")
+    if args.human_awr_beta <= 0.0:
+        parser.error("--human-awr-beta must be > 0.")
 
     if not args.dataset and not args.csr_shards:
         parser.error("Either --dataset or --csr-shards must be provided.")
@@ -1421,18 +1628,59 @@ def main() -> int:
                 },
             )
     train_idx, val_idx = split_indices_by_match(csr["match_id"], args.val_ratio, args.seed)
+
+    # Optional M12 Live RL human shard mixing with strict dual-cap guard
+    human_mix_stats: Dict[str, Any] = {
+        "enabled": False,
+        "human_shards_dir": args.human_shards_dir,
+        "human_shards_count": 0,
+        "n_selfplay": int(train_idx.size),
+        "n_human_total": 0,
+        "n_human_used": 0,
+        "cap_ratio": 0,
+        "cap_repeat": 0,
+        "effective_ratio": 0.0,
+        "max_sample_repeats": 0,
+        "human_awr_beta": float(args.human_awr_beta),
+        "human_awr_clip": [float(human_awr_clip[0]), float(human_awr_clip[1])],
+    }
+    train_csr = csr
+    train_ds_indices = train_idx
+    train_is_human = np.zeros((int(csr["z"].shape[0]),), dtype=bool)
+    if args.human_shards_dir and args.human_mix_ratio > 0.0 and args.human_max_repeats > 0:
+        hdir = Path(args.human_shards_dir)
+        human_paths = sorted(hdir.glob("*.csr.npz")) if hdir.is_dir() else []
+        if human_paths:
+            h_csr, _ = _concat_csr_shards(human_paths, max_samples=0)
+            h_sel, h_sel_stats = select_human_sample_indices(
+                n_selfplay=int(train_idx.size),
+                n_human_total=int(h_csr["z"].shape[0]),
+                mix_ratio=args.human_mix_ratio,
+                max_repeats=args.human_max_repeats,
+                seed=args.seed + 7919,
+            )
+            human_mix_stats.update(h_sel_stats)
+            human_mix_stats["human_shards_count"] = len(human_paths)
+            if h_sel.size > 0:
+                train_csr, train_ds_indices, train_is_human = _merge_train_csr_with_human(
+                    csr, train_idx, h_csr, h_sel
+                )
+                human_mix_stats["enabled"] = True
+            print(f"[human-mix] {json.dumps(human_mix_stats, ensure_ascii=False)}", flush=True)
+
     load_s = time.monotonic() - t_load
     print(
         f"[dataset] {json.dumps(ds_stats, ensure_ascii=False)} "
-        f"train={train_idx.size} val={val_idx.size} load_s={load_s:.2f}s",
+        f"train={train_ds_indices.size} val={val_idx.size} load_s={load_s:.2f}s",
         flush=True,
     )
 
     train_ds = YgoDataset(
-        csr["globals"], csr["entities"], csr["entity_offsets"],
-        csr["actions"], csr["action_offsets"], csr["action_idx"],
-        csr["z"], csr["match_id"], train_idx,
-        csr["histories"], csr["history_offsets"],
+        train_csr["globals"], train_csr["entities"], train_csr["entity_offsets"],
+        train_csr["actions"], train_csr["action_offsets"], train_csr["action_idx"],
+        train_csr["z"], train_csr["match_id"], train_ds_indices,
+        train_csr["histories"], train_csr["history_offsets"],
+        is_human=train_is_human,
     )
     val_ds = YgoDataset(
         csr["globals"], csr["entities"], csr["entity_offsets"],
@@ -1527,6 +1775,7 @@ def main() -> int:
             ta = batch["target_action"].to(device, non_blocking=True)
             tz = batch["target_z"].to(device, non_blocking=True)
             ac = batch["action_counts"].to(device, non_blocking=True)
+            ih = batch["is_human"].to(device, non_blocking=True)
             if model.use_history:
                 h = batch["history"].to(device, non_blocking=True)
                 hm = batch["history_mask"].to(device, non_blocking=True)
@@ -1541,6 +1790,9 @@ def main() -> int:
                 total_l, pol_l, val_l = compute_losses(
                     logits.float(), value.float(), ta, tz, ac,
                     weight_mode=eff_mode, adv_beta=args.adv_beta,
+                    is_human=ih,
+                    human_awr_beta=args.human_awr_beta,
+                    human_awr_clip=human_awr_clip,
                 )
 
             # Single host-device sync to inspect all 3 scalar losses instead of 6 separate syncs
@@ -1648,8 +1900,9 @@ def main() -> int:
         "model_config": model_cfg,
         "param_count": param_count,
         "dataset": ds_stats,
-        "train_samples": int(train_idx.size),
+        "train_samples": int(train_ds_indices.size),
         "val_samples": int(val_idx.size),
+        "human_mix": human_mix_stats,
         "policy_weight_mode": args.policy_weight_mode,
         "adv_beta": args.adv_beta,
         "init_from": args.init_from,
