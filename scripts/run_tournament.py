@@ -318,6 +318,8 @@ def _run_bo3_match(
     stage: str,
     round_idx: int,
     match_label: str,
+    replay_dir: Optional[Path] = None,
+    max_turns: int = 0,
 ) -> dict:
     cmd = [
         harness,
@@ -331,6 +333,10 @@ def _run_bo3_match(
         "--p0-agent", a.agent,
         "--p1-agent", b.agent,
     ]
+    if max_turns > 0:
+        cmd.extend(["--max-turns", str(max_turns)])
+    if replay_dir is not None:
+        cmd.extend(["--dump-replay-dir", str(replay_dir)])
     if a.agent in ("onnx_pv", "neural_search"):
         cmd.extend(["--p0-onnx-model", a.model])
     if b.agent in ("onnx_pv", "neural_search"):
@@ -479,6 +485,12 @@ def _run_bo3_match(
         "b_game_wins": int(data.get("agent_b_wins", 0)),
         "game_draws": g_draws,
         "game_records": game_records,
+        "going_first_wins_a": int(data.get("going_first_wins_a", 0)),
+        "going_first_games_a": int(data.get("going_first_games_a", 0)),
+        "going_second_wins_a": int(data.get("going_second_wins_a", 0)),
+        "going_second_games_a": int(data.get("going_second_games_a", 0)),
+        "stall_timeout_count": int(data.get("stall_timeout_count", 0)),
+        "replay_files": [str(g.get("replay_file", "")) for g in game_records if g.get("replay_file")],
         "script_errors": script_err,
         "retry_count": retries,
         "fog_of_war_violations": fow,
@@ -720,6 +732,9 @@ def main() -> int:
     parser.add_argument("--top-cut", type=int, default=8, choices=[0, 2, 4, 8])
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=20261280)
+    parser.add_argument("--max-turns", type=int, default=0, help="Optional hard turn limit (0=harness default)")
+    parser.add_argument("--export-replays", action="store_true", default=True, help="Export Top-Cut .yrp3d replays")
+    parser.add_argument("--no-export-replays", action="store_false", dest="export_replays")
     parser.add_argument("--allow-anomalies", action="store_true")
     args = parser.parse_args()
 
@@ -782,6 +797,8 @@ def main() -> int:
                         "swiss",
                         r,
                         f"S{r}-M{mi+1}",
+                        replay_dir=None,
+                        max_turns=args.max_turns,
                     )
                 )
 
@@ -846,6 +863,8 @@ def main() -> int:
                             "top_cut",
                             tc_round,
                             f"TC{tc_round}-M{mi+1}",
+                            replay_dir=(out_dir / "replays" / f"TC{tc_round}-M{mi+1}") if args.export_replays else None,
+                            max_turns=args.max_turns,
                         )
                     )
                 tc_results = [f.result() for f in concurrent.futures.as_completed(futs)]
@@ -895,12 +914,17 @@ def main() -> int:
         top_cut=args.top_cut,
     )
 
+    all_replays: List[str] = []
+    for m in all_matches:
+        all_replays.extend(m.get("replay_files", []))
+
     results_payload = {
         "title": title,
         "swiss_rounds": swiss_rounds,
         "top_cut": args.top_cut,
         "champion_id": champion_id,
         "wall_s": round(wall_s, 3),
+        "replay_files": all_replays,
         "ranked": [
             {
                 "rank": idx + 1,

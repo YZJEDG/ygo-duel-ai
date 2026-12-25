@@ -31,7 +31,8 @@ struct DuelConfig {
     DeckData deck0_override;
     bool use_deck1_override = false;
     DeckData deck1_override;
-    uint32_t seed = 42;
+    uint64_t seed = 42ULL;
+    bool shuffle_decks_on_start = true;
     uint32_t start_lp = 8000;
     uint32_t start_hand = 5;
     uint32_t draw_count = 1;
@@ -86,6 +87,12 @@ struct DuelResult {
     uint32_t script_errors = 0;
     uint32_t fog_of_war_violations = 0;
     uint32_t chain_windows = 0;
+    bool stall_timeout = false;
+    std::vector<uint32_t> opening_hand_p0;
+    std::vector<uint32_t> shuffled_main0;
+    std::vector<uint32_t> shuffled_main1;
+    std::vector<uint32_t> extra0;
+    std::vector<uint32_t> extra1;
     int32_t replay_stopped_step = -1;
     std::string last_retry_msg;
     FullDuelState sample_state;

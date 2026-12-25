@@ -20,12 +20,21 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from deck_manager import DeckTierPool  # noqa: E402
+from league_manager import LeagueManager, OpponentPick  # noqa: E402
 
 METRICS_HEADER = [
     "iter",
@@ -42,10 +51,78 @@ METRICS_HEADER = [
     "vs_heur_wr",
     "vs_rand_wr",
     "holdout_heur_wr",
+    "going_first_winrate",
+    "going_second_winrate",
+    "avg_turns",
+    "stall_timeout_rate",
+    "rollout_throughput",
+    "league_pool_size",
     "deck_pool_size",
     "promoted",
     "elapsed_hours",
 ]
+
+_ITER_SHARD_RE = re.compile(r"^iter_(\d+)\.csr\.npz$")
+
+
+@dataclass
+class LeagueConfig:
+    """Centralized hyperparameters for the decoupled 3-layer hybrid league."""
+
+    max_turns: int = 25
+    self_ratio: float = 0.40
+    pfsp_ratio: float = 0.40
+    baseline_ratio: float = 0.20
+    pfsp_power: float = 2.0
+    pfsp_eps: float = 0.05
+    pfsp_ema_alpha: float = 0.20
+    max_pool_size: int = 24
+    anchor_interval: int = 10
+    meta_vs_meta_ratio: float = 0.50
+    meta_vs_offmeta_ratio: float = 0.30
+    mirror_deck_ratio: float = 0.20
+    deck_tiers_file: str = ""
+    eval_interval: int = 5
+    gate_min_bo3_wr: float = 0.52
+    gate_min_going_second_wr: float = 0.38
+    gate_max_second_drop: float = 0.10
+    gate_min_holdout_wr: float = 0.40
+    tournament_preset: str = "m8_stress"
+    tournament_config: str = ""
+    tournament_swiss_rounds: int = 2
+    tournament_top_cut: int = 4
+    async_stream_rollout: bool = True
+    shuffle_fixed_from_iter: Optional[int] = None
+
+
+def _derive_seed64(base_seed: int, iter_idx: int, pair_idx: int) -> int:
+    """Deterministic 64-bit SplitMix64 seed derivation preventing cross-pair collisions."""
+    x = (
+        (int(base_seed) & 0xFFFFFFFFFFFFFFFF)
+        ^ ((int(iter_idx) & 0xFFFFFFFF) * 0x9E3779B97F4A7C15)
+        ^ ((int(pair_idx) & 0xFFFFFFFF) * 0xBF58476D1CE4E5B9)
+    ) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+def _filter_clean_shards(
+    shards: List[Path],
+    shuffle_fixed_from_iter: Optional[int],
+) -> Tuple[List[Path], List[Path]]:
+    """Quarantine historical pre-shuffle shards without deleting files on disk."""
+    if shuffle_fixed_from_iter is None or shuffle_fixed_from_iter <= 0:
+        return list(shards), []
+    clean: List[Path] = []
+    quarantined: List[Path] = []
+    for sp in shards:
+        m = _ITER_SHARD_RE.match(sp.name)
+        if m and int(m.group(1)) < int(shuffle_fixed_from_iter):
+            quarantined.append(sp)
+        else:
+            clean.append(sp)
+    return clean, quarantined
 
 
 def _utc_iso_now() -> str:
@@ -135,11 +212,13 @@ def _run_collection_batch(
     collect_agent: str = "onnx_pv",
     search_budget: int = 8,
     search_max_ms: float = 40.0,
+    max_turns: int = 0,
 ) -> dict:
     cmd = [
         str(harness),
         "--matches", str(pairs),
         "--swap-seats",
+        "--match-format", "bo1",
         "--seed", str(seed),
         "--deck0", str(deck0),
         "--deck1", str(deck1),
@@ -150,6 +229,8 @@ def _run_collection_batch(
         "--gamma", f"{gamma:.6f}",
         "--dump-dataset", str(out_jsonl),
     ]
+    if max_turns > 0:
+        cmd.extend(["--max-turns", str(max_turns)])
     if collect_agent == "neural_search" or p1_kind == "neural_search":
         cmd.extend(["--search-budget", str(search_budget), "--search-max-ms", f"{search_max_ms:.2f}"])
     if p1_kind in ("onnx_pv", "neural_search"):
@@ -188,11 +269,13 @@ def _run_arena_eval(
     opponent_kind: str,
     opponent_onnx: Path | None,
     label: str,
+    max_turns: int = 0,
 ) -> dict:
     cmd = [
         str(harness),
         "--matches", str(pairs),
         "--swap-seats",
+        "--match-format", "bo1",
         "--seed", str(seed),
         "--deck0", str(deck0),
         "--deck1", str(deck1),
@@ -201,6 +284,8 @@ def _run_arena_eval(
         "--p1-agent", opponent_kind,
         "--nn-temp", "0.0",
     ]
+    if max_turns > 0:
+        cmd.extend(["--max-turns", str(max_turns)])
     if opponent_kind == "onnx_pv":
         if opponent_onnx is None:
             raise ValueError(f"opponent_onnx is required for {label}")
@@ -237,6 +322,7 @@ def _run_multi_deck_arena(
     label: str,
     workers: int,
     rng: random.Random,
+    max_turns: int = 0,
 ) -> dict:
     """Evaluate candidate across multiple decks (mirror deck0==deck1 with --swap-seats
     so seat order is balanced and deck strength variance cancels out).
@@ -245,13 +331,29 @@ def _run_multi_deck_arena(
         r = _run_arena_eval(
             harness, decks[0], decks[0], total_pairs, seed,
             candidate_onnx, opponent_kind, opponent_onnx, label,
+            max_turns=max_turns,
         )
+        gf_g = int(r.get("going_first_games_a", 0))
+        gf_w = int(r.get("going_first_wins_a", 0))
+        gs_g = int(r.get("going_second_games_a", 0))
+        gs_w = int(r.get("going_second_wins_a", 0))
+        st_c = int(r.get("stall_timeout_count", 0))
+        tg = max(1, int(r.get("total_games", 0)))
         return {
             "agent_a_wins": int(r.get("agent_a_wins", 0)),
             "total_games": int(r.get("total_games", 0)),
             "agent_a_win_rate": float(r.get("agent_a_win_rate", 0.0)),
             "draws": int(r.get("draws_or_unresolved", 0)),
             "decks_used": 1,
+            "going_first_wins_a": gf_w,
+            "going_first_games_a": gf_g,
+            "going_first_winrate": (gf_w / gf_g) if gf_g > 0 else -1.0,
+            "going_second_wins_a": gs_w,
+            "going_second_games_a": gs_g,
+            "going_second_winrate": (gs_w / gs_g) if gs_g > 0 else -1.0,
+            "stall_timeout_count": st_c,
+            "stall_timeout_rate": st_c / tg,
+            "avg_turns": float(r.get("avg_turns", 0.0)),
         }
 
     n_slots = min(len(decks), max(1, total_pairs))
@@ -260,27 +362,46 @@ def _run_multi_deck_arena(
     wins = 0
     games = 0
     draws = 0
+    gf_w = gf_g = gs_w = gs_g = st_c = 0
+    turn_sum = 0.0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(chosen)))) as ex:
         futs = []
         for idx, (dk, npairs) in enumerate(zip(chosen, pair_alloc)):
             futs.append(
                 ex.submit(
                     _run_arena_eval,
-                    harness, dk, dk, npairs, seed + idx * 131,
+                    harness, dk, dk, npairs, _derive_seed64(seed, idx, 0),
                     candidate_onnx, opponent_kind, opponent_onnx, f"{label}:{dk.stem}",
+                    max_turns,
                 )
             )
         for fut in concurrent.futures.as_completed(futs):
             r = fut.result()
+            g_cnt = int(r.get("total_games", 0))
             wins += int(r.get("agent_a_wins", 0))
-            games += int(r.get("total_games", 0))
+            games += g_cnt
             draws += int(r.get("draws_or_unresolved", 0))
+            gf_w += int(r.get("going_first_wins_a", 0))
+            gf_g += int(r.get("going_first_games_a", 0))
+            gs_w += int(r.get("going_second_wins_a", 0))
+            gs_g += int(r.get("going_second_games_a", 0))
+            st_c += int(r.get("stall_timeout_count", 0))
+            turn_sum += float(r.get("avg_turns", 0.0)) * g_cnt
     return {
         "agent_a_wins": wins,
         "total_games": games,
         "agent_a_win_rate": wins / max(1, games),
         "draws": draws,
         "decks_used": len(chosen),
+        "going_first_wins_a": gf_w,
+        "going_first_games_a": gf_g,
+        "going_first_winrate": (gf_w / gf_g) if gf_g > 0 else -1.0,
+        "going_second_wins_a": gs_w,
+        "going_second_games_a": gs_g,
+        "going_second_winrate": (gs_w / gs_g) if gs_g > 0 else -1.0,
+        "stall_timeout_count": st_c,
+        "stall_timeout_rate": st_c / max(1, games),
+        "avg_turns": turn_sum / max(1, games),
     }
 
 
@@ -683,12 +804,29 @@ def _run_training(
 
 def _append_metrics_row(metrics_path: Path, row: dict) -> None:
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
-    need_header = not metrics_path.exists() or metrics_path.stat().st_size == 0
-    with metrics_path.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=METRICS_HEADER)
-        if need_header:
-            writer.writeheader()
-        writer.writerow(row)
+    if metrics_path.exists() and metrics_path.stat().st_size > 0:
+        with metrics_path.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            existing_fields = list(reader.fieldnames or [])
+            if existing_fields != METRICS_HEADER:
+                old_rows = list(reader)
+                merged_rows = old_rows + [row]
+                tmp = metrics_path.with_suffix(".csv.tmp")
+                with tmp.open("w", encoding="utf-8", newline="") as wf:
+                    writer = csv.DictWriter(wf, fieldnames=METRICS_HEADER, extrasaction="ignore")
+                    writer.writeheader()
+                    for r in merged_rows:
+                        writer.writerow({k: r.get(k, "") for k in METRICS_HEADER})
+                os.replace(tmp, metrics_path)
+                return
+        with metrics_path.open("a", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=METRICS_HEADER, extrasaction="ignore")
+            writer.writerow({k: row.get(k, "") for k in METRICS_HEADER})
+        return
+    with metrics_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=METRICS_HEADER, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerow({k: row.get(k, "") for k in METRICS_HEADER})
 
 
 def _prune_old_shards(shards_dir: Path, max_keep: int) -> int:
@@ -785,21 +923,115 @@ def _evaluate_promotion_gate(
     promote_threshold: float,
     prev_best_heur: float,
     rand_floor: float = 0.65,
+    going_second_wr: float = -1.0,
+    prev_champ_second_wr: float = -1.0,
+    holdout_wr: float = -1.0,
+    bo3_wr: float = -1.0,
+    league_cfg: Optional[LeagueConfig] = None,
 ) -> dict:
     heur_floor = max(0.45, float(prev_best_heur) - 0.15)
     raw_promote = (vs_champ_wr >= promote_threshold) or (
         vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.45
     )
-    promoted = (
+    base_promoted = (
         (vs_champ_wr >= promote_threshold and vs_rand_wr >= rand_floor and vs_heur_wr >= heur_floor)
         or (vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.48 and vs_rand_wr >= rand_floor)
     )
+    blockers: List[str] = []
+    if league_cfg is not None:
+        if bo3_wr >= 0.0 and bo3_wr < league_cfg.gate_min_bo3_wr:
+            blockers.append(f"bo3_wr={bo3_wr:.3f}<{league_cfg.gate_min_bo3_wr:.3f}")
+        if going_second_wr >= 0.0:
+            if going_second_wr < league_cfg.gate_min_going_second_wr:
+                blockers.append(f"going_second={going_second_wr:.3f}<{league_cfg.gate_min_going_second_wr:.3f}")
+            if prev_champ_second_wr >= 0.0 and (prev_champ_second_wr - going_second_wr) > league_cfg.gate_max_second_drop:
+                blockers.append(
+                    f"going_second_drop={prev_champ_second_wr - going_second_wr:.3f}>{league_cfg.gate_max_second_drop:.3f}"
+                )
+        if holdout_wr >= 0.0 and holdout_wr < league_cfg.gate_min_holdout_wr:
+            blockers.append(f"holdout_wr={holdout_wr:.3f}<{league_cfg.gate_min_holdout_wr:.3f}")
+    promoted = bool(base_promoted) and (len(blockers) == 0)
     return {
-        "promoted": bool(promoted),
+        "promoted": promoted,
         "raw_promote": bool(raw_promote),
         "heur_floor": float(heur_floor),
         "rand_floor": float(rand_floor),
+        "composite_blockers": blockers,
     }
+
+
+def _run_tournament_gatekeeper(
+    python_exe: str,
+    harness: Path,
+    model_onnx: Path,
+    out_dir: Path,
+    league_cfg: LeagueConfig,
+    seed: int,
+    workers: int,
+    allow_anomalies: bool = True,
+) -> Dict[str, Any]:
+    """Run decoupled BO3 Swiss + Top-Cut tournament acceptance track (with .yrp3d export)."""
+    t_script = Path(__file__).resolve().parent / "run_tournament.py"
+    if not t_script.exists():
+        return {"ok": False, "error": f"run_tournament.py not found: {t_script}"}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        python_exe,
+        str(t_script),
+        "--harness", str(harness),
+        "--model", str(model_onnx),
+        "--out-dir", str(out_dir),
+        "--workers", str(max(1, workers)),
+        "--seed", str(seed & 0x7FFFFFFF),
+        "--swiss-rounds", str(max(1, league_cfg.tournament_swiss_rounds)),
+        "--top-cut", str(league_cfg.tournament_top_cut),
+        "--export-replays",
+    ]
+    if league_cfg.max_turns > 0:
+        cmd.extend(["--max-turns", str(league_cfg.max_turns)])
+    if league_cfg.tournament_config:
+        cmd.extend(["--config", str(league_cfg.tournament_config)])
+    else:
+        cmd.extend(["--preset", str(league_cfg.tournament_preset or "m8_stress")])
+    if allow_anomalies:
+        cmd.append("--allow-anomalies")
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_worker_env())
+    wall_s = round(time.monotonic() - t0, 2)
+    res_path = out_dir / "results.json"
+    summary: Dict[str, Any] = {
+        "ok": proc.returncode == 0 and res_path.exists(),
+        "rc": proc.returncode,
+        "wall_s": wall_s,
+        "out_dir": str(out_dir),
+        "replay_files": [],
+        "bo3_winrate": -1.0,
+        "going_second_winrate": -1.0,
+    }
+    if res_path.exists():
+        try:
+            tdata = json.loads(res_path.read_text(encoding="utf-8"))
+            summary["champion_id"] = tdata.get("champion_id", "")
+            summary["replay_files"] = list(tdata.get("replay_files", []))
+            matches = tdata.get("matches", []) if isinstance(tdata.get("matches"), list) else []
+            cand_mw = cand_mg = 0
+            gs_w = gs_g = 0
+            for m in matches:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("a_match_wins", 0) > m.get("b_match_wins", 0):
+                    cand_mw += 1
+                cand_mg += 1
+                gs_w += int(m.get("going_second_wins_a", 0))
+                gs_g += int(m.get("going_second_games_a", 0))
+            summary["matches_count"] = len(matches)
+            summary["bo3_winrate"] = round(cand_mw / cand_mg, 4) if cand_mg > 0 else -1.0
+            summary["going_second_winrate"] = round(gs_w / gs_g, 4) if gs_g > 0 else -1.0
+        except Exception as exc:
+            summary["parse_error"] = str(exc)
+    if not summary["ok"]:
+        summary["stderr_tail"] = proc.stderr.strip()[-400:]
+    return summary
 
 
 def _should_confirm_arena(
@@ -908,7 +1140,32 @@ def main() -> int:
     parser.add_argument("--collect-agent", type=str, default="onnx_pv", choices=["onnx_pv", "neural_search"])
     parser.add_argument("--search-budget", type=int, default=8)
     parser.add_argument("--search-max-ms", type=float, default=40.0)
-    parser.add_argument("--tournament-every", type=int, default=0, help="Run M8 tournament every N iters (0=off)")
+    parser.add_argument("--tournament-every", type=int, default=0, help="Legacy alias for --eval-interval (0=use eval-interval)")
+    parser.add_argument("--eval-interval", type=int, default=5, help="Run BO3 world tournament gatekeeper every N iters (0=off)")
+    parser.add_argument("--eval-tournament", action="store_true", help="Standalone mode: run BO3 Swiss + Top-Cut acceptance track once and exit")
+    parser.add_argument("--tournament-preset", type=str, default="m8_stress")
+    parser.add_argument("--tournament-config", type=str, default="")
+    parser.add_argument("--tournament-swiss-rounds", type=int, default=2)
+    parser.add_argument("--tournament-top-cut", type=int, default=4, choices=[0, 2, 4, 8])
+    parser.add_argument("--max-turns", type=int, default=25, help="Hard turn cap per single training game (stall_timeout)")
+    parser.add_argument("--self-ratio", type=float, default=0.40, help="League opponent ratio: latest self-play")
+    parser.add_argument("--pfsp-ratio", type=float, default=0.40, help="League opponent ratio: PFSP hard historical")
+    parser.add_argument("--baseline-ratio", type=float, default=0.20, help="League opponent ratio: fixed baseline anchor")
+    parser.add_argument("--pfsp-power", type=float, default=2.0, help="PFSP exponent p in (1 - wr + eps)^p")
+    parser.add_argument("--pfsp-eps", type=float, default=0.05, help="PFSP floor epsilon")
+    parser.add_argument("--pfsp-ema-alpha", type=float, default=0.20, help="EMA smoothing alpha for league winrate_vs_latest")
+    parser.add_argument("--max-pool-size", type=int, default=24, help="Maximum ONNX snapshots retained in league_pool.json")
+    parser.add_argument("--anchor-interval", type=int, default=10, help="Protect milestone snapshot every N iters")
+    parser.add_argument("--deck-tiers-file", type=str, default="", help="Optional JSON/YAML overriding deck tier: meta|offmeta")
+    parser.add_argument("--meta-vs-meta-ratio", type=float, default=0.50, help="Deck sampling ratio: Meta vs Meta")
+    parser.add_argument("--meta-vs-offmeta-ratio", type=float, default=0.30, help="Deck sampling ratio: Meta vs Off-Meta")
+    parser.add_argument("--mirror-deck-ratio", type=float, default=0.20, help="Deck sampling ratio: Mirror match")
+    parser.add_argument("--gate-min-bo3-wr", type=float, default=0.52, help="Composite gate min BO3 winrate")
+    parser.add_argument("--gate-min-going-second-wr", type=float, default=0.38, help="Composite gate min going-second winrate")
+    parser.add_argument("--gate-max-second-drop", type=float, default=0.10, help="Composite gate max allowed going-second drop")
+    parser.add_argument("--gate-min-holdout-wr", type=float, default=0.40, help="Composite gate min holdout winrate")
+    parser.add_argument("--sync-legacy-plan", action="store_true", help="Disable async streaming paired rollout and use legacy batch plan")
+    parser.add_argument("--shuffle-fixed-from-iter", type=int, default=0, help="Quarantine shards with iter < N (0=auto on legacy resume)")
     parser.add_argument("--live-human-dir", type=str, default="", help="Live RL: human 1v1 replay dir to scan each iter")
     parser.add_argument("--human-shards-dir", type=str, default="data/replays/human_shards", help="Live RL: human CSR shards dir (never pruned)")
     parser.add_argument("--human-decks-dir", type=str, default="data/replays/human_decks", help="Live RL: extracted valid human .ydk dir")
@@ -979,9 +1236,48 @@ def main() -> int:
 
     seed_shards = _resolve_seed_shards(args.seed_shards)
 
+    eff_eval_interval = args.tournament_every if args.tournament_every > 0 else args.eval_interval
+    league_cfg = LeagueConfig(
+        max_turns=max(1, int(args.max_turns)),
+        self_ratio=args.self_ratio,
+        pfsp_ratio=args.pfsp_ratio,
+        baseline_ratio=args.baseline_ratio,
+        pfsp_power=args.pfsp_power,
+        pfsp_eps=args.pfsp_eps,
+        pfsp_ema_alpha=args.pfsp_ema_alpha,
+        max_pool_size=max(2, int(args.max_pool_size)),
+        anchor_interval=max(1, int(args.anchor_interval)),
+        meta_vs_meta_ratio=args.meta_vs_meta_ratio,
+        meta_vs_offmeta_ratio=args.meta_vs_offmeta_ratio,
+        mirror_deck_ratio=args.mirror_deck_ratio,
+        deck_tiers_file=args.deck_tiers_file,
+        eval_interval=max(0, int(eff_eval_interval)),
+        gate_min_bo3_wr=args.gate_min_bo3_wr,
+        gate_min_going_second_wr=args.gate_min_going_second_wr,
+        gate_max_second_drop=args.gate_max_second_drop,
+        gate_min_holdout_wr=args.gate_min_holdout_wr,
+        tournament_preset=args.tournament_preset,
+        tournament_config=args.tournament_config,
+        tournament_swiss_rounds=max(1, int(args.tournament_swiss_rounds)),
+        tournament_top_cut=int(args.tournament_top_cut),
+        async_stream_rollout=not bool(args.sync_legacy_plan),
+        shuffle_fixed_from_iter=int(args.shuffle_fixed_from_iter) if args.shuffle_fixed_from_iter > 0 else None,
+    )
+
+    deck_tier_pool = DeckTierPool(
+        train_decks=deck_list,
+        holdout_decks=holdout_list,
+        tiers_file=league_cfg.deck_tiers_file or None,
+        meta_vs_meta_ratio=league_cfg.meta_vs_meta_ratio,
+        meta_vs_offmeta_ratio=league_cfg.meta_vs_offmeta_ratio,
+        mirror_ratio=league_cfg.mirror_deck_ratio,
+    )
+
     print(
-        f"[decks] pool_size={len(deck_list)} holdout_size={len(holdout_list)} "
-        f"stress_size={len(stress_list)} mirror_ratio={args.mirror_ratio:.2f} "
+        f"[decks] pool_size={len(deck_list)} (meta={len(deck_tier_pool.meta_decks)}, offmeta={len(deck_tier_pool.offmeta_decks)}) "
+        f"holdout_size={len(holdout_list)} stress_size={len(stress_list)} "
+        f"ratios=({league_cfg.meta_vs_meta_ratio:.2f}/{league_cfg.meta_vs_offmeta_ratio:.2f}/{league_cfg.mirror_deck_ratio:.2f}) "
+        f"max_turns={league_cfg.max_turns} eval_interval={league_cfg.eval_interval} "
         f"arch={args.arch_preset} pfsp={args.pfsp} collect_agent={args.collect_agent} "
         f"confirm_eval_pairs={args.confirm_eval_pairs} seed_shards={len(seed_shards)}",
         flush=True,
@@ -1002,6 +1298,38 @@ def main() -> int:
         d.mkdir(parents=True, exist_ok=True)
     _cleanup_jsonl_in_dir(tmp_dir)
 
+    league_pool_path = work_dir / "league_pool.json"
+    league = LeagueManager(
+        pool_file=league_pool_path,
+        work_dir=work_dir,
+        self_ratio=league_cfg.self_ratio,
+        pfsp_ratio=league_cfg.pfsp_ratio,
+        baseline_ratio=league_cfg.baseline_ratio,
+        pfsp_power=league_cfg.pfsp_power,
+        pfsp_eps=league_cfg.pfsp_eps,
+        ema_alpha=league_cfg.pfsp_ema_alpha,
+        max_pool_size=league_cfg.max_pool_size,
+        anchor_interval=league_cfg.anchor_interval,
+    )
+
+    if args.eval_tournament:
+        eval_onnx = champion_onnx if champion_onnx.exists() else Path(args.init_onnx)
+        if not eval_onnx.exists():
+            raise FileNotFoundError(f"Tournament model not found: {eval_onnx}")
+        t_out = work_dir / "tournaments" / f"manual_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        tsum = _run_tournament_gatekeeper(
+            python_exe=args.python,
+            harness=harness,
+            model_onnx=eval_onnx,
+            out_dir=t_out,
+            league_cfg=league_cfg,
+            seed=args.seed_base,
+            workers=args.workers,
+            allow_anomalies=True,
+        )
+        print(json.dumps(tsum, ensure_ascii=False, indent=2), flush=True)
+        return 0 if tsum.get("ok") else 1
+
     session_t0 = time.monotonic()
 
     if args.resume:
@@ -1018,10 +1346,36 @@ def main() -> int:
         elif seed_shards:
             state["seed_shards"] = [str(p) for p in seed_shards]
         start_iter = int(state["iter"]) + 1
+        # Phase 0 quarantine: legacy pre-shuffle state.json has no shuffle_fixed_from_iter
+        if league_cfg.shuffle_fixed_from_iter is not None:
+            state["shuffle_fixed_from_iter"] = int(league_cfg.shuffle_fixed_from_iter)
+        elif state.get("shuffle_fixed_from_iter") is None:
+            state["shuffle_fixed_from_iter"] = start_iter
+            old_shards = [p.name for p in sorted(shards_dir.glob("iter_*.csr.npz"))]
+            state["quarantined_unshuffled_shards"] = old_shards
+            print(
+                f"[quarantine] legacy pre-shuffle run detected: setting shuffle_fixed_from_iter={start_iter}, "
+                f"isolating {len(old_shards)} old shard(s) (champion weights kept intact as cold-start baseline)",
+                flush=True,
+            )
+        league_cfg.shuffle_fixed_from_iter = int(state["shuffle_fixed_from_iter"])
+        imported_n = league.import_legacy_state(state)
+        if imported_n > 0:
+            print(f"[league] imported {imported_n} entries from legacy state.json -> {league_pool_path.name}", flush=True)
+        state.setdefault("going_first_winrate", -1.0)
+        state.setdefault("going_second_winrate", -1.0)
+        state.setdefault("holdout_winrate", -1.0)
+        state.setdefault("avg_turns", 0.0)
+        state.setdefault("stall_timeout_rate", 0.0)
+        state.setdefault("rollout_throughput", 0.0)
+        state.setdefault("champion_going_second_wr", -1.0)
+        state["league_summary"] = league.summary(top_k_hardest=3)
+        state["deck_tier_summary"] = deck_tier_pool.summary()
         print(
             f"[resume] work_dir={work_dir} next_iter={start_iter} "
             f"champion_iter={state['champion_iter']} total_games={state['total_games']} "
-            f"best_heur_wr={state['best_heuristic_wr']:.3f} pool={len(state.get('pool', []))}",
+            f"best_heur_wr={state['best_heuristic_wr']:.3f} pool={league.summary()['pool_size']} "
+            f"shuffle_from=iter_{league_cfg.shuffle_fixed_from_iter:04d}",
             flush=True,
         )
     else:
@@ -1044,22 +1398,39 @@ def main() -> int:
             harness=harness,
             decks=deck_list,
             total_pairs=args.eval_pairs,
-            seed=args.seed_base - 1000,
+            seed=_derive_seed64(args.seed_base, 0, 999),
             candidate_onnx=champion_onnx,
             opponent_kind="ir_heuristic",
             opponent_onnx=None,
             label="baseline_heur",
             workers=args.workers,
             rng=random.Random(args.seed_base - 1000),
+            max_turns=league_cfg.max_turns,
         )
         base_heur_wr = float(base_eval.get("agent_a_win_rate", 0.0))
+        baseline_copy = pool_dir / "baseline_iter_0000.onnx"
+        _atomic_copy(init_onnx, baseline_copy)
+        league.register_checkpoint("baseline_iter_0000", baseline_copy, 0, tag="baseline", elo=1000.0, agent_kind="onnx_pv")
+        league.register_checkpoint("ir_heuristic", "", 0, tag="baseline", elo=1000.0, agent_kind="ir_heuristic")
+        league_cfg.shuffle_fixed_from_iter = 1
         state = {
             "iter": 0,
             "champion_iter": 0,
             "best_heuristic_wr": round(base_heur_wr, 6),
-            "pool": [],
+            "pool": [baseline_copy.relative_to(work_dir).as_posix()],
             "pfsp_stats": {},
             "seed_shards": [str(p) for p in seed_shards],
+            "shuffle_fixed_from_iter": 1,
+            "overall_winrate": round(base_heur_wr, 4),
+            "going_first_winrate": round(float(base_eval.get("going_first_winrate", -1.0)), 4),
+            "going_second_winrate": round(float(base_eval.get("going_second_winrate", -1.0)), 4),
+            "champion_going_second_wr": round(float(base_eval.get("going_second_winrate", -1.0)), 4),
+            "holdout_winrate": -1.0,
+            "avg_turns": round(float(base_eval.get("avg_turns", 0.0)), 2),
+            "stall_timeout_rate": round(float(base_eval.get("stall_timeout_rate", 0.0)), 4),
+            "rollout_throughput": 0.0,
+            "league_summary": league.summary(top_k_hardest=3),
+            "deck_tier_summary": deck_tier_pool.summary(),
             "total_games": 0,
             "total_elapsed_sec": 0.0,
             "created_at": _utc_iso_now(),
@@ -1139,120 +1510,195 @@ def main() -> int:
                 max_batch=max(1, min(8, args.workers)),
             )
 
-        # Step 1: Multi-process mixed collection -> stream convert -> delete temp JSONLs
-        plan = _build_collection_plan(
-            iter_idx=it,
-            total_pairs=total_pairs,
-            workers=args.workers,
-            seed_base=args.seed_base,
-            champion_onnx=champion_onnx,
-            pool_paths=pool_paths,
-            decks=deck_list,
-            mirror_ratio=args.mirror_ratio,
-            rng=rng,
-            pfsp=args.pfsp,
-            pfsp_stats=pfsp_stats,
-            stress_decks=stress_list,
-            human_decks=human_decks_now if live_rl_enabled else None,
-            l1_human_deck_ratio=args.l1_human_deck_ratio if live_rl_enabled else 0.0,
-        )
+        # Step 1: Async streaming paired-rollout collection (Phase 1/2/3/4) -> stream convert -> delete temp JSONLs
         worker_jsonls: List[Path] = []
         collect_t0 = time.monotonic()
         collect_failed = False
         games_collected = 0
         draws_total = 0
+        rollout_stall_count = 0
+        rollout_turns_sum = 0.0
+        rollout_gf_wins = rollout_gf_games = 0
+        rollout_gs_wins = rollout_gs_games = 0
+        opp_type_counts: Dict[str, int] = {"self": 0, "pfsp": 0, "baseline": 0, "l2_cf": 0}
+        matchup_type_counts: Dict[str, int] = {"meta_vs_meta": 0, "meta_vs_offmeta": 0, "mirror": 0, "l1_human": 0}
         l2_completed_shas: List[str] = []
+        rollout_meta_records: List[dict] = []
 
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool_exec:
-                futs = {}
-                for label, pairs, seed, d0, d1, p1_kind, p1_onnx in plan:
-                    out_jsonl = tmp_dir / f"{iter_tag}_{label}.jsonl"
-                    worker_jsonls.append(out_jsonl)
-                    fut = pool_exec.submit(
-                        _run_collection_batch,
-                        harness,
-                        d0,
-                        d1,
-                        pairs,
-                        seed,
-                        champion_onnx,
-                        p1_kind,
-                        p1_onnx,
-                        args.temp,
-                        args.gamma,
-                        out_jsonl,
-                        f"{iter_tag}:{label}",
-                        args.collect_agent,
-                        args.search_budget,
-                        args.search_max_ms,
-                    )
-                    futs[fut] = (label, p1_kind, p1_onnx, "")
-                for l2_i, l2_item in enumerate(pending_l2):
-                    l2_label = f"l2_{l2_i}"
-                    l2_jsonl = tmp_dir / f"{iter_tag}_{l2_label}.jsonl"
-                    worker_jsonls.append(l2_jsonl)
-                    l2_fut = pool_exec.submit(
-                        _run_collection_batch,
-                        harness,
-                        l2_item["deck0"],
-                        l2_item["deck1"],
-                        1,
-                        l2_item["seed"],
-                        champion_onnx,
-                        "onnx_pv",
-                        champion_onnx,
-                        args.l2_temp,
-                        args.gamma,
-                        l2_jsonl,
-                        f"{iter_tag}:{l2_label}",
-                        args.collect_agent,
-                        args.search_budget,
-                        args.search_max_ms,
-                    )
-                    futs[l2_fut] = (l2_label, "l2_cf", champion_onnx, l2_item["sha"])
-                for fut in concurrent.futures.as_completed(futs):
-                    label, p1_kind, p1_onnx, l2_sha = futs[fut]
-                    res = fut.result()
-                    g_cnt = int(res.get("total_games", 0))
-                    games_collected += g_cnt
-                    draws_total += int(res.get("draws_or_unresolved", 0))
-                    if l2_sha:
-                        l2_completed_shas.append(l2_sha)
-                    if args.pfsp and p1_kind == "onnx_pv" and p1_onnx is not None and label.startswith("pool_"):
-                        _update_pfsp_stat(
-                            pfsp_stats,
-                            p1_onnx.name,
-                            float(res.get("agent_a_wins", 0.0)),
-                            g_cnt,
+            if league_cfg.async_stream_rollout:
+                # Build streaming paired-rollout task queue (no synchronous barrier per category!)
+                next_pair_idx = 0
+                l2_queue = list(pending_l2)
+                in_flight: Dict[concurrent.futures.Future, dict] = {}
+
+                def _make_next_task() -> Optional[dict]:
+                    nonlocal next_pair_idx
+                    if l2_queue:
+                        l2_item = l2_queue.pop(0)
+                        pidx = next_pair_idx
+                        next_pair_idx += 1
+                        label = f"l2_{pidx}"
+                        return {
+                            "label": label,
+                            "d0": l2_item["deck0"],
+                            "d1": l2_item["deck1"],
+                            "seed": _derive_seed64(l2_item["seed"], it, pidx),
+                            "p1_kind": "onnx_pv",
+                            "p1_onnx": champion_onnx,
+                            "nn_temp": args.l2_temp,
+                            "opp_type": "l2_cf",
+                            "checkpoint_id": "latest_champion",
+                            "matchup_type": "l1_human",
+                            "l2_sha": l2_item["sha"],
+                        }
+                    if next_pair_idx >= total_pairs:
+                        return None
+                    pidx = next_pair_idx
+                    next_pair_idx += 1
+                    pick: OpponentPick = league.sample_opponent(champion_onnx, rng)
+                    if live_rl_enabled and human_decks_now and args.l1_human_deck_ratio > 0.0 and rng.random() < args.l1_human_deck_ratio:
+                        d0 = rng.choice(human_decks_now)
+                        d1 = rng.choice(human_decks_now) if (len(human_decks_now) >= 2 and rng.random() < 0.7) else rng.choice(deck_list)
+                        mtype = "l1_human"
+                    else:
+                        d0, d1, mtype = deck_tier_pool.sample_pair(rng)
+                    return {
+                        "label": f"pair_{pidx:04d}",
+                        "d0": d0,
+                        "d1": d1,
+                        "seed": _derive_seed64(args.seed_base, it, pidx),
+                        "p1_kind": pick.agent_kind,
+                        "p1_onnx": pick.onnx_path,
+                        "nn_temp": args.temp,
+                        "opp_type": pick.opponent_type,
+                        "checkpoint_id": pick.checkpoint_id,
+                        "matchup_type": mtype,
+                        "l2_sha": "",
+                    }
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool_exec:
+                    def _submit_one(task: dict) -> None:
+                        out_jsonl = tmp_dir / f"{iter_tag}_{task['label']}.jsonl"
+                        worker_jsonls.append(out_jsonl)
+                        fut = pool_exec.submit(
+                            _run_collection_batch,
+                            harness,
+                            task["d0"],
+                            task["d1"],
+                            1,
+                            task["seed"],
+                            champion_onnx,
+                            task["p1_kind"],
+                            task["p1_onnx"],
+                            task["nn_temp"],
+                            args.gamma,
+                            out_jsonl,
+                            f"{iter_tag}:{task['label']}",
+                            args.collect_agent,
+                            args.search_budget,
+                            args.search_max_ms,
+                            league_cfg.max_turns,
                         )
-                    elif args.pfsp and p1_kind == "ir_heuristic":
-                        _update_pfsp_stat(
-                            pfsp_stats,
-                            "ir_heuristic",
-                            float(res.get("agent_a_wins", 0.0)),
-                            g_cnt,
+                        in_flight[fut] = task
+
+                    while len(in_flight) < args.workers:
+                        t = _make_next_task()
+                        if t is None:
+                            break
+                        _submit_one(t)
+
+                    while in_flight:
+                        done, _pending = concurrent.futures.wait(
+                            set(in_flight.keys()),
+                            return_when=concurrent.futures.FIRST_COMPLETED,
                         )
-                    if len(plan) <= 8:
-                        tt_info = ""
-                        if args.collect_agent == "neural_search":
-                            tt_info = (
-                                f" tt={res.get('tt_hits', 0)}"
-                                f" fold={res.get('folded_actions', 0)}"
-                                f" elide={res.get('elided_searches', 0)}"
-                            )
-                        print(
-                            f"  [collect] {res['_label']} games={res['total_games']} "
-                            f"draws={res.get('draws_or_unresolved', 0)} "
-                            f"wrA={res.get('agent_a_win_rate', 0.0):.3f}{tt_info} t={res['_wall_s']}s",
-                            flush=True,
-                        )
-            if len(plan) > 8:
+                        for fut in done:
+                            task = in_flight.pop(fut)
+                            res = fut.result()
+                            g_cnt = int(res.get("total_games", 0))
+                            games_collected += g_cnt
+                            draws_total += int(res.get("draws_or_unresolved", 0))
+                            rollout_stall_count += int(res.get("stall_timeout_count", 0))
+                            rollout_turns_sum += float(res.get("avg_turns", 0.0)) * g_cnt
+                            rollout_gf_wins += int(res.get("going_first_wins_a", 0))
+                            rollout_gf_games += int(res.get("going_first_games_a", 0))
+                            rollout_gs_wins += int(res.get("going_second_wins_a", 0))
+                            rollout_gs_games += int(res.get("going_second_games_a", 0))
+                            opp_type_counts[task["opp_type"]] = opp_type_counts.get(task["opp_type"], 0) + 1
+                            matchup_type_counts[task["matchup_type"]] = matchup_type_counts.get(task["matchup_type"], 0) + 1
+                            if task["l2_sha"]:
+                                l2_completed_shas.append(task["l2_sha"])
+                            if task["opp_type"] in ("pfsp", "baseline") and task["checkpoint_id"] in league.entries:
+                                league.update_match_result(
+                                    task["checkpoint_id"],
+                                    float(res.get("agent_a_wins", 0.0)),
+                                    g_cnt,
+                                )
+                            for gr in res.get("game_records", []):
+                                rollout_meta_records.append({
+                                    "seed": gr.get("seed"),
+                                    "is_going_first": bool(gr.get("is_going_first", False)),
+                                    "winner_agent": gr.get("winner_agent"),
+                                    "turns": gr.get("turns"),
+                                    "stall_timeout": bool(gr.get("stall_timeout", False)),
+                                    "matchup_type": task["matchup_type"],
+                                    "opponent_type": task["opp_type"],
+                                    "opponent_id": task["checkpoint_id"],
+                                })
+                            # Immediately refill the freed worker slot!
+                            nxt = _make_next_task()
+                            if nxt is not None:
+                                _submit_one(nxt)
+                league.save()
                 print(
-                    f"  [collect] {len(plan)} matchup batches completed: "
-                    f"games={games_collected} draws={draws_total}",
+                    f"  [collect-async] pairs={next_pair_idx} games={games_collected} draws={draws_total} "
+                    f"stall={rollout_stall_count} opp={opp_type_counts} matchup={matchup_type_counts}",
                     flush=True,
                 )
+            else:
+                plan = _build_collection_plan(
+                    iter_idx=it,
+                    total_pairs=total_pairs,
+                    workers=args.workers,
+                    seed_base=args.seed_base,
+                    champion_onnx=champion_onnx,
+                    pool_paths=pool_paths,
+                    decks=deck_list,
+                    mirror_ratio=args.mirror_ratio,
+                    rng=rng,
+                    pfsp=args.pfsp,
+                    pfsp_stats=pfsp_stats,
+                    stress_decks=stress_list,
+                    human_decks=human_decks_now if live_rl_enabled else None,
+                    l1_human_deck_ratio=args.l1_human_deck_ratio if live_rl_enabled else 0.0,
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool_exec:
+                    futs = {}
+                    for label, pairs, seed, d0, d1, p1_kind, p1_onnx in plan:
+                        out_jsonl = tmp_dir / f"{iter_tag}_{label}.jsonl"
+                        worker_jsonls.append(out_jsonl)
+                        fut = pool_exec.submit(
+                            _run_collection_batch,
+                            harness, d0, d1, pairs, _derive_seed64(seed, it, 0),
+                            champion_onnx, p1_kind, p1_onnx, args.temp, args.gamma,
+                            out_jsonl, f"{iter_tag}:{label}",
+                            args.collect_agent, args.search_budget, args.search_max_ms,
+                            league_cfg.max_turns,
+                        )
+                        futs[fut] = (label, p1_kind, p1_onnx, "")
+                    for fut in concurrent.futures.as_completed(futs):
+                        label, p1_kind, p1_onnx, l2_sha = futs[fut]
+                        res = fut.result()
+                        g_cnt = int(res.get("total_games", 0))
+                        games_collected += g_cnt
+                        draws_total += int(res.get("draws_or_unresolved", 0))
+                        rollout_stall_count += int(res.get("stall_timeout_count", 0))
+                        rollout_turns_sum += float(res.get("avg_turns", 0.0)) * g_cnt
+                        rollout_gf_wins += int(res.get("going_first_wins_a", 0))
+                        rollout_gf_games += int(res.get("going_first_games_a", 0))
+                        rollout_gs_wins += int(res.get("going_second_wins_a", 0))
+                        rollout_gs_games += int(res.get("going_second_games_a", 0))
         except Exception as exc:
             collect_failed = True
             print(f"  [error] Step 1 collection failed for {iter_tag}: {exc}", flush=True)
@@ -1265,6 +1711,31 @@ def main() -> int:
         if live_rl_enabled and l2_completed_shas:
             _mark_l2_done(Path(args.human_manifest), l2_completed_shas)
             print(f"  [live-l2] completed {len(l2_completed_shas)} counterfactual replay pairs (temp={args.l2_temp})", flush=True)
+
+        collect_sec = round(time.monotonic() - collect_t0, 2)
+        rollout_throughput = round((games_collected / max(1e-6, collect_sec)) * 60.0, 2)
+        rollout_avg_turns = round(rollout_turns_sum / max(1, games_collected), 2)
+        rollout_stall_rate = round(rollout_stall_count / max(1, games_collected), 4)
+        rollout_gf_wr = round(rollout_gf_wins / rollout_gf_games, 4) if rollout_gf_games > 0 else -1.0
+        rollout_gs_wr = round(rollout_gs_wins / rollout_gs_games, 4) if rollout_gs_games > 0 else -1.0
+        if rollout_meta_records:
+            meta_dir = work_dir / "rollouts"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(
+                meta_dir / f"{iter_tag}_meta.json",
+                {
+                    "iter": it,
+                    "games": games_collected,
+                    "opp_type_counts": opp_type_counts,
+                    "matchup_type_counts": matchup_type_counts,
+                    "going_first_winrate": rollout_gf_wr,
+                    "going_second_winrate": rollout_gs_wr,
+                    "avg_turns": rollout_avg_turns,
+                    "stall_timeout_rate": rollout_stall_rate,
+                    "rollout_throughput": rollout_throughput,
+                    "records": rollout_meta_records,
+                },
+            )
 
         shard_path = shards_dir / f"{iter_tag}.csr.npz"
         merged_jsonl = tmp_dir / f"{iter_tag}_merged.jsonl"
@@ -1282,12 +1753,12 @@ def main() -> int:
             _cleanup_jsonl_in_dir(tmp_dir)
             continue
 
-        collect_sec = round(time.monotonic() - collect_t0, 2)
         shard_samples = int(conv_stats.get("total_samples", 0))
         shard_mb = float(conv_stats.get("cache_size_mb", 0.0))
         print(
             f"  [shard] {shard_path.name} samples={shard_samples} matches={conv_stats.get('total_matches')} "
-            f"size={shard_mb:.2f}MB draws={draws_total} collect_s={collect_sec:.1f}s",
+            f"size={shard_mb:.2f}MB draws={draws_total} stall={rollout_stall_count} "
+            f"tput={rollout_throughput:.1f}g/min collect_s={collect_sec:.1f}s",
             flush=True,
         )
 
@@ -1301,8 +1772,16 @@ def main() -> int:
             )
             break
 
-        # Step 2: Sliding-window GPU Advantage-Weighted training + ONNX check
-        all_shards = sorted(shards_dir.glob("iter_*.csr.npz"))
+        # Step 2: Sliding-window GPU Advantage-Weighted training + ONNX check (with Phase 0 quarantine!)
+        all_shards_raw = sorted(shards_dir.glob("iter_*.csr.npz"))
+        all_shards, quarantined_shards = _filter_clean_shards(all_shards_raw, league_cfg.shuffle_fixed_from_iter)
+        if quarantined_shards:
+            print(
+                f"  [quarantine] excluded {len(quarantined_shards)} pre-shuffle shard(s) "
+                f"(< iter_{league_cfg.shuffle_fixed_from_iter:04d}): "
+                f"{', '.join(p.name for p in quarantined_shards[:4])}{'...' if len(quarantined_shards) > 4 else ''}",
+                flush=True,
+            )
         window_shards = _select_training_shards(all_shards, seed_shards, args.window_shards)
         run_dir = runs_dir / iter_tag
         rem_minutes = max(1.0, (args.max_hours - elapsed_h) * 60.0)
@@ -1356,24 +1835,24 @@ def main() -> int:
             r_champ = _run_multi_deck_arena(
                 harness, deck_list, args.eval_pairs, arena_seed,
                 cand_onnx, "onnx_pv", champion_onnx, f"{iter_tag}:vs_champ",
-                args.workers, arena_rng,
+                args.workers, arena_rng, max_turns=league_cfg.max_turns,
             )
             r_heur = _run_multi_deck_arena(
                 harness, deck_list, args.eval_pairs, arena_seed + 1000,
                 cand_onnx, "ir_heuristic", None, f"{iter_tag}:vs_heur",
-                args.workers, arena_rng,
+                args.workers, arena_rng, max_turns=league_cfg.max_turns,
             )
             r_rand = _run_multi_deck_arena(
                 harness, deck_list, rand_pairs, arena_seed + 2000,
                 cand_onnx, "random", None, f"{iter_tag}:vs_rand",
-                args.workers, arena_rng,
+                args.workers, arena_rng, max_turns=league_cfg.max_turns,
             )
             holdout_heur_wr = -1.0
             if holdout_list:
                 r_hold = _run_multi_deck_arena(
                     harness, holdout_list, len(holdout_list), arena_seed + 3000,
                     cand_onnx, "ir_heuristic", None, f"{iter_tag}:holdout",
-                    args.workers, random.Random(arena_seed + 3000),
+                    args.workers, random.Random(arena_seed + 3000), max_turns=league_cfg.max_turns,
                 )
                 holdout_heur_wr = float(r_hold.get("agent_a_win_rate", 0.0))
         except Exception as exc:
@@ -1384,19 +1863,56 @@ def main() -> int:
         vs_champ_wr = float(r_champ.get("agent_a_win_rate", 0.0))
         vs_heur_wr = float(r_heur.get("agent_a_win_rate", 0.0))
         vs_rand_wr = float(r_rand.get("agent_a_win_rate", 0.0))
+        arena_gf_wr = float(r_heur.get("going_first_winrate", rollout_gf_wr))
+        arena_gs_wr = float(r_heur.get("going_second_winrate", rollout_gs_wr))
+
+        # Periodic BO3 World Championship Gatekeeper (every eval_interval iterations)
+        last_tourn: Dict[str, Any] = {}
+        tourn_bo3_wr = -1.0
+        if league_cfg.eval_interval > 0 and (it % league_cfg.eval_interval == 0):
+            t_out = work_dir / "tournaments" / iter_tag
+            print(f"  [tournament-gate] running BO3 Swiss + Top-Cut acceptance -> {t_out}", flush=True)
+            last_tourn = _run_tournament_gatekeeper(
+                python_exe=args.python,
+                harness=harness,
+                model_onnx=cand_onnx,
+                out_dir=t_out,
+                league_cfg=league_cfg,
+                seed=arena_seed + 50000,
+                workers=args.workers,
+                allow_anomalies=True,
+            )
+            tourn_bo3_wr = float(last_tourn.get("bo3_winrate", -1.0))
+            state["last_tournament"] = last_tourn
+            print(
+                f"  [tournament-gate] ok={last_tourn.get('ok')} bo3_wr={tourn_bo3_wr:.3f} "
+                f"replays={len(last_tourn.get('replay_files', []))} t={last_tourn.get('wall_s', 0)}s",
+                flush=True,
+            )
 
         prev_best_heur = float(state.get("best_heuristic_wr", 0.0))
+        prev_champ_second_wr = float(state.get("champion_going_second_wr", -1.0))
         gate = _evaluate_promotion_gate(
             vs_champ_wr=vs_champ_wr,
             vs_heur_wr=vs_heur_wr,
             vs_rand_wr=vs_rand_wr,
             promote_threshold=args.promote_threshold,
             prev_best_heur=prev_best_heur,
+            going_second_wr=arena_gs_wr,
+            prev_champ_second_wr=prev_champ_second_wr,
+            holdout_wr=holdout_heur_wr,
+            bo3_wr=tourn_bo3_wr,
+            league_cfg=league_cfg,
         )
         rand_floor = gate["rand_floor"]
         heur_floor = gate["heur_floor"]
         raw_promote = gate["raw_promote"]
         promoted = gate["promoted"]
+        if gate.get("composite_blockers"):
+            print(
+                f"  [composite-gate] blocked promotion: {', '.join(gate['composite_blockers'])}",
+                flush=True,
+            )
 
         need_confirm, confirm_reason = _should_confirm_arena(
             vs_champ_wr=vs_champ_wr,
@@ -1486,10 +2002,29 @@ def main() -> int:
             state["pool"] = pool_list
             state["champion_iter"] = it
             state["best_heuristic_wr"] = round(max(prev_best_heur, vs_heur_wr), 6)
+            state["champion_going_second_wr"] = round(arena_gs_wr, 4)
+            league.register_checkpoint(
+                checkpoint_id=f"champ_{iter_tag}",
+                path=pool_copy,
+                iter_idx=it,
+                tag="champion",
+                elo=league.latest_elo,
+                agent_kind="onnx_pv",
+            )
 
-        # Step 4: Persist metrics.csv, state.json, and prune old shards
+        # Step 4: Persist metrics.csv, state.json, league_pool.json, and prune old shards
+        league_sum = league.summary(top_k_hardest=3)
         state["iter"] = it
         state["total_games"] = int(state.get("total_games", 0)) + games_collected
+        state["overall_winrate"] = round(vs_heur_wr, 4)
+        state["going_first_winrate"] = round(arena_gf_wr, 4)
+        state["going_second_winrate"] = round(arena_gs_wr, 4)
+        state["holdout_winrate"] = round(holdout_heur_wr, 4) if holdout_heur_wr >= 0.0 else -1.0
+        state["avg_turns"] = rollout_avg_turns
+        state["stall_timeout_rate"] = rollout_stall_rate
+        state["rollout_throughput"] = rollout_throughput
+        state["league_summary"] = league_sum
+        state["deck_tier_summary"] = deck_tier_pool.summary()
         session_elapsed_sec = time.monotonic() - session_t0
         total_elapsed_sec = prior_elapsed_sec + session_elapsed_sec
         state["total_elapsed_sec"] = round(total_elapsed_sec, 2)
@@ -1512,6 +2047,12 @@ def main() -> int:
             "vs_heur_wr": round(vs_heur_wr, 4),
             "vs_rand_wr": round(vs_rand_wr, 4),
             "holdout_heur_wr": round(holdout_heur_wr, 4) if holdout_heur_wr >= 0.0 else -1,
+            "going_first_winrate": round(arena_gf_wr, 4),
+            "going_second_winrate": round(arena_gs_wr, 4),
+            "avg_turns": rollout_avg_turns,
+            "stall_timeout_rate": rollout_stall_rate,
+            "rollout_throughput": rollout_throughput,
+            "league_pool_size": league_sum.get("pool_size", 0),
             "deck_pool_size": len(deck_list),
             "promoted": int(promoted),
             "elapsed_hours": round(total_elapsed_hours, 4),
@@ -1520,20 +2061,6 @@ def main() -> int:
 
         pruned = _prune_old_shards(shards_dir, keep_shards)
         _cleanup_jsonl_in_dir(tmp_dir)
-        if args.tournament_every > 0 and (it % args.tournament_every == 0):
-            t_script = Path(__file__).resolve().parent / "run_tournament.py"
-            t_out = work_dir / "tournaments" / iter_tag
-            if t_script.exists():
-                print(f"  [tournament] running M8 check -> {t_out}", flush=True)
-                subprocess.run(
-                    [
-                        args.python, str(t_script),
-                        "--preset", "m8_stress",
-                        "--out-dir", str(t_out),
-                        "--model", str(champion_onnx),
-                    ],
-                    check=False,
-                )
         iter_wall_s = round(time.monotonic() - iter_t0, 2)
         hold_str = f"{holdout_heur_wr:.3f}" if holdout_heur_wr >= 0.0 else "N/A"
         print(

@@ -554,7 +554,8 @@ int RunAnalyzeYrpJsonMode(
     cfg.cdb_path = cdb_path;
     cfg.script_dir = "third_party/ygopro-scripts";
     cfg.extra_script_dir = extra_script_dir;
-    cfg.seed = doc.value("seed", 42U);
+    cfg.seed = static_cast<uint64_t>(doc.value("seed", 42ULL));
+    cfg.shuffle_decks_on_start = false; // .yrp decks are already post-shuffle
     cfg.start_lp = doc.value("start_lp", 8000U);
     cfg.start_hand = doc.value("start_hand", 5U);
     cfg.draw_count = doc.value("draw_count", 1U);
@@ -706,9 +707,106 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
 
 } // namespace
 
+static void AppendU32LeMain(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
+}
+
+static bool WriteYrp3dFromDuelResult(
+    const std::filesystem::path& out_path,
+    uint64_t seed64,
+    const ygo_ai::DuelConfig& cfg,
+    const ygo_ai::DuelResult& r,
+    const std::string& p0_name,
+    const std::string& p1_name) {
+    if (r.shuffled_main0.empty() || r.shuffled_main1.empty()) {
+        return false;
+    }
+    auto enc_utf16 = [](const std::string& s, size_t nbytes) {
+        std::vector<uint8_t> out(nbytes, 0);
+        size_t pos = 0;
+        for (unsigned char ch : s) {
+            if (pos + 2 >= nbytes) break;
+            if (ch < 0x80U) {
+                out[pos] = ch;
+                pos += 2;
+            }
+        }
+        return out;
+    };
+    std::vector<uint8_t> payload;
+    payload.reserve(1024 + r.recorded_actions.size() * 8);
+    auto n0 = enc_utf16(p0_name, 40);
+    auto n1 = enc_utf16(p1_name, 40);
+    payload.insert(payload.end(), n0.begin(), n0.end());
+    payload.insert(payload.end(), n1.begin(), n1.end());
+    AppendU32LeMain(payload, cfg.start_lp);
+    AppendU32LeMain(payload, cfg.start_hand);
+    AppendU32LeMain(payload, cfg.draw_count);
+    AppendU32LeMain(payload, cfg.duel_opt & ~0x10U); // forbid DUEL_PSEUDO_SHUFFLE (0x10)
+    AppendU32LeMain(payload, static_cast<uint32_t>(r.shuffled_main0.size()));
+    for (uint32_t c : r.shuffled_main0) AppendU32LeMain(payload, c);
+    AppendU32LeMain(payload, static_cast<uint32_t>(r.extra0.size()));
+    for (uint32_t c : r.extra0) AppendU32LeMain(payload, c);
+    AppendU32LeMain(payload, static_cast<uint32_t>(r.shuffled_main1.size()));
+    for (uint32_t c : r.shuffled_main1) AppendU32LeMain(payload, c);
+    AppendU32LeMain(payload, static_cast<uint32_t>(r.extra1.size()));
+    for (uint32_t c : r.extra1) AppendU32LeMain(payload, c);
+    for (const auto& act : r.recorded_actions) {
+        if (act.is_bytes) {
+            if (act.responseb.empty() || act.responseb.size() > 255U) continue;
+            payload.push_back(static_cast<uint8_t>(act.responseb.size()));
+            payload.insert(payload.end(), act.responseb.begin(), act.responseb.end());
+        } else {
+            uint8_t b[4]{};
+            const int32_t iv = act.responsei;
+            std::memcpy(b, &iv, 4);
+            payload.push_back(4U);
+            payload.insert(payload.end(), b, b + 4);
+        }
+    }
+    std::vector<uint8_t> yrp1;
+    yrp1.reserve(32 + payload.size());
+    AppendU32LeMain(yrp1, 0x31707279U); // 'yrp1'
+    AppendU32LeMain(yrp1, 0x1360U);
+    AppendU32LeMain(yrp1, 0U); // uncompressed
+    AppendU32LeMain(yrp1, static_cast<uint32_t>(seed64 ^ (seed64 >> 32)));
+    AppendU32LeMain(yrp1, static_cast<uint32_t>(payload.size()));
+    AppendU32LeMain(yrp1, 0U);
+    yrp1.insert(yrp1.end(), 8, 0U);
+    yrp1.insert(yrp1.end(), payload.begin(), payload.end());
+
+    // Wrap inside standard MDPro3 .yrp3d YRP3D_MSG_REPLAY (0xE7) packet
+    std::vector<uint8_t> yrp3d;
+    yrp3d.reserve(5 + yrp1.size());
+    yrp3d.push_back(0xE7U);
+    AppendU32LeMain(yrp3d, static_cast<uint32_t>(yrp1.size()));
+    yrp3d.insert(yrp3d.end(), yrp1.begin(), yrp1.end());
+
+    std::error_code ec;
+    if (out_path.has_parent_path()) {
+        std::filesystem::create_directories(out_path.parent_path(), ec);
+    }
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs.write(reinterpret_cast<const char*>(yrp3d.data()), static_cast<std::streamsize>(yrp3d.size()));
+    return ofs.good();
+}
+
+static uint64_t MixSeed64(uint64_t base, uint64_t stream_idx) {
+    uint64_t x = base ^ (stream_idx * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
 int main(int argc, char* argv[]) {
     int matches = 10;
-    uint32_t base_seed = 20261223;
+    uint64_t base_seed = 20261223ULL;
+    uint32_t max_turns = 200;
+    bool shuffle_decks_on_start = true;
     std::string deck0 = "assets/decks/test_vanilla_p0.ydk";
     std::string deck1 = "assets/decks/test_vanilla_p1.ydk";
     std::string ir_path = "data/card_ir/cards_ir.json";
@@ -723,6 +821,7 @@ int main(int argc, char* argv[]) {
     bool eval_belief = false;
     bool stdio_tensor = false;
     std::string dump_dataset_path;
+    std::string dump_replay_dir;
     bool append_dataset = false;
     double gamma = 0.995;
     std::string onnx_model_path;
@@ -757,7 +856,11 @@ int main(int argc, char* argv[]) {
         if (arg == "--matches" && i + 1 < argc) {
             matches = std::stoi(argv[++i]);
         } else if (arg == "--seed" && i + 1 < argc) {
-            base_seed = static_cast<uint32_t>(std::stoul(argv[++i]));
+            base_seed = static_cast<uint64_t>(std::stoull(argv[++i]));
+        } else if (arg == "--max-turns" && i + 1 < argc) {
+            max_turns = std::max<uint32_t>(1U, static_cast<uint32_t>(std::stoul(argv[++i])));
+        } else if (arg == "--no-shuffle-on-start") {
+            shuffle_decks_on_start = false;
         } else if (arg == "--deck0" && i + 1 < argc) {
             deck0 = argv[++i];
         } else if (arg == "--deck1" && i + 1 < argc) {
@@ -786,6 +889,8 @@ int main(int argc, char* argv[]) {
             stdio_tensor = true;
         } else if (arg == "--dump-dataset" && i + 1 < argc) {
             dump_dataset_path = argv[++i];
+        } else if (arg == "--dump-replay-dir" && i + 1 < argc) {
+            dump_replay_dir = argv[++i];
         } else if (arg == "--append-dataset") {
             append_dataset = true;
         } else if (arg == "--gamma" && i + 1 < argc) {
@@ -894,7 +999,7 @@ int main(int argc, char* argv[]) {
                                      ? p1_kind
                                      : std::string("ir_heuristic");
             hcfg.p1_onnx_model_path = !p1_onnx_model_path.empty() ? p1_onnx_model_path : onnx_model_path;
-            hcfg.seed = base_seed;
+            hcfg.seed = static_cast<uint32_t>(base_seed ^ (base_seed >> 32));
             hcfg.server_version = tcp_host_version;
             hcfg.enforce_version = tcp_host_enforce_version;
             hcfg.host_copilot_driver = host_copilot_driver;
@@ -923,7 +1028,8 @@ int main(int argc, char* argv[]) {
 
     const bool stdio_mode = (p0_kind == "stdio" || p1_kind == "stdio");
     const bool need_record = (p0_kind == "rollout_search" || p1_kind == "rollout_search" ||
-                              p0_kind == "neural_search" || p1_kind == "neural_search");
+                              p0_kind == "neural_search" || p1_kind == "neural_search" ||
+                              !dump_replay_dir.empty());
     const bool need_p0_onnx = (p0_kind == "onnx_pv" || p0_kind == "neural_search");
     const bool need_p1_onnx = (p1_kind == "onnx_pv" || p1_kind == "neural_search");
     if (p0_onnx_model_path.empty()) p0_onnx_model_path = onnx_model_path;
@@ -969,6 +1075,11 @@ int main(int argc, char* argv[]) {
     int wins_seat[3] = {0, 0, 0}; // p0_seat, p1_seat, draw
     int agent_a_wins = 0;
     int agent_b_wins = 0;
+    int going_first_wins_a = 0;
+    int going_first_games_a = 0;
+    int going_second_wins_a = 0;
+    int going_second_games_a = 0;
+    int stall_timeout_count = 0;
     int agent_a_match_wins = 0;
     int agent_b_match_wins = 0;
     int match_draws = 0;
@@ -1025,7 +1136,7 @@ int main(int argc, char* argv[]) {
     const ygo_ai::DeckData base_deck_a = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck0) : ygo_ai::DeckData{};
     const ygo_ai::DeckData base_deck_b = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck1) : ygo_ai::DeckData{};
 
-    auto run_one = [&](uint32_t seed,
+    auto run_one = [&](uint64_t seed,
                        bool swapped,
                        const ygo_ai::DeckData* deck_a_ovr,
                        const ygo_ai::DeckData* deck_b_ovr,
@@ -1033,14 +1144,14 @@ int main(int argc, char* argv[]) {
                        int game_idx,
                        int side_swaps_a,
                        int side_swaps_b) -> int {
-        const bool is_identical_mirror = (deck0 == deck1) && (p0_kind == p1_kind) && (p0_model == p1_model) &&
-                                         (!deck_a_ovr && !deck_b_ovr);
         ygo_ai::DuelConfig cfg;
         cfg.cdb_path = cdb_path;
         cfg.script_dir = "third_party/ygopro-scripts";
         cfg.extra_script_dir = extra_script_dir;
         cfg.deck0_path = swapped ? deck1 : deck0;
         cfg.deck1_path = swapped ? deck0 : deck1;
+        cfg.max_turns = max_turns;
+        cfg.shuffle_decks_on_start = shuffle_decks_on_start;
         const ygo_ai::DeckData* seat0_ovr = swapped ? deck_b_ovr : deck_a_ovr;
         const ygo_ai::DeckData* seat1_ovr = swapped ? deck_a_ovr : deck_b_ovr;
         if (seat0_ovr && !seat0_ovr->main.empty()) {
@@ -1051,8 +1162,8 @@ int main(int argc, char* argv[]) {
             cfg.use_deck1_override = true;
             cfg.deck1_override = *seat1_ovr;
         }
-        // Perturb shuffle seed only for identical mirror self-play swap-seats to prevent 100% duplicate trajectories
-        cfg.seed = (swapped && is_identical_mirror) ? (seed ^ 0x7F4A7C15U) : seed;
+        // Every duel receives its own distinct 64-bit seed (never reused across paired games).
+        cfg.seed = seed;
         cfg.record_actions = need_record;
         cfg.eval_belief = eval_belief;
 
@@ -1076,9 +1187,10 @@ int main(int argc, char* argv[]) {
         const auto& seat0_model = swapped ? p1_model : p0_model;
         const auto& seat1_model = swapped ? p0_model : p1_model;
         const uint32_t swap_salt = swapped ? 0x9E3779B9U : 0U;
+        const uint32_t seed32 = static_cast<uint32_t>(seed ^ (seed >> 32));
 
-        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0xA5A5A5A5U ^ swap_salt, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets, search_budget, search_max_ms);
-        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed ^ 0x5A5A5A5AU ^ swap_salt, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets, search_budget, search_max_ms);
+        auto p0 = CreateAgent(seat0_kind, ir_loaded ? &ir_db : nullptr, seed32 ^ 0xA5A5A5A5U ^ swap_salt, "p0", rollout_k, stdio_tensor, seat0_model, nn_temp, search_dets, search_budget, search_max_ms);
+        auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed32 ^ 0x5A5A5A5AU ^ swap_salt, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets, search_budget, search_max_ms);
 
         ygo_ai::DuelRunner runner(cfg);
         const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
@@ -1166,15 +1278,42 @@ int main(int argc, char* argv[]) {
         } else {
             ++wins_seat[2];
         }
+        const bool is_going_first_a = !swapped;
+        if (is_going_first_a) {
+            ++going_first_games_a;
+            if (winner_agent == 0) ++going_first_wins_a;
+        } else {
+            ++going_second_games_a;
+            if (winner_agent == 0) ++going_second_wins_a;
+        }
+        if (r.stall_timeout) {
+            ++stall_timeout_count;
+        }
+
+        std::string saved_replay_file;
+        if (!dump_replay_dir.empty() && !r.recorded_actions.empty()) {
+            std::ostringstream rf;
+            rf << "m" << match_idx << "_g" << game_idx << "_s" << std::hex << cfg.seed << std::dec << ".yrp3d";
+            const std::filesystem::path rp = std::filesystem::path(dump_replay_dir) / rf.str();
+            const std::string p0_nm = seat0_kind;
+            const std::string p1_nm = seat1_kind;
+            if (WriteYrp3dFromDuelResult(rp, cfg.seed, cfg, r, p0_nm, p1_nm)) {
+                saved_replay_file = rp.generic_string();
+            }
+        }
 
         game_records.push_back({
             {"match_idx", match_idx},
             {"game_idx", game_idx},
             {"seed", cfg.seed},
             {"first_agent", swapped ? 1 : 0},
+            {"is_going_first", is_going_first_a},
             {"winner_agent", winner_agent},
             {"turns", r.turns},
             {"decisions", r.decisions},
+            {"stall_timeout", r.stall_timeout},
+            {"opening_hand_p0", r.opening_hand_p0},
+            {"replay_file", saved_replay_file},
             {"t1_finish", r.turns <= 1},
             {"t2_finish", r.turns <= 2},
             {"side_swaps_a", side_swaps_a},
@@ -1235,10 +1374,11 @@ int main(int argc, char* argv[]) {
     const auto t0 = std::chrono::steady_clock::now();
     if (match_format == "bo1") {
         for (int m = 0; m < matches; ++m) {
-            const uint32_t seed = base_seed + static_cast<uint32_t>(m);
-            run_one(seed, false, nullptr, nullptr, m, 0, 0, 0);
+            const uint64_t seed_g1 = MixSeed64(base_seed, static_cast<uint64_t>(m) * 2ULL);
+            run_one(seed_g1, false, nullptr, nullptr, m, 0, 0, 0);
             if (swap_seats) {
-                run_one(seed, true, nullptr, nullptr, m, 1, 0, 0);
+                const uint64_t seed_g2 = MixSeed64(base_seed, static_cast<uint64_t>(m) * 2ULL + 1ULL);
+                run_one(seed_g2, true, nullptr, nullptr, m, 1, 0, 0);
             }
         }
         agent_a_match_wins = agent_a_wins;
@@ -1248,11 +1388,11 @@ int main(int argc, char* argv[]) {
         int match_counter = 0;
         const int rps_loops = swap_seats ? 2 : 1;
         for (int m = 0; m < matches; ++m) {
-            const uint32_t mseed = base_seed + static_cast<uint32_t>(m);
+            const uint64_t mseed = MixSeed64(base_seed, 0x100000ULL + static_cast<uint64_t>(m));
             for (int rf = 0; rf < rps_loops; ++rf) {
                 int games_won_a = 0;
                 int games_won_b = 0;
-                bool a_wins_rps = (((mseed ^ 0x517CC1B7U) & 1U) == 0U);
+                bool a_wins_rps = (((mseed ^ 0x517CC1B7ULL) & 1ULL) == 0ULL);
                 if (rf == 1) a_wins_rps = !a_wins_rps;
                 bool a_first = a_wins_rps ? !p0_prefer_second : p1_prefer_second;
                 ygo_ai::DeckData cur_a;
@@ -1268,7 +1408,7 @@ int main(int argc, char* argv[]) {
                         if (!cur_a.main.empty()) ovr_a = &cur_a;
                         if (!cur_b.main.empty()) ovr_b = &cur_b;
                     }
-                    const uint32_t game_seed = mseed ^ (0x9E3779B9U * static_cast<uint32_t>(g + 1));
+                    const uint64_t game_seed = MixSeed64(mseed, static_cast<uint64_t>(rf * 8 + g + 1));
                     const int w = run_one(game_seed, !a_first, ovr_a, ovr_b, match_counter, g, swaps_a, swaps_b);
                     if (w == 0) {
                         ++games_won_a;
@@ -1313,6 +1453,16 @@ int main(int argc, char* argv[]) {
         {"agent_b_wins", agent_b_wins},
         {"agent_a_win_rate", total_games > 0 ? static_cast<double>(agent_a_wins) / total_games : 0.0},
         {"agent_b_win_rate", total_games > 0 ? static_cast<double>(agent_b_wins) / total_games : 0.0},
+        {"going_first_wins_a", going_first_wins_a},
+        {"going_first_games_a", going_first_games_a},
+        {"going_first_win_rate_a", going_first_games_a > 0 ? static_cast<double>(going_first_wins_a) / going_first_games_a : 0.0},
+        {"going_second_wins_a", going_second_wins_a},
+        {"going_second_games_a", going_second_games_a},
+        {"going_second_win_rate_a", going_second_games_a > 0 ? static_cast<double>(going_second_wins_a) / going_second_games_a : 0.0},
+        {"stall_timeout_count", stall_timeout_count},
+        {"stall_timeout_rate", total_games > 0 ? static_cast<double>(stall_timeout_count) / total_games : 0.0},
+        {"shuffle_decks_on_start", shuffle_decks_on_start},
+        {"max_turns", max_turns},
         {"agent_a_match_wins", agent_a_match_wins},
         {"agent_b_match_wins", agent_b_match_wins},
         {"match_draws", match_draws},

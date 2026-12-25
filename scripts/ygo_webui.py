@@ -1385,6 +1385,41 @@ class WebUIState:
             except OSError:
                 pass
 
+        league_summary: Dict[str, Any] = {}
+        if isinstance(train_state.get("league_summary"), dict):
+            league_summary = dict(train_state["league_summary"])
+        else:
+            lp_path = work_dir / "league_pool.json"
+            if lp_path.is_file():
+                try:
+                    lp_data = json.loads(lp_path.read_text(encoding="utf-8"))
+                    lp_entries = lp_data.get("entries", []) if isinstance(lp_data.get("entries"), list) else []
+                    ranked_lp = sorted(
+                        [e for e in lp_entries if isinstance(e, dict)],
+                        key=lambda x: (float(x.get("winrate_vs_latest", 0.5)), -int(x.get("games_played", 0) or 0)),
+                    )
+                    league_summary = {
+                        "pool_size": len(lp_entries),
+                        "latest_elo": lp_data.get("latest_elo", 1000.0),
+                        "hardest_opponents": ranked_lp[:3],
+                    }
+                except Exception:
+                    league_summary = {}
+
+        def _opt_float(val: Any, default: float = -1.0) -> float:
+            try:
+                return float(val) if val not in (None, "") else default
+            except Exception:
+                return default
+
+        overall_wr_out = _opt_float(train_state.get("overall_winrate", latest_metrics.get("vs_heur_wr") if latest_metrics else -1.0))
+        first_wr_out = _opt_float(train_state.get("going_first_winrate", latest_metrics.get("going_first_winrate") if latest_metrics else -1.0))
+        second_wr_out = _opt_float(train_state.get("going_second_winrate", latest_metrics.get("going_second_winrate") if latest_metrics else -1.0))
+        holdout_wr_out = _opt_float(train_state.get("holdout_winrate", latest_metrics.get("holdout_heur_wr") if latest_metrics else -1.0))
+        avg_turns_out = _opt_float(train_state.get("avg_turns", latest_metrics.get("avg_turns") if latest_metrics else 0.0), 0.0)
+        stall_rate_out = _opt_float(train_state.get("stall_timeout_rate", latest_metrics.get("stall_timeout_rate") if latest_metrics else 0.0), 0.0)
+        throughput_out = _opt_float(train_state.get("rollout_throughput", latest_metrics.get("rollout_throughput") if latest_metrics else 0.0), 0.0)
+
         return {
             "ok": True,
             "replays_1v1": replays_1v1,
@@ -1408,6 +1443,15 @@ class WebUIState:
             "current_iter_hint": current_iter_hint,
             "current_stage": current_stage,
             "best_heur_wr": round(best_heur_wr, 4),
+            "overall_winrate": round(overall_wr_out, 4),
+            "going_first_winrate": round(first_wr_out, 4),
+            "going_second_winrate": round(second_wr_out, 4),
+            "holdout_winrate": round(holdout_wr_out, 4),
+            "avg_turns": round(avg_turns_out, 2),
+            "stall_timeout_rate": round(stall_rate_out, 4),
+            "rollout_throughput": round(throughput_out, 2),
+            "shuffle_fixed_from_iter": train_state.get("shuffle_fixed_from_iter", None),
+            "league_summary": league_summary,
             "latest_metrics": latest_metrics,
             "history": history,
             "active_log_name": active_log_name,
@@ -2910,6 +2954,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <div class="tabular" id="lrl-reload">- · 0次 · -</div>
         </div>
       </div>
+      <div class="grid grid-4" style="gap:10px;margin-top:8px">
+        <div>
+          <div class="kpi-label">先手 / 后手胜率</div>
+          <div class="tabular" id="lrl-first-second">- / -</div>
+        </div>
+        <div>
+          <div class="kpi-label">Holdout 胜率</div>
+          <div class="tabular" id="lrl-holdout">-</div>
+        </div>
+        <div>
+          <div class="kpi-label">平均回合 / 超时率</div>
+          <div class="tabular" id="lrl-stall">- / -</div>
+        </div>
+        <div>
+          <div class="kpi-label">吞吐 / PFSP 池</div>
+          <div class="tabular" id="lrl-league">-</div>
+        </div>
+      </div>
+      <div class="muted" id="lrl-hardest" style="margin-top:6px;font-size:12px">PFSP 最难快照: -</div>
       <div id="lrl-metrics-wrap" style="margin-top:12px;display:none">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:4px;font-size:12px;flex-wrap:wrap;gap:6px">
           <span class="muted">胜率趋势：<span style="color:var(--md-primary,#a8c7fa)">━ vs ir_heuristic</span> · <span style="opacity:.75">┄ holdout</span> · <span style="color:#6dd58c">● 晋级</span></span>
@@ -3820,6 +3883,28 @@ async function loadLiveRlStatus() {
     if ($('lrl-reload')) {
       const t = data.serve_last_reload_at ? data.serve_last_reload_at.slice(11, 19) : '-';
       $('lrl-reload').textContent = `${data.serve_model_sha8 || '-'} · ${data.serve_reload_count || 0}次 · ${t}`;
+    }
+    const fmtOptPct = v => (v === null || v === undefined || Number(v) < 0) ? '-' : `${(Number(v) * 100).toFixed(1)}%`;
+    if ($('lrl-first-second')) {
+      $('lrl-first-second').textContent = `${fmtOptPct(data.going_first_winrate)} / ${fmtOptPct(data.going_second_winrate)}`;
+    }
+    if ($('lrl-holdout')) {
+      $('lrl-holdout').textContent = fmtOptPct(data.holdout_winrate);
+    }
+    if ($('lrl-stall')) {
+      const tAvg = Number(data.avg_turns || 0) > 0 ? Number(data.avg_turns).toFixed(1) : '-';
+      $('lrl-stall').textContent = `${tAvg} / ${fmtOptPct(data.stall_timeout_rate)}`;
+    }
+    const ls = data.league_summary || {};
+    if ($('lrl-league')) {
+      const tp = Number(data.rollout_throughput || 0) > 0 ? `${Number(data.rollout_throughput).toFixed(1)}局/分` : '-';
+      $('lrl-league').textContent = `${tp} · 池${ls.pool_size ?? '-'}`;
+    }
+    if ($('lrl-hardest')) {
+      const hs = Array.isArray(ls.hardest_opponents) ? ls.hardest_opponents.slice(0, 3) : [];
+      $('lrl-hardest').textContent = hs.length
+        ? 'PFSP 最难快照: ' + hs.map(h => `${h.checkpoint_id}(${(Number(h.winrate_vs_latest ?? 0.5)*100).toFixed(1)}%)`).join(' · ')
+        : 'PFSP 最难快照: -';
     }
     const mw = $('lrl-metrics-wrap');
     if (mw && Array.isArray(data.history) && data.history.length >= 2) {

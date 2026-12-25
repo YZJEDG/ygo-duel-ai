@@ -439,7 +439,19 @@ void EvaluateBeliefSideChannel(intptr_t pduel,
     }
 }
 
-intptr_t CreateAndStartDuel(const DuelConfig& cfg) {
+inline uint64_t SplitMix64(uint64_t& x) {
+    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+intptr_t CreateAndStartDuel(
+    const DuelConfig& cfg,
+    std::vector<uint32_t>* out_main0 = nullptr,
+    std::vector<uint32_t>* out_main1 = nullptr,
+    std::vector<uint32_t>* out_extra0 = nullptr,
+    std::vector<uint32_t>* out_extra1 = nullptr) {
     if (!EnsureEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir)) {
         return 0;
     }
@@ -453,26 +465,51 @@ intptr_t CreateAndStartDuel(const DuelConfig& cfg) {
         return 0;
     }
 
-    intptr_t pd = create_duel(cfg.seed);
+    // Expand 64-bit seed into full SEED_COUNT (8 x 32-bit = 256-bit) sequence for create_duel_v2.
+    uint64_t sm_state = cfg.seed;
+    uint32_t seed_seq[SEED_COUNT]{};
+    for (int i = 0; i < SEED_COUNT; i += 2) {
+        const uint64_t w = SplitMix64(sm_state);
+        seed_seq[i] = static_cast<uint32_t>(w & 0xFFFFFFFFULL);
+        if (i + 1 < SEED_COUNT) {
+            seed_seq[i + 1] = static_cast<uint32_t>((w >> 32) & 0xFFFFFFFFULL);
+        }
+    }
+    intptr_t pd = create_duel_v2(seed_seq);
     if (pd == 0) {
         return 0;
     }
     set_player_info(pd, 0, cfg.start_lp, cfg.start_hand, cfg.draw_count);
     set_player_info(pd, 1, cfg.start_lp, cfg.start_hand, cfg.draw_count);
 
-    for (auto it = d0.main.rbegin(); it != d0.main.rend(); ++it) {
+    std::vector<uint32_t> main0 = d0.main;
+    std::vector<uint32_t> main1 = d1.main;
+    if (cfg.shuffle_decks_on_start) {
+        // ygopro-core start_duel() draws immediately without shuffling; shuffle copies deterministically here.
+        std::mt19937_64 deck_rng(SplitMix64(sm_state));
+        std::shuffle(main0.begin(), main0.end(), deck_rng);
+        std::shuffle(main1.begin(), main1.end(), deck_rng);
+    }
+    if (out_main0) *out_main0 = main0;
+    if (out_main1) *out_main1 = main1;
+    if (out_extra0) *out_extra0 = d0.extra;
+    if (out_extra1) *out_extra1 = d1.extra;
+
+    for (auto it = main0.rbegin(); it != main0.rend(); ++it) {
         new_card(pd, *it, 0, 0, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
     }
     for (auto it = d0.extra.rbegin(); it != d0.extra.rend(); ++it) {
         new_card(pd, *it, 0, 0, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
     }
-    for (auto it = d1.main.rbegin(); it != d1.main.rend(); ++it) {
+    for (auto it = main1.rbegin(); it != main1.rend(); ++it) {
         new_card(pd, *it, 1, 1, LOCATION_DECK, 0, POS_FACEDOWN_DEFENSE);
     }
     for (auto it = d1.extra.rbegin(); it != d1.extra.rend(); ++it) {
         new_card(pd, *it, 1, 1, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE);
     }
-    start_duel(pd, cfg.duel_opt);
+    // Strictly forbid DUEL_PSEUDO_SHUFFLE (0x10) on start_duel so all duels use true RNG shuffling.
+    const uint32_t safe_duel_opt = cfg.duel_opt & ~static_cast<uint32_t>(DUEL_PSEUDO_SHUFFLE);
+    start_duel(pd, safe_duel_opt);
     return pd;
 }
 
@@ -781,7 +818,14 @@ DuelResult DriveDuelLoop(
             case MSG_DRAW: {
                 const uint8_t p = r.ReadU8();
                 const uint8_t count = r.ReadU8();
-                r.Skip(4 * count);
+                if (p == 0 && result.opening_hand_p0.empty() && count > 0 && r.Remaining() >= static_cast<size_t>(4 * count)) {
+                    result.opening_hand_p0.reserve(count);
+                    for (uint8_t di = 0; di < count; ++di) {
+                        result.opening_hand_p0.push_back(r.ReadU32() & 0x7FFFFFFFU);
+                    }
+                } else {
+                    r.Skip(4 * count);
+                }
                 if (!cfg.fast_rollout_mode) {
                     belief_p0.ObserveDraw(p, count);
                     belief_p1.ObserveDraw(p, count);
@@ -1584,6 +1628,9 @@ DuelResult DriveDuelLoop(
         }
     }
 
+    if (!ended && (result.turns > cfg.max_turns || result.decisions > cfg.max_decisions)) {
+        result.stall_timeout = true;
+    }
     result.script_errors = g_env.script_errors - err_before;
     return result;
 }
@@ -1601,8 +1648,9 @@ DuelRunner::~DuelRunner() {
 }
 
 DuelResult DuelRunner::RunRandomMatch(const CardIRDatabase* ir_db) {
-    RandomHeuristicAgent p0(config_.seed ^ 0xA5A5A5A5U);
-    RandomHeuristicAgent p1(config_.seed ^ 0x5A5A5A5AU);
+    const uint32_t s32 = static_cast<uint32_t>(config_.seed ^ (config_.seed >> 32));
+    RandomHeuristicAgent p0(s32 ^ 0xA5A5A5A5U);
+    RandomHeuristicAgent p1(s32 ^ 0x5A5A5A5AU);
     return RunMatch(p0, p1, ir_db);
 }
 
@@ -1611,7 +1659,10 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
         end_duel(pduel_);
         pduel_ = 0;
     }
-    pduel_ = CreateAndStartDuel(config_);
+    std::vector<uint32_t> m0, m1, e0, e1;
+    pduel_ = config_.record_actions
+                 ? CreateAndStartDuel(config_, &m0, &m1, &e0, &e1)
+                 : CreateAndStartDuel(config_);
     if (pduel_ == 0) {
         DuelResult err;
         err.script_errors = 1;
@@ -1620,6 +1671,12 @@ DuelResult DuelRunner::RunMatch(IDecisionAgent& p0, IDecisionAgent& p1, const Ca
     DuelResult r = DriveDuelLoop(
         pduel_, config_, p0, p1, ir_db,
         nullptr, false, 0, 0, 0, false, false);
+    if (config_.record_actions) {
+        r.shuffled_main0 = std::move(m0);
+        r.shuffled_main1 = std::move(m1);
+        r.extra0 = std::move(e0);
+        r.extra1 = std::move(e1);
+    }
     end_duel(pduel_);
     pduel_ = 0;
     return r;
@@ -1715,7 +1772,12 @@ DuelResult DuelRunner::ReplayRawResponses(
     const std::vector<std::vector<uint8_t>>& raw_responses,
     const ReplayDecisionCallback& cb,
     const CardIRDatabase* ir_db) {
-    intptr_t sandbox = CreateAndStartDuel(cfg);
+    // External .yrp replays already store post-shuffle deck order; never re-shuffle them.
+    DuelConfig replay_cfg = cfg;
+    replay_cfg.shuffle_decks_on_start = false;
+    replay_cfg.record_actions = false;
+    replay_cfg.fast_rollout_mode = false;
+    intptr_t sandbox = CreateAndStartDuel(replay_cfg);
     if (sandbox == 0) {
         DuelResult err;
         err.script_errors = 1;
@@ -1737,8 +1799,6 @@ DuelResult DuelRunner::ReplayRawResponses(
     }
     RandomHeuristicAgent dummy0(0);
     RandomHeuristicAgent dummy1(1);
-    DuelConfig replay_cfg = cfg;
-    replay_cfg.record_actions = false;
     DuelResult r = DriveDuelLoop(
         sandbox, replay_cfg, dummy0, dummy1, ir_db,
         &prefix, false, 0, 0, 0, false, false, 0, 0, 0, &cb);

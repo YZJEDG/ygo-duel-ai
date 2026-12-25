@@ -8,12 +8,208 @@ import collections
 import concurrent.futures
 import json
 import os
+import random
 import re
 import sqlite3
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+DEFAULT_META_KEYWORDS: Tuple[str, ...] = (
+    "fire_king",
+    "snake_eye",
+    "ryzeal",
+    "maliss",
+    "tenpai",
+    "branded",
+    "yubel",
+    "blue_eyes",
+    "centur_ion",
+    "mitsurugi",
+    "dracotail",
+    "fiendsmith",
+    "memento",
+    "voiceless",
+    "white_forest",
+    "azamina",
+    "yummy",
+    "k9",
+    "kashtira",
+    "tearlaments",
+    "labrynth",
+    "sky_striker",
+    "purrely",
+    "rescue_ace",
+    "vanquish_soul",
+    "unchained",
+    "spright",
+)
+
+
+def infer_default_deck_tier(deck_path: Path | str, meta_keywords: Sequence[str] = DEFAULT_META_KEYWORDS) -> str:
+    """Default heuristic tier classifier ('meta' | 'offmeta') when no manual override is provided."""
+    stem = Path(deck_path).stem.lower()
+    for kw in meta_keywords:
+        if kw and kw in stem:
+            return "meta"
+    return "offmeta"
+
+
+def load_deck_tiers_file(tiers_path: Path | str) -> Dict[str, str]:
+    """Load optional deck tier overrides from JSON or simple YAML ('name: meta|offmeta')."""
+    p = Path(tiers_path)
+    if not p.exists():
+        return {}
+    raw_text = p.read_text(encoding="utf-8")
+    out: Dict[str, str] = {}
+    if p.suffix.lower() == ".json":
+        data = json.loads(raw_text)
+        if isinstance(data, dict):
+            mapping = data.get("decks", data) if isinstance(data.get("decks"), dict) else data
+            for k, v in mapping.items():
+                tier = v.get("tier") if isinstance(v, dict) else v
+                t_norm = str(tier or "").strip().lower()
+                if t_norm in ("meta", "offmeta"):
+                    out[str(k).strip().lower()] = t_norm
+    else:
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or ":" not in s:
+                continue
+            k, v = s.split(":", 1)
+            t_norm = v.strip().strip('"').strip("'").lower()
+            if t_norm in ("meta", "offmeta"):
+                out[k.strip().strip('"').strip("'").lower()] = t_norm
+    return out
+
+
+def _deck_identity_keys(path: Path) -> Tuple[str, str]:
+    """Return (resolved lowercase abs path, lowercase filename) for strict holdout checks."""
+    try:
+        abs_key = str(path.resolve()).lower()
+    except Exception:
+        abs_key = str(path.absolute()).lower()
+    return abs_key, path.name.lower()
+
+
+class DeckTierPool:
+    """Stratified deck pool sampler (50% meta_vs_meta / 30% meta_vs_offmeta / 20% mirror)
+    with strict Holdout zero-leakage assertions.
+    """
+
+    def __init__(
+        self,
+        train_decks: Sequence[Path | str],
+        holdout_decks: Sequence[Path | str] = (),
+        tier_overrides: Optional[Dict[str, str]] = None,
+        tiers_file: Optional[Path | str] = None,
+        meta_vs_meta_ratio: float = 0.50,
+        meta_vs_offmeta_ratio: float = 0.30,
+        mirror_ratio: float = 0.20,
+    ) -> None:
+        self.train_decks: List[Path] = [Path(p) for p in train_decks]
+        self.holdout_decks: List[Path] = [Path(p) for p in holdout_decks]
+        if not self.train_decks:
+            raise ValueError("DeckTierPool requires at least one training deck.")
+
+        self._holdout_abs: Set[str] = set()
+        self._holdout_names: Set[str] = set()
+        for hp in self.holdout_decks:
+            a, n = _deck_identity_keys(hp)
+            self._holdout_abs.add(a)
+            self._holdout_names.add(n)
+
+        # Hard zero-leakage guard: reject any holdout deck inside training pool immediately
+        for tp in self.train_decks:
+            self.assert_not_holdout(tp)
+
+        overrides: Dict[str, str] = {}
+        if tiers_file:
+            overrides.update(load_deck_tiers_file(tiers_file))
+        if tier_overrides:
+            for k, v in tier_overrides.items():
+                t_norm = str(v or "").strip().lower()
+                if t_norm in ("meta", "offmeta"):
+                    overrides[str(k).strip().lower()] = t_norm
+
+        self.deck_tiers: Dict[str, str] = {}
+        self.meta_decks: List[Path] = []
+        self.offmeta_decks: List[Path] = []
+        for tp in self.train_decks:
+            key_name = tp.name.lower()
+            key_stem = tp.stem.lower()
+            tier = overrides.get(key_name) or overrides.get(key_stem) or infer_default_deck_tier(tp)
+            self.deck_tiers[tp.name] = tier
+            if tier == "meta":
+                self.meta_decks.append(tp)
+            else:
+                self.offmeta_decks.append(tp)
+
+        r_mm = max(0.0, float(meta_vs_meta_ratio))
+        r_mo = max(0.0, float(meta_vs_offmeta_ratio))
+        r_mir = max(0.0, float(mirror_ratio))
+        total = r_mm + r_mo + r_mir
+        if total <= 0.0:
+            self.meta_vs_meta_ratio, self.meta_vs_offmeta_ratio, self.mirror_ratio = 0.50, 0.30, 0.20
+        else:
+            self.meta_vs_meta_ratio = r_mm / total
+            self.meta_vs_offmeta_ratio = r_mo / total
+            self.mirror_ratio = r_mir / total
+
+    def assert_not_holdout(self, deck_path: Path | str) -> None:
+        p = Path(deck_path)
+        a, n = _deck_identity_keys(p)
+        if a in self._holdout_abs or n in self._holdout_names:
+            raise ValueError(f"Holdout leakage detected: training pool attempted to use holdout deck '{p}'")
+
+    def get_tier(self, deck_path: Path | str) -> str:
+        name = Path(deck_path).name
+        return self.deck_tiers.get(name, infer_default_deck_tier(deck_path))
+
+    def sample_pair(self, rng: random.Random) -> Tuple[Path, Path, str]:
+        """Return (deck_a, deck_b, matchup_type) where matchup_type in
+        {'meta_vs_meta', 'meta_vs_offmeta', 'mirror'}.
+        """
+        if len(self.train_decks) == 1:
+            d = self.train_decks[0]
+            self.assert_not_holdout(d)
+            return d, d, "mirror"
+
+        u = rng.random()
+        if u < self.meta_vs_meta_ratio and len(self.meta_decks) >= 2:
+            d0, d1 = rng.sample(self.meta_decks, 2)
+            mtype = "meta_vs_meta"
+        elif u < self.meta_vs_meta_ratio + self.meta_vs_offmeta_ratio and self.meta_decks and self.offmeta_decks:
+            d0 = rng.choice(self.meta_decks)
+            d1 = rng.choice(self.offmeta_decks)
+            mtype = "meta_vs_offmeta"
+        elif u >= self.meta_vs_meta_ratio + self.meta_vs_offmeta_ratio:
+            dk = rng.choice(self.train_decks)
+            d0, d1 = dk, dk
+            mtype = "mirror"
+        else:
+            # Smooth fallback when one tier lacks enough decks
+            d0, d1 = rng.sample(self.train_decks, 2)
+            t0, t1 = self.get_tier(d0), self.get_tier(d1)
+            mtype = "meta_vs_meta" if (t0 == "meta" and t1 == "meta") else "meta_vs_offmeta"
+
+        self.assert_not_holdout(d0)
+        self.assert_not_holdout(d1)
+        return d0, d1, mtype
+
+    def summary(self) -> Dict[str, object]:
+        return {
+            "total_train_decks": len(self.train_decks),
+            "meta_count": len(self.meta_decks),
+            "offmeta_count": len(self.offmeta_decks),
+            "holdout_guarded": len(self.holdout_decks),
+            "ratios": {
+                "meta_vs_meta": round(self.meta_vs_meta_ratio, 4),
+                "meta_vs_offmeta": round(self.meta_vs_offmeta_ratio, 4),
+                "mirror": round(self.mirror_ratio, 4),
+            },
+        }
 
 TYPE_MONSTER = 0x1
 TYPE_NORMAL = 0x10

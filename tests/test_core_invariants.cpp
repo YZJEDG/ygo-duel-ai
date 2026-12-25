@@ -9,6 +9,7 @@
 #include "ir/card_ir.h"
 
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -998,6 +999,74 @@ void TestMoveAdviceInvariants(const ygo_ai::CardIRDatabase& ir_db) {
 #endif
 }
 
+void TestPhase0DeckShuffleDiversity(const ygo_ai::CardIRDatabase& ir_db) {
+    std::set<std::vector<uint32_t>> unique_hands;
+    const uint64_t base_seed = 0x20261225ABCDEF01ULL;
+    for (int i = 0; i < 10; ++i) {
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.deck0_path = "assets/decks/fire_king_p0.ydk";
+        cfg.deck1_path = "assets/decks/fire_king_p0.ydk";
+        cfg.seed = base_seed + static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL;
+        cfg.shuffle_decks_on_start = true;
+        cfg.max_turns = 1;
+        cfg.max_decisions = 20;
+        Expect((cfg.duel_opt & DUEL_PSEUDO_SHUFFLE) == 0, "DUEL_PSEUDO_SHUFFLE must be disabled");
+        ygo_ai::IRHeuristicAgent p0(&ir_db, 100 + i);
+        ygo_ai::IRHeuristicAgent p1(&ir_db, 200 + i);
+        const auto r = ygo_ai::DuelRunner(cfg).RunMatch(p0, p1, &ir_db);
+        Expect(r.opening_hand_p0.size() == 5, "Phase 0 opening hand has 5 cards");
+        std::vector<uint32_t> sorted_hand = r.opening_hand_p0;
+        std::sort(sorted_hand.begin(), sorted_hand.end());
+        std::cout << "[INFO] ShuffleTest game " << i << " seed=" << cfg.seed << " hand=[";
+        for (size_t k = 0; k < sorted_hand.size(); ++k) {
+            if (k > 0) std::cout << ",";
+            std::cout << sorted_hand[k];
+        }
+        std::cout << "]\n";
+        unique_hands.insert(sorted_hand);
+    }
+    std::cout << "[INFO] ShuffleTest unique opening hands across 10 games: " << unique_hands.size() << "/10\n";
+    Expect(unique_hands.size() >= 8, "Phase 0: 10 games same deck must produce >= 8 distinct opening hands");
+
+    // Verify no-shuffle mode preserves deterministic deck order (required for .yrp replays)
+    std::vector<uint32_t> fixed_hands[2];
+    for (int i = 0; i < 2; ++i) {
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.deck0_path = "assets/decks/fire_king_p0.ydk";
+        cfg.deck1_path = "assets/decks/fire_king_p0.ydk";
+        cfg.seed = 0x1111222233334444ULL + static_cast<uint64_t>(i);
+        cfg.shuffle_decks_on_start = false;
+        cfg.max_turns = 1;
+        cfg.max_decisions = 20;
+        ygo_ai::IRHeuristicAgent p0(&ir_db, 10 + i);
+        ygo_ai::IRHeuristicAgent p1(&ir_db, 20 + i);
+        const auto r = ygo_ai::DuelRunner(cfg).RunMatch(p0, p1, &ir_db);
+        fixed_hands[i] = r.opening_hand_p0;
+    }
+    Expect(fixed_hands[0] == fixed_hands[1], "no-shuffle replay mode keeps identical opening hand");
+
+    // Verify stall_timeout triggers cleanly when max_turns is exceeded
+    {
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.deck0_path = "assets/decks/test_vanilla_p0.ydk";
+        cfg.deck1_path = "assets/decks/test_vanilla_p1.ydk";
+        cfg.seed = 0xCAFEBABE12345678ULL;
+        cfg.shuffle_decks_on_start = true;
+        cfg.max_turns = 1;
+        cfg.max_decisions = 200;
+        ygo_ai::IRHeuristicAgent p0(&ir_db, 7);
+        ygo_ai::IRHeuristicAgent p1(&ir_db, 8);
+        const auto r = ygo_ai::DuelRunner(cfg).RunMatch(p0, p1, &ir_db);
+        Expect(r.stall_timeout, "max_turns=1 triggers stall_timeout flag");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1008,6 +1077,7 @@ int main() {
         return 1;
     }
 
+    TestPhase0DeckShuffleDiversity(ir_db);
     TestCardIRLoadAndV2(ir_db);
     TestFogOfWarMasking(ir_db);
     TestBeliefEngineInvariants(ir_db);
