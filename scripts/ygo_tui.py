@@ -55,7 +55,7 @@ MDPRO3_DECK_DIR = MDPRO3_ROOT / "deck"
 MDPRO3_REPLAY_DIR = MDPRO3_ROOT / "replay"
 MDPRO3_LFLIST = MDPRO3_ROOT / "Data" / "lflist_merged.conf"
 
-DEFAULT_MODEL = "data/selfplay/m95_teacher_4m/models/champion.onnx"
+DEFAULT_MODEL = "data/selfplay/m11_local/models/champion.onnx"
 DEFAULT_DECK = "assets/decks/fire_king_p0.ydk"
 
 DEFAULT_CONFIG: Dict[str, Any] = {

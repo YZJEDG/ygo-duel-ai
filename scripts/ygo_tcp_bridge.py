@@ -207,7 +207,7 @@ GO_SECOND_DECK_KEYWORDS = (
 HAND_CHOICE_MAP = {"rock": 1, "scissors": 2, "paper": 3}
 
 DEFAULT_CLIENT_VERSION = 0x1360
-DEFAULT_MODEL_PATH = "data/selfplay/m95_teacher_4m/models/champion.onnx"
+DEFAULT_MODEL_PATH = "data/selfplay/m11_local/models/champion.onnx"
 DEFAULT_CDB_PATH = "assets/cards.cdb"
 EXPANSION_MANIFEST_PATH = Path("data/cache/expansions/manifest.json")
 STAPLE_ANNOUNCE_CODES = (14558127, 23434538, 10045474, 89631139, 46986414, 24224830, 65681983, 73642296)

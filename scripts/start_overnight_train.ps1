@@ -42,6 +42,8 @@ param(
     [double]$L1HumanDeckRatio = 0.20,
     [int]$L2MaxReplaysPerGame = 2,
     [double]$L2Temp = 0.45,
+    [switch]$Continuous,
+    [int]$RestartBackoffSec = 30,
     [switch]$DryRun
 )
 
@@ -58,8 +60,21 @@ if ($LiveLoop) {
     }
 }
 
-# Ensure UTF-8 console output without mojibake
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+# 24/7 continuous daemon mode defaults (practically unbounded unless STOP file is present)
+if ($Continuous) {
+    if (-not $PSBoundParameters.ContainsKey("MaxHours")) {
+        $MaxHours = 8760.0
+    }
+    if (-not $PSBoundParameters.ContainsKey("MaxIters")) {
+        $MaxIters = 999999
+    }
+}
+
+# Ensure UTF-8 console output without mojibake (safe when launched without a console handle)
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {
+}
 $env:PYTHONUTF8 = "1"
 $env:PYTHONUNBUFFERED = "1"
 $env:OMP_NUM_THREADS = "1"
@@ -103,6 +118,7 @@ $InitPtAbs = Resolve-RepoPath $InitPt
 $InitOnnxAbs = Resolve-RepoPath $InitOnnx
 $WorkDirAbs = Resolve-RepoPath $WorkDir
 $StateFile = Join-Path $WorkDirAbs "state.json"
+$StopFile = Join-Path $WorkDirAbs "STOP"
 $LogsDir = Join-Path $WorkDirAbs "logs"
 $ReportFile = Join-Path $WorkDirAbs "LATEST_REPORT.md"
 $RelayExportAbs = Resolve-RepoPath $RelayExportPath
@@ -328,6 +344,9 @@ if ($DryRun) {
     if ($ExportRelayOnExit) {
         Write-Host "RelayOut : [DryRun] would run: `"$PythonExe`" $RelayScriptArg export --work-dir $WorkDirArg --out $RelayExportArg --source local" -ForegroundColor Cyan
     }
+    if ($Continuous) {
+        Write-Host "Daemon   : Continuous 24/7 ON (auto-resume + STOP sentinel at '$StopFile', backoff=${RestartBackoffSec}s)" -ForegroundColor Cyan
+    }
     Write-Host "[DryRun] All offline checks passed. Exiting with code 0." -ForegroundColor Cyan
     exit 0
 }
@@ -352,17 +371,73 @@ try {
         }
     }
 
-    $LogWriter.WriteLine("=== START $(Get-Date -Format o) | Mode=$(if ($AutoResume) { 'RESUME' } else { 'FRESH' }) | Arch=$ArchPreset | Agent=$CollectAgent | Workers=$Workers ===")
-    # Avoid PS 5.1 turning native stderr warnings into terminating RemoteException
-    $ErrorActionPreference = "Continue"
-    & $PythonExe @PyArgs 2>&1 | ForEach-Object {
-        $line = "$_"
-        Write-Host $line
-        $LogWriter.WriteLine($line)
+    $Attempt = 0
+    $FastFailStreak = 0
+    while ($true) {
+        $Attempt += 1
+        if ($Continuous -and (Test-Path -LiteralPath $StopFile -PathType Leaf)) {
+            $msg = "=== STOP SENTINEL DETECTED ($StopFile) at $(Get-Date -Format o), exiting cleanly ==="
+            Write-Host $msg -ForegroundColor Yellow
+            $LogWriter.WriteLine($msg)
+            $ExitCode = 0
+            break
+        }
+        $CurAutoResume = Test-Path -LiteralPath $StateFile -PathType Leaf
+        $CurPyArgs = @($PyArgs)
+        if ($Attempt -gt 1 -and $CurAutoResume -and ($CurPyArgs -notcontains "--resume")) {
+            # Switch from FRESH START args to --resume on subsequent restarts
+            $filtered = @()
+            for ($i = 0; $i -lt $CurPyArgs.Count; $i++) {
+                if ($CurPyArgs[$i] -eq "--init-pt" -or $CurPyArgs[$i] -eq "--init-onnx") {
+                    $i += 1
+                    continue
+                }
+                $filtered += $CurPyArgs[$i]
+            }
+            $filtered += "--resume"
+            $CurPyArgs = $filtered
+        }
+        $runStart = Get-Date
+        $LogWriter.WriteLine("=== START $(Get-Date -Format o) | Attempt=$Attempt | Continuous=$Continuous | Mode=$(if ($CurAutoResume) { 'RESUME' } else { 'FRESH' }) | Arch=$ArchPreset | Agent=$CollectAgent | Workers=$Workers ===")
+        # Avoid PS 5.1 turning native stderr warnings into terminating RemoteException
+        $ErrorActionPreference = "Continue"
+        & $PythonExe @CurPyArgs 2>&1 | ForEach-Object {
+            $line = "$_"
+            Write-Host $line
+            $LogWriter.WriteLine($line)
+        }
+        $ExitCode = $LASTEXITCODE
+        $ErrorActionPreference = $PrevEap
+        $runSec = [math]::Round(((Get-Date) - $runStart).TotalSeconds, 1)
+        $LogWriter.WriteLine("=== END $(Get-Date -Format o) | Attempt=$Attempt | RunSec=$runSec | ExitCode=$ExitCode ===")
+
+        if (-not $Continuous) {
+            break
+        }
+        if (Test-Path -LiteralPath $StopFile -PathType Leaf) {
+            $msg = "=== STOP SENTINEL DETECTED ($StopFile) after attempt $Attempt, exiting cleanly ==="
+            Write-Host $msg -ForegroundColor Yellow
+            $LogWriter.WriteLine($msg)
+            $ExitCode = 0
+            break
+        }
+        if ($ExitCode -ne 0 -and $runSec -lt 60) {
+            $FastFailStreak += 1
+            if ($FastFailStreak -ge 5) {
+                $msg = "=== ABORT: 5 consecutive fast failures (<60s), stopping continuous guard ==="
+                Write-Host $msg -ForegroundColor Red
+                $LogWriter.WriteLine($msg)
+                break
+            }
+        } else {
+            $FastFailStreak = 0
+        }
+        $sleepSec = if ($ExitCode -eq 0) { 5 } else { [math]::Max(5, $RestartBackoffSec) }
+        $msg = "=== CONTINUOUS GUARD: retrying in ${sleepSec}s (exit=$ExitCode, run=${runSec}s, fast_fail=$FastFailStreak/5) ==="
+        Write-Host $msg -ForegroundColor Cyan
+        $LogWriter.WriteLine($msg)
+        Start-Sleep -Seconds $sleepSec
     }
-    $ExitCode = $LASTEXITCODE
-    $ErrorActionPreference = $PrevEap
-    $LogWriter.WriteLine("=== END $(Get-Date -Format o) | ExitCode=$ExitCode ===")
 } finally {
     $ErrorActionPreference = $PrevEap
     if ($null -ne $LogWriter) {

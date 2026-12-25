@@ -99,7 +99,7 @@ MSG_CHAIN_DISABLED = 76
 MSG_ATTACK = 110
 
 DEFAULT_HARNESS = "build/headless_harness.exe"
-DEFAULT_MODEL = "data/selfplay/m95_teacher_4m/models/champion.onnx"
+DEFAULT_MODEL = "data/selfplay/m11_local/models/champion.onnx"
 DEFAULT_IR_PATH = "data/card_ir/cards_ir.json"
 
 _ZONE_INDEX = {

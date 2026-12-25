@@ -6,7 +6,7 @@ param(
     [string]$Name = "YGO_AI",
     [string]$RoomPass = "",
     [string]$Deck = "assets/decks/fire_king_modern_ht.ydk",
-    [string]$Model = "data/selfplay/m95_teacher_4m/models/champion.onnx",
+    [string]$Model = "data/selfplay/m11_local/models/champion.onnx",
     [string]$Cdb = "assets/cards.cdb",
     [string]$Version = "0x1360",
     [int]$TopK = 3,

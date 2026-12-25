@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import collections
+import csv
 import datetime
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -1104,6 +1106,97 @@ class WebUIState:
                 train_pid = 0
                 train_alive = False
 
+        # Read-only metrics.csv history (last 40 iterations)
+        work_dir = REPO_ROOT / "data" / "selfplay" / "m11_local"
+        metrics_path = work_dir / "metrics.csv"
+        history: List[Dict[str, Any]] = []
+        best_heur_wr = 0.0
+        if metrics_path.is_file():
+            try:
+                with metrics_path.open("r", encoding="utf-8", errors="replace", newline="") as mf:
+                    reader = csv.DictReader(mf)
+                    all_rows: List[Dict[str, Any]] = []
+                    for r in reader:
+                        try:
+                            it = int(r.get("iter", 0) or 0)
+                            hv = float(r.get("vs_heur_wr", 0.0) or 0.0)
+                            if hv > best_heur_wr:
+                                best_heur_wr = hv
+                            all_rows.append(
+                                {
+                                    "iter": it,
+                                    "total_games": int(r.get("total_games", 0) or 0),
+                                    "train_sec": round(float(r.get("train_sec", 0.0) or 0.0), 1),
+                                    "val_loss": round(float(r.get("best_val_loss", 0.0) or 0.0), 4),
+                                    "val_acc": round(float(r.get("val_acc", 0.0) or 0.0), 4),
+                                    "vs_champ_wr": round(float(r.get("vs_champ_wr", 0.0) or 0.0), 4),
+                                    "vs_heur_wr": round(hv, 4),
+                                    "vs_rand_wr": round(float(r.get("vs_rand_wr", 0.0) or 0.0), 4),
+                                    "holdout_heur_wr": round(float(r.get("holdout_heur_wr", 0.0) or 0.0), 4),
+                                    "promoted": int(r.get("promoted", 0) or 0),
+                                }
+                            )
+                        except (TypeError, ValueError):
+                            continue
+                    history = all_rows[-40:]
+            except OSError:
+                pass
+        latest_metrics: Optional[Dict[str, Any]] = history[-1] if history else None
+
+        # Read-only tail of latest train_*.log (last 16KB, O(1) cost)
+        logs_dir = work_dir / "logs"
+        active_log_name = ""
+        log_tail: List[str] = []
+        log_updated_at = ""
+        log_age_sec: Optional[int] = None
+        current_iter_hint = 0
+        current_stage = "未启动" if not train_alive else "运行中"
+
+        if logs_dir.is_dir():
+            try:
+                candidates = [p for p in logs_dir.glob("train_*.log") if p.is_file()]
+                if candidates:
+                    latest_log = max(candidates, key=lambda p: p.stat().st_mtime)
+                    active_log_name = latest_log.name
+                    st_log = latest_log.stat()
+                    log_updated_at = datetime.datetime.fromtimestamp(st_log.st_mtime).strftime("%H:%M:%S")
+                    log_age_sec = max(0, int(time.time() - st_log.st_mtime))
+                    with latest_log.open("rb") as lf:
+                        size = st_log.st_size
+                        if size > 16384:
+                            lf.seek(size - 16384)
+                        raw_tail = lf.read().decode("utf-8", errors="replace")
+                    lines = [ln.rstrip() for ln in raw_tail.splitlines() if ln.strip()]
+                    log_tail = lines[-18:]
+                    for ln in reversed(lines):
+                        m_it = re.search(r"\[iter_(\d+)\]\s*start", ln)
+                        if m_it:
+                            current_iter_hint = int(m_it.group(1))
+                            break
+                    if train_alive:
+                        for ln in reversed(lines):
+                            m_ep = re.search(r"\[epoch\s+(\d+/\d+)\]", ln)
+                            if m_ep:
+                                current_stage = f"模型训练中 (epoch {m_ep.group(1)})"
+                                break
+                            if any(k in ln for k in ("[eval]", "confirm_eval", "vs_heur=", "[promote]", "[onnx]")):
+                                current_stage = "评估 / 导出晋级中"
+                                break
+                            if any(k in ln for k in ("[train]", "[dataset]", "[init]")):
+                                current_stage = "模型训练准备中"
+                                break
+                            if "[shard]" in ln:
+                                current_stage = "写入训练分片中"
+                                break
+                            if "[collect]" in ln or "matchup" in ln or "[live-scan]" in ln:
+                                current_stage = "自博弈采集中"
+                                break
+                            if re.search(r"\[iter_\d+\]\s*start", ln):
+                                current_stage = "自博弈采集中"
+                                break
+            except OSError:
+                pass
+
         return {
             "ok": True,
             "replays_1v1": replays_1v1,
@@ -1123,6 +1216,16 @@ class WebUIState:
             "serve_last_reload_at": str(serve_state.get("last_reload_at", "") or ""),
             "train_pid": train_pid,
             "train_alive": train_alive,
+            "stop_requested": (work_dir / "STOP").is_file(),
+            "current_iter_hint": current_iter_hint,
+            "current_stage": current_stage,
+            "best_heur_wr": round(best_heur_wr, 4),
+            "latest_metrics": latest_metrics,
+            "history": history,
+            "active_log_name": active_log_name,
+            "log_updated_at": log_updated_at,
+            "log_age_sec": log_age_sec,
+            "log_tail": log_tail,
         }
 
     def start_live_rl_loop(self, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1141,6 +1244,12 @@ class WebUIState:
         work_dir = REPO_ROOT / "data" / "selfplay" / "m11_local"
         logs_dir = work_dir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
+        stop_file = work_dir / "STOP"
+        if stop_file.is_file():
+            try:
+                stop_file.unlink()
+            except OSError:
+                pass
         log_path = logs_dir / f"live_rl_detached_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
         pid_path = work_dir / "live_train.pid"
 
@@ -1150,12 +1259,13 @@ class WebUIState:
             "-ExecutionPolicy", "Bypass",
             "-File", str(ps_script),
             "-LiveLoop",
+            "-Continuous",
         ]
         creationflags = 0
         if os.name == "nt":
+            # Avoid combining DETACHED_PROCESS with CREATE_NO_WINDOW (MSDN conflict drops stdout/stderr pipes).
             creationflags = (
-                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             )
         log_fp = log_path.open("a", encoding="utf-8")
@@ -1173,13 +1283,25 @@ class WebUIState:
         finally:
             log_fp.close()
         pid_path.write_text(str(proc.pid), encoding="utf-8")
-        self._log(f"已独立拉起 Live RL 后台训练 (PID={proc.pid}, log={log_path.name})")
+        with self._lock:
+            self._log_locked(f"已独立拉起 24h 永续 Live RL 后台训练 (PID={proc.pid}, log={log_path.name})")
         return {
             "ok": True,
             "pid": proc.pid,
             "log": str(log_path.as_posix()),
             "detached": True,
+            "continuous": True,
         }
+
+    def request_stop_live_rl(self) -> Dict[str, Any]:
+        """Write STOP sentinel so continuous training exits gracefully after the current cycle."""
+        work_dir = REPO_ROOT / "data" / "selfplay" / "m11_local"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        stop_file = work_dir / "STOP"
+        stop_file.write_text(f"stop requested at {datetime.datetime.now().isoformat()}\n", encoding="utf-8")
+        with self._lock:
+            self._log_locked("已写入 Live RL 优雅停止哨兵 (STOP)，当前循环结束后将自动停止")
+        return {"ok": True, "stop_requested": True, "stop_file": str(stop_file.as_posix())}
 
     def get_replays_snapshot(self) -> Dict[str, Any]:
         raw_items = ygo_tui.scan_replays(
@@ -2569,13 +2691,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div id="live-rl-card" class="card" style="margin-bottom:14px">
-      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
-        <div class="row" style="align-items:center;gap:10px">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+        <div class="row" style="align-items:center;gap:10px;flex-wrap:wrap">
           <h3 style="margin:0">Live RL Loop</h3>
           <span class="badge warn" id="lrl-train-badge">训练未启动</span>
+          <span class="badge info" id="lrl-stage-badge" style="display:none">-</span>
           <span class="muted tabular" id="lrl-model-meta">代数: - · hash: -</span>
         </div>
-        <button id="btn-lrl-start" class="tonal">启动 Live RL（后台独立）</button>
+        <div class="row" style="gap:8px">
+          <button id="btn-lrl-start" class="tonal">启动 24h 永续训练</button>
+          <button id="btn-lrl-stop" class="small" style="display:none">优雅停止</button>
+        </div>
       </div>
       <div class="grid grid-4" style="gap:10px">
         <div>
@@ -2595,8 +2721,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <div class="tabular" id="lrl-reload">- · 0次 · -</div>
         </div>
       </div>
+      <div id="lrl-metrics-wrap" style="margin-top:12px;display:none">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:4px;font-size:12px;flex-wrap:wrap;gap:6px">
+          <span class="muted">胜率趋势：<span style="color:var(--md-primary,#a8c7fa)">━ vs ir_heuristic</span> · <span style="opacity:.75">┄ holdout</span> · <span style="color:#6dd58c">● 晋级</span></span>
+          <span class="muted tabular" id="lrl-latest-stats">-</span>
+        </div>
+        <div id="lrl-chart"></div>
+      </div>
+      <details id="lrl-log-details" open style="margin-top:10px">
+        <summary class="muted" style="cursor:pointer;font-size:12px" id="lrl-log-summary">实时训练日志（每 5 秒刷新）</summary>
+        <pre id="lrl-log-tail" class="code" style="margin:6px 0 0;max-height:170px;overflow:auto;font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-word">等待读取日志...</pre>
+      </details>
       <div class="muted" style="margin-top:8px;font-size:12px">
-        只读聚合状态 · 后台训练以 DETACHED_PROCESS 独立运行，关闭或重启 WebUI 绝不中断训练。
+        只读聚合状态 · 后台训练以独立进程组运行，关闭或重启 WebUI 绝不中断训练。
       </div>
     </div>
 
@@ -3422,6 +3559,35 @@ $('btn-save-cfg').onclick = async () => {
   }
 };
 
+function renderLiveRlChart(history) {
+  const box = $('lrl-chart');
+  if (!box || !Array.isArray(history) || history.length < 2) return;
+  const W = 760, H = 138, padL = 36, padR = 12, padT = 10, padB = 22;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const xOf = i => padL + (i / (history.length - 1)) * plotW;
+  const yOf = v => padT + (1 - Math.max(0, Math.min(1, Number(v || 0)))) * plotH;
+  const heurPts = history.map((d, i) => `${xOf(i).toFixed(1)},${yOf(d.vs_heur_wr).toFixed(1)}`).join(' ');
+  const holdPts = history.map((d, i) => `${xOf(i).toFixed(1)},${yOf(d.holdout_heur_wr).toFixed(1)}`).join(' ');
+  const dots = history.map((d, i) => d.promoted
+    ? `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(d.vs_heur_wr).toFixed(1)}" r="3.6" fill="#6dd58c"><title>iter_${d.iter} 晋级 · vs_heur ${(Number(d.vs_heur_wr||0)*100).toFixed(1)}%</title></circle>`
+    : '').join('');
+  const y50 = yOf(0.5).toFixed(1);
+  const firstIt = history[0].iter, lastIt = history[history.length - 1].iter;
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;border-radius:10px;background:rgba(127,127,127,0.08)">
+    <line x1="${padL}" y1="${padT}" x2="${W-padR}" y2="${padT}" stroke="currentColor" stroke-opacity="0.12" stroke-dasharray="3,3"/>
+    <line x1="${padL}" y1="${y50}" x2="${W-padR}" y2="${y50}" stroke="currentColor" stroke-opacity="0.3" stroke-dasharray="4,4"/>
+    <line x1="${padL}" y1="${padT+plotH}" x2="${W-padR}" y2="${padT+plotH}" stroke="currentColor" stroke-opacity="0.12" stroke-dasharray="3,3"/>
+    <text x="${padL-6}" y="${padT+4}" font-size="10" text-anchor="end" fill="currentColor" opacity="0.6">100%</text>
+    <text x="${padL-6}" y="${Number(y50)+3}" font-size="10" text-anchor="end" fill="currentColor" opacity="0.6">50%</text>
+    <text x="${padL-6}" y="${padT+plotH+3}" font-size="10" text-anchor="end" fill="currentColor" opacity="0.6">0%</text>
+    <polyline fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.3" stroke-dasharray="4,3" points="${holdPts}"/>
+    <polyline fill="none" stroke="var(--md-primary,#a8c7fa)" stroke-width="2" points="${heurPts}"/>
+    ${dots}
+    <text x="${padL}" y="${H-5}" font-size="10" fill="currentColor" opacity="0.55">iter_${firstIt}</text>
+    <text x="${W-padR}" y="${H-5}" font-size="10" text-anchor="end" fill="currentColor" opacity="0.55">iter_${lastIt}</text>
+  </svg>`;
+}
+
 async function loadLiveRlStatus() {
   try {
     const { status, data } = await api('/api/live-rl/status');
@@ -3431,9 +3597,20 @@ async function loadLiveRlStatus() {
       tb.textContent = data.train_alive ? `后台训练运行中 (PID=${data.train_pid})` : '训练未启动';
       tb.className = 'badge ' + (data.train_alive ? 'ok' : 'warn');
     }
+    const sbStage = $('lrl-stage-badge');
+    if (sbStage) {
+      if (data.train_alive && data.current_stage) {
+        const itTxt = data.current_iter_hint ? ` · iter_${String(data.current_iter_hint).padStart(4, '0')}` : '';
+        sbStage.textContent = data.current_stage + itTxt;
+        sbStage.style.display = '';
+      } else {
+        sbStage.style.display = 'none';
+      }
+    }
     const mm = $('lrl-model-meta');
     if (mm) {
-      mm.textContent = `代数: iter${data.champion_iter || 0}/${data.train_iter || 0} · champion: ${data.champion_sha8 || '-'}`;
+      const games = Number(data.train_total_games || 0).toLocaleString();
+      mm.textContent = `代数: iter${data.champion_iter || 0}/${data.train_iter || 0} · ${games}局 · champion: ${data.champion_sha8 || '-'}`;
     }
     if ($('lrl-replays')) $('lrl-replays').textContent = `${data.replays_1v1 || 0} / ${data.replays_tag || 0}`;
     if ($('lrl-samples')) $('lrl-samples').textContent = `${data.human_samples || 0} / ${data.human_unique_decks || 0}`;
@@ -3442,15 +3619,67 @@ async function loadLiveRlStatus() {
       const t = data.serve_last_reload_at ? data.serve_last_reload_at.slice(11, 19) : '-';
       $('lrl-reload').textContent = `${data.serve_model_sha8 || '-'} · ${data.serve_reload_count || 0}次 · ${t}`;
     }
+    const mw = $('lrl-metrics-wrap');
+    if (mw && Array.isArray(data.history) && data.history.length >= 2) {
+      mw.style.display = '';
+      renderLiveRlChart(data.history);
+      const lm = data.latest_metrics || {};
+      const st = $('lrl-latest-stats');
+      if (st) {
+        st.textContent = `最新 iter_${lm.iter ?? '-'} · loss ${Number(lm.val_loss||0).toFixed(4)} · acc ${(Number(lm.val_acc||0)*100).toFixed(1)}% · vs_heur ${(Number(lm.vs_heur_wr||0)*100).toFixed(1)}% (峰值 ${(Number(data.best_heur_wr||0)*100).toFixed(1)}%) · 耗时 ${lm.train_sec ?? '-'}s`;
+      }
+    }
+    const sum = $('lrl-log-summary');
+    if (sum) {
+      if (data.active_log_name) {
+        const ageTxt = (data.log_age_sec !== null && data.log_age_sec !== undefined) ? ` (${data.log_age_sec}s 前)` : '';
+        sum.textContent = `实时训练日志: ${data.active_log_name} · 更新于 ${data.log_updated_at || '-'}${ageTxt}`;
+      } else {
+        sum.textContent = '实时训练日志（暂无日志文件）';
+      }
+    }
+    const tailEl = $('lrl-log-tail');
+    if (tailEl) {
+      const nearBottom = (tailEl.scrollHeight - tailEl.scrollTop - tailEl.clientHeight) < 36;
+      const txt = Array.isArray(data.log_tail) && data.log_tail.length
+        ? data.log_tail.join('\n')
+        : '暂无训练日志输出。';
+      if (tailEl.textContent !== txt) {
+        tailEl.textContent = txt;
+        if (nearBottom) tailEl.scrollTop = tailEl.scrollHeight;
+      }
+    }
     const sb = $('btn-lrl-start');
     if (sb) sb.disabled = !!data.train_alive;
+    const stb = $('btn-lrl-stop');
+    if (stb) {
+      stb.style.display = data.train_alive ? '' : 'none';
+      stb.disabled = !!data.stop_requested;
+      stb.textContent = data.stop_requested ? '已请求停止...' : '优雅停止';
+    }
   } catch (e) {}
+}
+
+if ($('btn-lrl-stop')) {
+  $('btn-lrl-stop').onclick = async () => {
+    try {
+      const { status, data } = await api('/api/live-rl/stop', 'POST', {});
+      if (status === 200 && data && data.ok) {
+        toast('已写入 STOP 哨兵，当前轮完成后将优雅停止');
+      } else {
+        toast((data && data.error) || '停止请求失败', true);
+      }
+      loadLiveRlStatus();
+    } catch (e) {
+      toast('停止请求异常: ' + e, true);
+    }
+  };
 }
 
 if ($('btn-lrl-start')) {
   $('btn-lrl-start').onclick = async () => {
     try {
-      const { status, data } = await api('/api/live-rl/start', { method: 'POST', body: {} });
+      const { status, data } = await api('/api/live-rl/start', 'POST', {});
       if (status === 200 && data && data.ok) {
         toast(`已独立启动 Live RL (PID=${data.pid})`);
       } else {
@@ -3885,6 +4114,9 @@ def make_handler(state: WebUIState):
                 self._send_json(code, res)
             elif path == "/api/live-rl/start":
                 res = state.start_live_rl_loop(body)
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/live-rl/stop":
+                res = state.request_stop_live_rl()
                 self._send_json(200 if res.get("ok") else 400, res)
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
