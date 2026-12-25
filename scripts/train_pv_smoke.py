@@ -777,12 +777,13 @@ def evaluate(
     device: torch.device,
 ) -> Dict[str, float]:
     model.eval()
-    total_loss_sum = 0.0
-    policy_loss_sum = 0.0
-    value_loss_sum = 0.0
+    total_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    policy_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    value_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
     total_n = 0
     multi_n = 0
-    multi_correct = 0
+    multi_correct = torch.zeros((), device=device, dtype=torch.int64)
+    use_history = bool(getattr(model, "use_history", False))
 
     with torch.no_grad():
         for batch in loader:
@@ -795,30 +796,30 @@ def evaluate(
             tz = batch["target_z"].to(device, non_blocking=True)
             ac = batch["action_counts"].to(device, non_blocking=True)
 
-            if getattr(model, "use_history", False):
+            if use_history:
                 h = batch["history"].to(device, non_blocking=True)
                 hm = batch["history_mask"].to(device, non_blocking=True)
                 logits, value = model(g, e, em, a, am, h, hm)
             else:
                 logits, value = model(g, e, em, a, am)
             total_l, pol_l, val_l = compute_losses(logits, value, ta, tz, ac)
-            bsz = g.shape[0]
-            total_loss_sum += float(total_l.item()) * bsz
-            policy_loss_sum += float(pol_l.item()) * bsz
-            value_loss_sum += float(val_l.item()) * bsz
+            bsz = int(g.shape[0])
+            total_loss_sum += total_l.detach().to(torch.float64) * bsz
+            policy_loss_sum += pol_l.detach().to(torch.float64) * bsz
+            value_loss_sum += val_l.detach().to(torch.float64) * bsz
             total_n += bsz
 
             mm = ac > 1
             if mm.any():
                 preds = logits[mm].argmax(dim=-1)
-                multi_correct += int((preds == ta[mm]).sum().item())
+                multi_correct += (preds == ta[mm]).sum()
                 multi_n += int(mm.sum().item())
 
     return {
-        "total_loss": total_loss_sum / max(1, total_n),
-        "policy_loss": policy_loss_sum / max(1, total_n),
-        "value_loss": value_loss_sum / max(1, total_n),
-        "policy_acc_multi": multi_correct / max(1, multi_n),
+        "total_loss": float(total_loss_sum.item()) / max(1, total_n),
+        "policy_loss": float(policy_loss_sum.item()) / max(1, total_n),
+        "value_loss": float(value_loss_sum.item()) / max(1, total_n),
+        "policy_acc_multi": int(multi_correct.item()) / max(1, multi_n),
     }
 
 
@@ -1213,6 +1214,79 @@ def export_and_verify_onnx(
     }
 
 
+ARCH_PRESET_CHOICES = ("baseline", "compact", "medium", "teacher_4m")
+
+
+def build_model_config(
+    arch_preset: str,
+    *,
+    d_model: int = 192,
+    nhead: int = 6,
+    d_ff: int = 512,
+    num_layers: int = 2,
+    dropout: float = 0.1,
+) -> dict:
+    """Return canonical YgoEntityPolicyValueNet kwargs for a named architecture preset."""
+    if arch_preset == "teacher_4m":
+        return {
+            "global_dim": GLOBAL_DIM_V2,
+            "entity_dim": ENTITY_DIM,
+            "action_dim": ACTION_DIM,
+            "d_model": 256,
+            "nhead": 8,
+            "d_ff": 1024,
+            "num_layers": 4,
+            "dropout": dropout,
+            "use_history": True,
+            "history_dim": HISTORY_DIM,
+            "history_num_layers": 2,
+            "history_d_ff": 512,
+        }
+    if arch_preset == "medium":
+        return {
+            "global_dim": GLOBAL_DIM_V2,
+            "entity_dim": ENTITY_DIM,
+            "action_dim": ACTION_DIM,
+            "d_model": 144,
+            "nhead": 6,
+            "d_ff": 384,
+            "num_layers": 2,
+            "dropout": dropout,
+            "use_history": True,
+            "history_dim": HISTORY_DIM,
+            "history_num_layers": 1,
+            "history_d_ff": 256,
+        }
+    if arch_preset == "compact":
+        return {
+            "global_dim": GLOBAL_DIM_V2,
+            "entity_dim": ENTITY_DIM,
+            "action_dim": ACTION_DIM,
+            "d_model": 96,
+            "nhead": 4,
+            "d_ff": 256,
+            "num_layers": 2,
+            "dropout": dropout,
+            "use_history": True,
+            "history_dim": HISTORY_DIM,
+            "history_num_layers": 1,
+            "history_d_ff": 192,
+        }
+    if arch_preset == "baseline":
+        return {
+            "global_dim": GLOBAL_DIM,
+            "entity_dim": ENTITY_DIM,
+            "action_dim": ACTION_DIM,
+            "d_model": d_model,
+            "nhead": nhead,
+            "d_ff": d_ff,
+            "num_layers": num_layers,
+            "dropout": dropout,
+            "use_history": False,
+        }
+    raise ValueError(f"Unknown arch_preset: {arch_preset!r} (expected one of {ARCH_PRESET_CHOICES})")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train lightweight YGO Policy-Value smoke model.")
     parser.add_argument("--dataset", type=str, default="")
@@ -1227,10 +1301,11 @@ def main() -> int:
     parser.add_argument("--init-from", type=str, default="")
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--num-workers", type=int, default=0, help="DataLoader worker processes (0=main process)")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--val-ratio", type=float, default=0.15)
-    parser.add_argument("--arch-preset", type=str, default="baseline", choices=["baseline", "teacher_4m"])
+    parser.add_argument("--arch-preset", type=str, default="baseline", choices=list(ARCH_PRESET_CHOICES))
     parser.add_argument("--amp", action="store_true", help="Enable CUDA AMP mixed precision (bf16/fp16+GradScaler)")
     parser.add_argument("--d-model", type=int, default=192)
     parser.add_argument("--nhead", type=int, default=6)
@@ -1258,6 +1333,10 @@ def main() -> int:
         parser.error("--onnx-tol must be > 0.")
     if args.onnx_rtol < 0.0:
         parser.error("--onnx-rtol must be >= 0.")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be >= 1.")
+    if args.num_workers < 0:
+        parser.error("--num-workers must be >= 0.")
 
     if args.convert_only:
         t_conv = time.monotonic()
@@ -1295,6 +1374,7 @@ def main() -> int:
     use_scaler = bool(use_amp and not use_bf16)
     print(
         f"[train] device={device} ({device_name}) torch={torch.__version__} preset={args.arch_preset} "
+        f"batch_size={args.batch_size} num_workers={args.num_workers} pin_memory={use_cuda} "
         f"amp={'bfloat16' if use_bf16 else ('float16+scaler' if use_amp else 'fp32')}",
         flush=True,
     )
@@ -1360,48 +1440,27 @@ def main() -> int:
         csr["z"], csr["match_id"], val_idx,
         csr["histories"], csr["history_offsets"],
     )
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
-        collate_fn=collate_batch,
-        pin_memory=use_cuda,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        collate_fn=collate_batch,
-        pin_memory=use_cuda,
-    )
+    loader_common: Dict[str, object] = {
+        "batch_size": args.batch_size,
+        "collate_fn": collate_batch,
+        "pin_memory": use_cuda,
+        "num_workers": args.num_workers,
+    }
+    if args.num_workers > 0:
+        loader_common["persistent_workers"] = True
+        loader_common["prefetch_factor"] = 2
 
-    if args.arch_preset == "teacher_4m":
-        model_cfg = {
-            "global_dim": GLOBAL_DIM_V2,
-            "entity_dim": ENTITY_DIM,
-            "action_dim": ACTION_DIM,
-            "d_model": 256,
-            "nhead": 8,
-            "d_ff": 1024,
-            "num_layers": 4,
-            "dropout": args.dropout,
-            "use_history": True,
-            "history_dim": HISTORY_DIM,
-            "history_num_layers": 2,
-            "history_d_ff": 512,
-        }
-    else:
-        model_cfg = {
-            "global_dim": GLOBAL_DIM,
-            "entity_dim": ENTITY_DIM,
-            "action_dim": ACTION_DIM,
-            "d_model": args.d_model,
-            "nhead": args.nhead,
-            "d_ff": args.d_ff,
-            "num_layers": args.num_layers,
-            "dropout": args.dropout,
-            "use_history": False,
-        }
+    train_loader = DataLoader(train_ds, shuffle=True, **loader_common)
+    val_loader = DataLoader(val_ds, shuffle=False, **loader_common)
+
+    model_cfg = build_model_config(
+        args.arch_preset,
+        d_model=args.d_model,
+        nhead=args.nhead,
+        d_ff=args.d_ff,
+        num_layers=args.num_layers,
+        dropout=args.dropout,
+    )
     model = YgoEntityPolicyValueNet(**model_cfg).to(device)
     param_count = sum(p.numel() for p in model.parameters())
     print(f"[model] YgoEntityPolicyValueNet ({args.arch_preset}) params={param_count:,} ({param_count / 1e6:.3f}M)", flush=True)
@@ -1468,13 +1527,14 @@ def main() -> int:
             ta = batch["target_action"].to(device, non_blocking=True)
             tz = batch["target_z"].to(device, non_blocking=True)
             ac = batch["action_counts"].to(device, non_blocking=True)
+            if model.use_history:
+                h = batch["history"].to(device, non_blocking=True)
+                hm = batch["history_mask"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             eff_mode = "uniform" if (args.policy_weight_mode == "advantage" and epoch == 1 and not args.init_from) else args.policy_weight_mode
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                 if model.use_history:
-                    h = batch["history"].to(device, non_blocking=True)
-                    hm = batch["history_mask"].to(device, non_blocking=True)
                     logits, value = model(g, e, em, a, am, h, hm)
                 else:
                     logits, value = model(g, e, em, a, am)
@@ -1483,7 +1543,9 @@ def main() -> int:
                     weight_mode=eff_mode, adv_beta=args.adv_beta,
                 )
 
-            if not (torch.isfinite(total_l) and torch.isfinite(pol_l) and torch.isfinite(val_l)):
+            # Single host-device sync to inspect all 3 scalar losses instead of 6 separate syncs
+            loss_vals = torch.stack((total_l.detach(), pol_l.detach(), val_l.detach())).cpu().tolist()
+            if not all(math.isfinite(v) for v in loss_vals):
                 aborted_reason = f"nan_or_inf_loss at epoch={epoch} step={step}"
                 print(f"[watchdog] FATAL: {aborted_reason}. Keeping last healthy checkpoint.", flush=True)
                 return 2
@@ -1491,12 +1553,9 @@ def main() -> int:
             scaler.scale(total_l).backward()
             scaler.unscale_(optimizer)
 
-            grads_finite = True
-            for p in model.parameters():
-                if p.grad is not None and not torch.isfinite(p.grad).all():
-                    grads_finite = False
-                    break
-            if not grads_finite:
+            # Single fused norm check + clip (replaces per-parameter GPU sync loop)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            if not bool(torch.isfinite(grad_norm).item()):
                 if use_scaler:
                     # Allow GradScaler dynamic backoff on transient fp16 overflow, abort if repeated
                     scaler.step(optimizer)
@@ -1510,14 +1569,13 @@ def main() -> int:
                 print(f"[watchdog] FATAL: {aborted_reason}. Keeping last healthy checkpoint.", flush=True)
                 return 2
 
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             scaler.step(optimizer)
             scaler.update()
 
-            bsz = g.shape[0]
-            tr_total_sum += float(total_l.item()) * bsz
-            tr_pol_sum += float(pol_l.item()) * bsz
-            tr_val_sum += float(val_l.item()) * bsz
+            bsz = int(g.shape[0])
+            tr_total_sum += float(loss_vals[0]) * bsz
+            tr_pol_sum += float(loss_vals[1]) * bsz
+            tr_val_sum += float(loss_vals[2]) * bsz
             tr_n += bsz
 
         train_total = tr_total_sum / max(1, tr_n)

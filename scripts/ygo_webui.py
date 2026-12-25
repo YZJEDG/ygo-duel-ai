@@ -181,6 +181,7 @@ class WebUIState:
         extra_deck_whitelist: Optional[Sequence[Path]] = None,
         expansion_dirs: Optional[Sequence[Path]] = None,
         expansion_cache_dir: Path = expansion_sync.DEFAULT_CACHE_DIR,
+        config_path: Path = ygo_tui.DEFAULT_CONFIG_PATH,
     ) -> None:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -188,8 +189,9 @@ class WebUIState:
         self._extra_deck_whitelist = list(extra_deck_whitelist or [])
         self._expansion_dirs = list(expansion_dirs) if expansion_dirs is not None else None
         self._expansion_cache_dir = Path(expansion_cache_dir)
+        self._config_path = Path(config_path)
 
-        self.cfg: Dict[str, Any] = ygo_tui.load_config()
+        self.cfg: Dict[str, Any] = ygo_tui.load_config(self._config_path)
         self.event_logs: Deque[str] = collections.deque(maxlen=80)
         self.expansion_state: Dict[str, Any] = expansion_sync.get_active_expansion_paths(
             cache_dir=self._expansion_cache_dir,
@@ -426,6 +428,11 @@ class WebUIState:
                 if m not in ("auto", "copilot", "copilot_observer"):
                     return {"ok": False, "error": f"无效模式: {m}"}
                 new_cfg["mode"] = m
+            if "persona" in updates:
+                p = str(updates["persona"]).strip().lower()
+                if p not in ygo_tui.PERSONA_LABELS:
+                    return {"ok": False, "error": f"无效拟人难度档位: {p}"}
+                new_cfg["persona"] = p
             if "deck" in updates:
                 d_str = str(updates["deck"]).strip()
                 if d_str:
@@ -461,14 +468,21 @@ class WebUIState:
             old_target = (str(self.cfg.get("host")), int(self.cfg.get("port", 7911)))
             new_target = (str(new_cfg.get("host")), int(new_cfg.get("port", 7911)))
             self.cfg = new_cfg
-            ygo_tui.save_config(self.cfg)
+            ygo_tui.save_config(self.cfg, self._config_path)
             if old_target != new_target:
                 self.monitor.set_target(new_target[0], new_target[1])
+            p_cur = str(new_cfg.get("persona", "normal"))
+            p_lbl = ygo_tui.PERSONA_LABELS.get(p_cur, p_cur)
             self._log_locked(
                 f"配置已保存: {new_cfg['host']}:{new_cfg['port']} | mode={new_cfg['mode']} | "
-                f"deck={Path(str(new_cfg['deck'])).name}"
+                f"persona={p_cur}({p_lbl}) | deck={Path(str(new_cfg['deck'])).name}"
             )
-            return {"ok": True, "config": dict(self.cfg)}
+            return {
+                "ok": True,
+                "config": dict(self.cfg),
+                "persona": p_cur,
+                "persona_label": p_lbl,
+            }
 
     def reload_expansions(self, force: bool = True) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -543,7 +557,7 @@ class WebUIState:
                 return 500, {"ok": False, "error": "向 Bridge 发送控制命令失败"}
             if cmd == "swap_deck":
                 self.cfg["deck"] = payload["deck"]
-                ygo_tui.save_config(self.cfg)
+                ygo_tui.save_config(self.cfg, self._config_path)
             elif cmd == "switch_seat" and payload["target"] == "observer":
                 self._log_locked("已发送切入观战席指令（只读锁死，零 CTOS_RESPONSE）")
             self._log_locked(f"已发送大厅命令: {cmd} {payload.get('target', payload.get('deck', ''))}")
@@ -572,9 +586,19 @@ class WebUIState:
             deck_str = str(status.get("deck") or self.cfg.get("deck", ""))
             deck_info = ygo_tui.find_deck_info(deck_str, self.decks)
             cooldown_rem = max(0.0, self.auto_watch_cooldown_until - time.monotonic())
+            cur_persona = str(self.cfg.get("persona", "normal") or "normal")
+            if cur_persona not in ygo_tui.PERSONA_LABELS:
+                cur_persona = "normal"
+            persona_label = ygo_tui.PERSONA_LABELS[cur_persona]
             return {
                 "ok": True,
                 "config": dict(self.cfg),
+                "persona": cur_persona,
+                "persona_label": persona_label,
+                "persona_options": [
+                    {"key": k, "label": ygo_tui.PERSONA_LABELS[k]}
+                    for k in ygo_tui.PERSONA_ORDER
+                ],
                 "port_alive": bool(self.monitor.is_open),
                 "auto_watch": self.auto_watch,
                 "auto_watch_paused_by_user": self.auto_watch_paused_by_user,
@@ -864,6 +888,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <span class="pill"><span id="port-dot" class="dot"></span><span id="port-text">127.0.0.1:7911</span></span>
   <span class="pill">卡组: <strong id="top-deck">-</strong> <span id="top-deck-badge" class="badge info">-</span></span>
   <span class="pill">模型: <span id="top-model">-</span></span>
+  <span class="pill">难度:
+    <select id="top-persona" style="padding:2px 6px;font-size:12px">
+      <option value="instant">极速测试 (无延迟)</option>
+      <option value="casual">休闲 (轻松娱乐)</option>
+      <option value="normal" selected>进阶 (拟人推荐)</option>
+      <option value="serious">认真 (高强对局)</option>
+      <option value="tryhard">全力 (深度搜索)</option>
+    </select>
+  </span>
   <span class="pill">先后攻/猜拳: <span id="top-meta">-</span></span>
   <span class="spacer"></span>
   <button id="btn-reload-exp" class="small" title="重新扫描 MDPro3 expansions 与 data/diy_expansions">🔄 刷新 DIY / 扩展卡库 <span id="exp-badge" class="badge info">0</span></button>
@@ -994,6 +1027,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
               <option value="copilot_observer">观战参谋 (只读)</option>
             </select>
           </div>
+          <div class="field"><label>拟人难度档位 Persona</label>
+            <select id="cfg-persona">
+              <option value="instant">极速测试 (无延迟)</option>
+              <option value="casual">休闲 (轻松娱乐)</option>
+              <option value="normal" selected>进阶 (拟人推荐)</option>
+              <option value="serious">认真 (高强对局)</option>
+              <option value="tryhard">全力 (深度搜索)</option>
+            </select>
+          </div>
           <div class="field"><label>ONNX 模型</label><select id="cfg-model"></select></div>
           <div class="field"><label>先后攻偏好</label>
             <select id="cfg-turn">
@@ -1103,6 +1145,11 @@ function renderState(s) {
     badge.className = 'badge info';
   }
   $('top-model').textContent = String(cfg.model || '-').split(/[\\/]/).pop();
+  const curPersona = s.persona || cfg.persona || 'normal';
+  const curPersonaLabel = s.persona_label || curPersona;
+  if ($('top-persona') && document.activeElement !== $('top-persona')) {
+    $('top-persona').value = curPersona;
+  }
   $('top-meta').textContent = `${cfg.turn_order || 'auto'} / ${cfg.hand_choice || 'random'}`;
 
   const exp = s.expansions || {};
@@ -1126,7 +1173,8 @@ function renderState(s) {
     bBadge.className = 'badge ' + (s.last_session_error ? 'err' : 'warn');
   }
   const seatDesc = st.is_observer ? '观战席(只读)' : (typeof st.seat === 'number' ? `玩家席 P${st.seat}` : '未分配');
-  $('seat-info').textContent = `席位: ${seatDesc}${st.is_host ? ' [房主]' : ''} · 模式: ${st.mode || cfg.mode || '-'}`;
+  const activePersonaLabel = st.persona_label || curPersonaLabel;
+  $('seat-info').textContent = `席位: ${seatDesc}${st.is_host ? ' [房主]' : ''} · 模式: ${st.mode || cfg.mode || '-'} · 难度: ${activePersonaLabel}`;
   $('ver-info').textContent = `协议: ${st.negotiated_version || '-'}`;
 
   const players = st.lobby_players || {};
@@ -1183,6 +1231,7 @@ function renderState(s) {
     $('cfg-port').value = cfg.port || 7911;
     $('cfg-name').value = cfg.name || 'YGO_AI';
     $('cfg-mode').value = cfg.mode || 'auto';
+    $('cfg-persona').value = curPersona;
     $('cfg-turn').value = cfg.turn_order || 'auto';
     $('cfg-hand').value = cfg.hand_choice || 'random';
     $('cfg-pass').value = cfg.room_pass || '';
@@ -1423,12 +1472,25 @@ $('btn-cmd-duelist').onclick = () => sendLobbyCmd({ cmd: 'switch_seat', target: 
 $('btn-cmd-toggle').onclick = () => sendLobbyCmd({ cmd: 'switch_seat', target: 'toggle_seat' });
 $('btn-cmd-start').onclick = () => sendLobbyCmd({ cmd: 'start_duel' });
 
+$('top-persona').onchange = async e => {
+  const val = e.target.value;
+  const { data } = await api('/api/config', 'POST', { persona: val });
+  if (data.ok) {
+    if ($('cfg-persona')) $('cfg-persona').value = data.persona || val;
+    toast(`已切换难度: ${data.persona_label || val}`);
+    pollState();
+  } else {
+    toast(data.error || '切换失败', true);
+  }
+};
+
 $('btn-save-cfg').onclick = async () => {
   const body = {
     host: $('cfg-host').value.trim(),
     port: Number($('cfg-port').value),
     name: $('cfg-name').value.trim(),
     mode: $('cfg-mode').value,
+    persona: $('cfg-persona').value,
     model: $('cfg-model').value,
     turn_order: $('cfg-turn').value,
     hand_choice: $('cfg-hand').value,
@@ -1572,11 +1634,15 @@ def run_self_test() -> int:
         empty_exp = tmp_dir / "empty_exp"
         empty_exp.mkdir()
         exp_cache = tmp_dir / "exp_cache"
+        # Legacy config file without persona key -> must fall back to "normal"
+        legacy_cfg = tmp_dir / "tui_last_config.json"
+        legacy_cfg.write_text(json.dumps({"host": "127.0.0.1", "port": 7911, "mode": "auto"}), encoding="utf-8")
 
         state = WebUIState(
             extra_replay_whitelist=[tmp_dir],
             expansion_dirs=[empty_exp],
             expansion_cache_dir=exp_cache,
+            config_path=legacy_cfg,
         )
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
         port = int(srv.server_address[1])
@@ -1588,11 +1654,23 @@ def run_self_test() -> int:
             c, html = _http_req(f"{base}/")
             assert c == 200 and "ygo-duel-ai 控制台" in html, c
 
-            # 2) GET /api/state
+            # 2) GET /api/state (including persona & Chinese label + legacy fallback)
             c, raw = _http_req(f"{base}/api/state")
             assert c == 200
             st = json.loads(raw)
             assert st["ok"] is True and "config" in st and "expansions" in st
+            assert st["persona"] == "normal" and st["persona_label"] == ygo_tui.PERSONA_LABELS["normal"], st
+            assert len(st.get("persona_options", [])) == 5, st
+
+            # 2b) POST /api/config persona switching & invalid persona rejection
+            c, raw = _http_req(f"{base}/api/config", method="POST", body={"persona": "serious"})
+            assert c == 200, (c, raw)
+            upd = json.loads(raw)
+            assert upd["ok"] is True and upd["persona"] == "serious" and upd["persona_label"] == ygo_tui.PERSONA_LABELS["serious"]
+            c, raw = _http_req(f"{base}/api/state")
+            assert c == 200 and json.loads(raw)["persona"] == "serious"
+            c, raw = _http_req(f"{base}/api/config", method="POST", body={"persona": "invalid_tier"})
+            assert c == 400, (c, raw)
 
             # 3) GET /api/assets
             c, raw = _http_req(f"{base}/api/assets")
@@ -1643,6 +1721,7 @@ def run_self_test() -> int:
     print(json.dumps({
         "self_test": "PASS",
         "port_binding": "127.0.0.1:ephemeral",
+        "persona_state_and_switch": "PASS",
         "assets_lflist_check": "PASS",
         "mcp_config_check": "PASS",
         "expansions_reload": "PASS",

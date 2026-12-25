@@ -19,7 +19,9 @@ import argparse
 import bisect
 import itertools
 import json
+import math
 import queue
+import random
 import re
 import secrets
 import socket
@@ -206,6 +208,319 @@ DEFAULT_MODEL_PATH = "data/selfplay/m95_teacher_4m/models/champion.onnx"
 DEFAULT_CDB_PATH = "assets/cards.cdb"
 EXPANSION_MANIFEST_PATH = Path("data/cache/expansions/manifest.json")
 STAPLE_ANNOUNCE_CODES = (14558127, 23434538, 10045474, 89631139, 46986414, 24224830, 65681983, 73642296)
+
+# Human-like persona & difficulty presets (5 tiers)
+PERSONA_ORDER: Tuple[str, ...] = ("instant", "casual", "normal", "serious", "tryhard")
+
+PERSONA_PRESETS: Dict[str, Dict[str, Any]] = {
+    "instant": {
+        "key": "instant",
+        "label": "极速测试 (无延迟)",
+        "short_label": "极速",
+        "description": "onnx_pv 贪心零延迟，适合自测与压测",
+        "agent_mode": "onnx_pv",
+        "search_budget": 0,
+        "search_max_ms": 0.0,
+        "temperature": 0.0,
+        "max_prob_drop": 0.0,
+        "min_delay_s": 0.0,
+        "max_delay_s": 0.0,
+    },
+    "casual": {
+        "key": "casual",
+        "label": "休闲 (轻松娱乐)",
+        "short_label": "休闲",
+        "description": "onnx_pv 受控温度采样，限制最大胜率跌幅防自杀，自然思考 0.3-2.2s",
+        "agent_mode": "onnx_pv",
+        "search_budget": 0,
+        "search_max_ms": 0.0,
+        "temperature": 0.55,
+        "max_prob_drop": 0.08,
+        "min_delay_s": 0.3,
+        "max_delay_s": 2.2,
+    },
+    "normal": {
+        "key": "normal",
+        "label": "进阶 (拟人推荐)",
+        "short_label": "进阶",
+        "description": "NeuralSearch(budget=8, 40ms) 轻度温度采样，自然思考 0.3-2.8s",
+        "agent_mode": "neural_search",
+        "search_budget": 8,
+        "search_max_ms": 40.0,
+        "temperature": 0.25,
+        "max_prob_drop": 0.03,
+        "min_delay_s": 0.3,
+        "max_delay_s": 2.8,
+    },
+    "serious": {
+        "key": "serious",
+        "label": "认真 (高强对局)",
+        "short_label": "认真",
+        "description": "NeuralSearch(budget=24, 150ms) 贪心读牌，思考 0.3-3.5s",
+        "agent_mode": "neural_search",
+        "search_budget": 24,
+        "search_max_ms": 150.0,
+        "temperature": 0.0,
+        "max_prob_drop": 0.0,
+        "min_delay_s": 0.3,
+        "max_delay_s": 3.5,
+    },
+    "tryhard": {
+        "key": "tryhard",
+        "label": "全力 (深度搜索)",
+        "short_label": "全力",
+        "description": "NeuralSearch(budget=48, 400ms) 贪心深算，思考 0.4-4.0s",
+        "agent_mode": "neural_search",
+        "search_budget": 48,
+        "search_max_ms": 400.0,
+        "temperature": 0.0,
+        "max_prob_drop": 0.0,
+        "min_delay_s": 0.4,
+        "max_delay_s": 4.0,
+    },
+}
+
+FAST_PASS_CATEGORIES = frozenset({"cancel", "pass", "to_ep", "to_bp", "to_m2"})
+
+
+def resolve_persona_config(
+    persona: str = "instant",
+    agent_mode: Optional[str] = None,
+    search_budget: Optional[int] = None,
+    search_max_ms: Optional[float] = None,
+    no_human_delay: bool = False,
+) -> Dict[str, Any]:
+    """Build effective persona config dict by merging preset with optional CLI overrides."""
+    key = (persona or "instant").strip().lower()
+    if key not in PERSONA_PRESETS:
+        key = "instant"
+    cfg = dict(PERSONA_PRESETS[key])
+    if agent_mode in ("onnx_pv", "neural_search"):
+        cfg["agent_mode"] = agent_mode
+    if search_budget is not None:
+        cfg["search_budget"] = max(0, int(search_budget))
+    if search_max_ms is not None:
+        cfg["search_max_ms"] = max(0.0, float(search_max_ms))
+    if no_human_delay:
+        cfg["min_delay_s"] = 0.0
+        cfg["max_delay_s"] = 0.0
+    return cfg
+
+
+def select_persona_action(
+    advice: Dict[str, Any],
+    legal_actions: List[Dict[str, Any]],
+    persona_cfg: Dict[str, Any],
+    rng: Optional[random.Random] = None,
+) -> int:
+    """Select a legal action_id with controlled temperature sampling and max_prob_drop guard.
+
+    Never picks candidates whose q_value falls more than max_prob_drop below the top-1
+    candidate's q_value. Always falls back safely to a legal action_id.
+    """
+    if not isinstance(legal_actions, list) or not legal_actions:
+        if isinstance(advice, dict):
+            return int(advice.get("recommended_action_id", 0) or 0)
+        return 0
+
+    legal_ids = {int(act["action_id"]) for act in legal_actions if isinstance(act, dict) and "action_id" in act}
+    fallback_id = int(legal_actions[0].get("action_id", 0)) if isinstance(legal_actions[0], dict) else 0
+
+    raw_rec = None
+    if isinstance(advice, dict) and "recommended_action_id" in advice:
+        try:
+            cand_rec = int(advice["recommended_action_id"])
+            if cand_rec in legal_ids:
+                raw_rec = cand_rec
+        except (TypeError, ValueError):
+            raw_rec = None
+
+    cands_raw = advice.get("candidates") if isinstance(advice, dict) else None
+    valid_cands: List[Dict[str, Any]] = []
+    seen_ids = set()
+    if isinstance(cands_raw, list):
+        for c in cands_raw:
+            if not isinstance(c, dict) or "action_id" not in c:
+                continue
+            try:
+                aid = int(c["action_id"])
+            except (TypeError, ValueError):
+                continue
+            if aid in legal_ids and aid not in seen_ids:
+                seen_ids.add(aid)
+                valid_cands.append(c)
+
+    if not valid_cands:
+        return raw_rec if raw_rec is not None else fallback_id
+
+    best_fallback = raw_rec if raw_rec is not None else int(valid_cands[0]["action_id"])
+    temp = float(persona_cfg.get("temperature", 0.0) or 0.0) if isinstance(persona_cfg, dict) else 0.0
+    max_drop = float(persona_cfg.get("max_prob_drop", 0.0) or 0.0) if isinstance(persona_cfg, dict) else 0.0
+
+    if temp <= 1e-6 or max_drop < 0.0 or len(valid_cands) <= 1:
+        return best_fallback
+
+    def _safe_float(val: Any, default: float) -> float:
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else default
+        except (TypeError, ValueError):
+            return default
+
+    q_vals = [_safe_float(c.get("q_value"), 0.5) for c in valid_cands]
+    top_q = max(q_vals)
+    min_q = min(q_vals)
+    q_spread = top_q - min_q
+
+    # Hard blunder filter: strictly forbid candidates whose q_value drops > max_prob_drop below top_q
+    eligible: List[Tuple[Dict[str, Any], float]] = []
+    for c, qv in zip(valid_cands, q_vals):
+        if (top_q - qv) <= (max_drop + 1e-9):
+            eligible.append((c, qv))
+
+    if not eligible:
+        return best_fallback
+    if len(eligible) == 1:
+        return int(eligible[0][0]["action_id"])
+
+    # When q_values are tied (typical onnx_pv output where all candidates share root_win_prob),
+    # guard against picking absurdly low-prior blunders using policy prior floor.
+    if q_spread <= 1e-9:
+        priors_all = [_safe_float(c.get("prior"), -1.0) for c, _ in eligible]
+        if all(p >= 0.0 for p in priors_all):
+            max_p = max(priors_all)
+            if max_p > 0.0:
+                prior_floor = max(0.05, max_p * 0.2)
+                filtered = [(c, qv) for (c, qv), p in zip(eligible, priors_all) if p >= prior_floor]
+                if filtered:
+                    eligible = filtered
+        if len(eligible) == 1:
+            return int(eligible[0][0]["action_id"])
+
+    # Compute sampling scores for eligible candidates
+    scores: List[float] = []
+    if q_spread > 1e-9:
+        # Scale q_value difference to logit-equivalent sharpness while respecting temperature
+        eff_temp = max(temp * 0.25, 1e-6)
+        scores = [(qv - top_q) / eff_temp for _, qv in eligible]
+    else:
+        logits = [_safe_float(c.get("logit"), float("nan")) for c, _ in eligible]
+        if all(math.isfinite(lv) for lv in logits) and (max(logits) - min(logits)) > 1e-9:
+            max_l = max(logits)
+            scores = [(lv - max_l) / temp for lv in logits]
+        else:
+            priors = [max(_safe_float(c.get("prior"), 1.0 / len(eligible)), 1e-6) for c, _ in eligible]
+            log_ps = [math.log(p) for p in priors]
+            max_lp = max(log_ps)
+            scores = [(lp - max_lp) / temp for lp in log_ps]
+
+    weights: List[float] = []
+    for sc in scores:
+        clamped = max(-60.0, min(0.0, sc))
+        weights.append(math.exp(clamped))
+    total_w = sum(weights)
+    if not (total_w > 0.0) or not math.isfinite(total_w):
+        return best_fallback
+
+    u = (rng.random() if rng is not None else random.random()) * total_w
+    acc = 0.0
+    for (c, _), w in zip(eligible, weights):
+        acc += w
+        if u <= acc:
+            return int(c["action_id"])
+    return int(eligible[-1][0]["action_id"])
+
+
+def compute_human_think_delay(
+    decision: Dict[str, Any],
+    advice: Dict[str, Any],
+    persona_cfg: Dict[str, Any],
+    rng: Optional[random.Random] = None,
+) -> float:
+    """Compute realistic human-like thinking delay in seconds for auto mode.
+
+    Factors:
+      - Instant/disabled config -> 0.0s
+      - Forced single action or obvious pass -> fast 0.2-0.5s range
+      - Number of legal actions (branching factor)
+      - Closeness of Top-1 vs Top-2 q_value (closer -> longer pause)
+      - SelectChain window -> moderate reaction pause
+    """
+    if not isinstance(persona_cfg, dict):
+        return 0.0
+    max_d = float(persona_cfg.get("max_delay_s", 0.0) or 0.0)
+    min_d = float(persona_cfg.get("min_delay_s", 0.0) or 0.0)
+    if max_d <= 0.0:
+        return 0.0
+    min_d = max(0.0, min(min_d, max_d))
+
+    rand_fn = rng.uniform if rng is not None else random.uniform
+    decision_type = str(decision.get("decision_type", "") if isinstance(decision, dict) else "")
+    legal_actions = decision.get("legal_actions", []) if isinstance(decision, dict) else []
+    n_legal = len(legal_actions) if isinstance(legal_actions, list) else 0
+    cands = advice.get("candidates", []) if isinstance(advice, dict) else []
+    if not isinstance(cands, list):
+        cands = []
+
+    def _safe_f(val: Any, default: float) -> float:
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else default
+        except (TypeError, ValueError):
+            return default
+
+    # Detect obvious / forced fast-pass decisions
+    obvious_fast = n_legal <= 1
+    if not obvious_fast and cands:
+        top0 = cands[0] if isinstance(cands[0], dict) else {}
+        top_cat = str(top0.get("category", "") or "").lower()
+        top_prior = _safe_f(top0.get("prior"), 0.0)
+        q_gap_check = (
+            abs(_safe_f(top0.get("q_value"), 0.5) - _safe_f(cands[1].get("q_value"), 0.5))
+            if (len(cands) >= 2 and isinstance(cands[1], dict))
+            else 0.0
+        )
+        if top_cat in FAST_PASS_CATEGORIES and (top_prior >= 0.85 or q_gap_check >= 0.15):
+            obvious_fast = True
+
+    if obvious_fast:
+        fast_hi = min(0.5, max_d)
+        fast_lo = min(0.2, fast_hi)
+        return round(rand_fn(fast_lo, fast_hi), 3)
+
+    # Branching complexity in [0, 1]
+    branch_factor = min(1.0, math.log2(max(1, n_legal)) / 3.5)
+
+    # Closeness between Top-1 and Top-2 in [0, 1]
+    closeness = 0.25
+    if len(cands) >= 2 and isinstance(cands[0], dict) and isinstance(cands[1], dict):
+        q1 = _safe_f(cands[0].get("q_value"), 0.5)
+        q2 = _safe_f(cands[1].get("q_value"), 0.5)
+        q_gap = abs(q1 - q2)
+        if q_gap > 1e-6:
+            closeness = max(0.0, 1.0 - min(q_gap, 0.25) / 0.25)
+        else:
+            p1 = _safe_f(cands[0].get("prior"), -1.0)
+            p2 = _safe_f(cands[1].get("prior"), -1.0)
+            if p1 >= 0.0 and p2 >= 0.0:
+                p_gap = abs(p1 - p2)
+                closeness = max(0.0, 1.0 - min(p_gap, 0.6) / 0.6)
+            else:
+                closeness = 0.5
+
+    is_chain = decision_type == "SelectChain"
+    weight = 0.35 * branch_factor + 0.50 * closeness + (0.18 if is_chain else 0.0)
+    weight = max(0.0, min(1.0, weight))
+
+    base_delay = min_d + (max_d - min_d) * weight
+    if is_chain:
+        # Keep chain reaction windows crisp and natural rather than overly long
+        chain_cap = min(max_d, max(min_d + 0.8, max_d * 0.78))
+        base_delay = min(base_delay, chain_cap)
+
+    jittered = base_delay * rand_fn(0.85, 1.15)
+    clamped = max(min_d, min(max_d, jittered))
+    return round(clamped, 3)
 
 
 def resolve_expansion_defaults() -> Tuple[str, str, str]:
@@ -1698,6 +2013,9 @@ class HarnessAdvisor:
         cdb_path: str = "",
         extra_script_dir: str = "",
         card_ir: str = "",
+        agent_mode: str = "onnx_pv",
+        search_budget: int = 12,
+        search_max_ms: float = 60.0,
     ) -> None:
         self.harness_path = Path(harness_path)
         self.model_path = Path(model_path) if model_path else Path(DEFAULT_MODEL_PATH)
@@ -1705,27 +2023,42 @@ class HarnessAdvisor:
         self.cdb_path = cdb_path
         self.extra_script_dir = extra_script_dir
         self.card_ir = card_ir
+        self.agent_mode = agent_mode if agent_mode in ("onnx_pv", "neural_search") else "onnx_pv"
+        self.search_budget = max(0, int(search_budget))
+        self.search_max_ms = max(0.0, float(search_max_ms))
         self._proc: Optional[subprocess.Popen[str]] = None
+        self.last_cmd: List[str] = []
         self.latencies_ms: List[float] = []
         self.restarts: int = 0
 
-    def _start(self) -> bool:
-        if not (self.harness_path.exists() and self.model_path.exists()):
-            return False
-        if self._proc is not None and self._proc.poll() is None:
-            return True
+    def build_cmd(self) -> List[str]:
         cmd = [
             str(self.harness_path),
             "--advise-stdio",
+            "--p0-agent", self.agent_mode,
             "--p0-onnx-model", str(self.model_path),
             "--top-k", str(self.top_k),
         ]
+        if self.agent_mode == "neural_search":
+            if self.search_budget > 0:
+                cmd += ["--search-budget", str(self.search_budget)]
+            if self.search_max_ms > 0.0:
+                cmd += ["--search-max-ms", f"{self.search_max_ms:g}"]
         if self.cdb_path:
             cmd += ["--cdb", self.cdb_path]
         if self.extra_script_dir:
             cmd += ["--extra-script-dir", self.extra_script_dir]
         if self.card_ir:
             cmd += ["--card-ir", self.card_ir]
+        return cmd
+
+    def _start(self) -> bool:
+        if not (self.harness_path.exists() and self.model_path.exists()):
+            return False
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        cmd = self.build_cmd()
+        self.last_cmd = list(cmd)
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -2083,6 +2416,11 @@ def run_bridge_client(
     extra_script_dir: str = "",
     card_ir: str = "",
     battle_guard: bool = True,
+    persona: str = "instant",
+    agent_mode: Optional[str] = None,
+    search_budget: Optional[int] = None,
+    search_max_ms: Optional[float] = None,
+    no_human_delay: bool = False,
 ) -> Dict[str, Any]:
     if mode not in ("auto", "copilot"):
         raise ValueError(f"Unsupported mode: {mode}")
@@ -2097,6 +2435,14 @@ def run_bridge_client(
         eff_ir = det_ir
         eff_extra_scripts = det_scr
 
+    persona_cfg = resolve_persona_config(
+        persona=persona,
+        agent_mode=agent_mode,
+        search_budget=search_budget,
+        search_max_ms=search_max_ms,
+        no_human_delay=no_human_delay,
+    )
+
     active_mode = mode
     advisor = HarnessAdvisor(
         harness_path=harness_path,
@@ -2105,6 +2451,9 @@ def run_bridge_client(
         cdb_path=eff_cdb if eff_cdb != DEFAULT_CDB_PATH else "",
         extra_script_dir=eff_extra_scripts,
         card_ir=eff_ir,
+        agent_mode=str(persona_cfg["agent_mode"]),
+        search_budget=int(persona_cfg["search_budget"]),
+        search_max_ms=float(persona_cfg["search_max_ms"]),
     )
     card_names = load_card_names(eff_cdb)
     board = FoWBoardState(0)
@@ -2207,6 +2556,14 @@ def run_bridge_client(
         "empty_chains_shortcircuited": 0,
         "battle_guard": bool(battle_guard),
         "battle_guard_vetoes": 0,
+        "persona": persona_cfg["key"],
+        "persona_label": persona_cfg["label"],
+        "agent_mode": persona_cfg["agent_mode"],
+        "search_budget": int(persona_cfg["search_budget"]),
+        "search_max_ms": float(persona_cfg["search_max_ms"]),
+        "no_human_delay": bool(no_human_delay),
+        "persona_sampled_count": 0,
+        "last_think_delay_s": 0.0,
         "update_data_msgs": 0,
         "update_card_msgs": 0,
         "hand_choice": hand_choice,
@@ -2597,6 +2954,22 @@ def run_bridge_client(
 
                             advice = advisor.advise(board, decision)
                             _enrich_candidate_names(advice, card_names)
+                            legal = decision.get("legal_actions", [])
+                            if (
+                                active_mode == "auto"
+                                and not status["is_observer"]
+                                and decision.get("decision_type") != "RockPaperScissors"
+                                and isinstance(legal, list)
+                                and legal
+                            ):
+                                orig_rec_id = int(advice.get("recommended_action_id", 0) or 0)
+                                picked_id = select_persona_action(advice, legal, persona_cfg)
+                                if picked_id != orig_rec_id:
+                                    advice = dict(advice)
+                                    advice["persona_orig_action_id"] = orig_rec_id
+                                    advice["recommended_action_id"] = picked_id
+                                    advice["persona_sampled"] = True
+                                    status["persona_sampled_count"] += 1
                             advice = apply_battle_guard(
                                 board,
                                 decision,
@@ -2629,7 +3002,6 @@ def run_bridge_client(
 
                             if active_mode == "auto" and not status["is_observer"]:
                                 raw_resps = decision.get("raw_responses", [])
-                                legal = decision.get("legal_actions", [])
                                 rec_idx = 0
                                 if decision.get("decision_type") == "RockPaperScissors":
                                     target_rps = choose_hand_result(hand_choice)
@@ -2655,6 +3027,29 @@ def run_bridge_client(
                                     ordered.append(struct.pack("<I", 0))
                                 last_decision_responses = ordered
                                 retry_cursor = 0
+                                think_delay_s = 0.0
+                                if (
+                                    not no_human_delay
+                                    and decision.get("decision_type") != "RockPaperScissors"
+                                ):
+                                    think_delay_s = compute_human_think_delay(decision, advice, persona_cfg)
+                                status["last_think_delay_s"] = think_delay_s
+                                if think_delay_s > 0.0:
+                                    tel = advice.get("telemetry") if isinstance(advice.get("telemetry"), dict) else {}
+                                    infer_s = max(0.0, float(tel.get("search_ms", 0.0) or 0.0) / 1000.0)
+                                    rem_s = max(0.0, think_delay_s - infer_s)
+                                    sleep_deadline = time.monotonic() + rem_s
+                                    while not user_quit and time.monotonic() < sleep_deadline:
+                                        if cmd_queue is not None:
+                                            try:
+                                                c_obj = cmd_queue.get_nowait()
+                                                if _handle_control_cmd(c_obj, sock) == "quit":
+                                                    break
+                                            except queue.Empty:
+                                                pass
+                                        time.sleep(min(0.08, max(0.0, sleep_deadline - time.monotonic())))
+                                if user_quit:
+                                    break
                                 send_frame(sock, CTOS_RESPONSE, last_decision_responses[0])
                                 _trace("SEND", CTOS_RESPONSE, last_decision_responses[0], extra=str(decision.get("decision_type")))
                                 status["responses_sent"] += 1
@@ -2976,6 +3371,128 @@ def _unit_test_battle_guard() -> Dict[str, Any]:
     }
 
 
+def _unit_test_persona_and_delay(harness_path: str, model_path: str) -> Dict[str, Any]:
+    # 1) Verify all 5 presets and CLI override merging
+    assert tuple(PERSONA_PRESETS.keys()) == PERSONA_ORDER and len(PERSONA_PRESETS) == 5
+    for key in PERSONA_ORDER:
+        p = resolve_persona_config(key)
+        assert p["key"] == key and p["label"]
+        assert p["agent_mode"] in ("onnx_pv", "neural_search")
+        assert 0.0 <= p["min_delay_s"] <= p["max_delay_s"]
+    assert resolve_persona_config("instant")["max_delay_s"] == 0.0
+    assert resolve_persona_config("casual")["agent_mode"] == "onnx_pv"
+    assert resolve_persona_config("normal")["agent_mode"] == "neural_search"
+    assert resolve_persona_config("normal")["search_budget"] == 8
+    assert resolve_persona_config("serious")["search_budget"] == 24
+    assert resolve_persona_config("tryhard")["search_budget"] == 48
+    ov = resolve_persona_config("casual", agent_mode="neural_search", search_budget=16, search_max_ms=90.0, no_human_delay=True)
+    assert ov["agent_mode"] == "neural_search" and ov["search_budget"] == 16 and ov["search_max_ms"] == 90.0 and ov["max_delay_s"] == 0.0
+
+    # 2) HarnessAdvisor command passthrough check (plus live neural_search query if binary+model exist)
+    adv_ns = HarnessAdvisor(
+        harness_path=harness_path,
+        model_path=model_path,
+        top_k=3,
+        agent_mode="neural_search",
+        search_budget=8,
+        search_max_ms=40.0,
+    )
+    cmd_ns = adv_ns.build_cmd()
+    assert "--p0-agent" in cmd_ns and cmd_ns[cmd_ns.index("--p0-agent") + 1] == "neural_search"
+    assert "--search-budget" in cmd_ns and cmd_ns[cmd_ns.index("--search-budget") + 1] == "8"
+    assert "--search-max-ms" in cmd_ns and cmd_ns[cmd_ns.index("--search-max-ms") + 1] == "40"
+
+    live_ns_mode = "skipped"
+    if Path(harness_path).exists() and Path(model_path).exists():
+        try:
+            st_live = FoWBoardState(0)
+            dec_live = {
+                "decision_type": "IdleCmd",
+                "player": 0,
+                "cancelable": False,
+                "legal_actions": [
+                    {"action_id": 0, "category": "summon", "card_code": 14558127, "desc_id": 0, "location": LOCATION_HAND, "sequence": 0, "raw_responsei": 0},
+                    {"action_id": 1, "category": "to_ep", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": 7},
+                ],
+            }
+            res_ns = adv_ns.advise(st_live, dec_live)
+            assert res_ns.get("ok") is True and res_ns.get("model_mode") == "neural_search", res_ns
+            live_ns_mode = str(res_ns.get("model_mode"))
+        finally:
+            adv_ns.close()
+
+    # 3) select_persona_action: max_prob_drop hard blunder boundary protection
+    legal_3 = [
+        {"action_id": 10, "category": "activate", "card_code": 14558127},
+        {"action_id": 11, "category": "summon", "card_code": 23434538},
+        {"action_id": 12, "category": "to_ep", "card_code": 0},
+    ]
+    adv_drop = {
+        "recommended_action_id": 10,
+        "candidates": [
+            {"action_id": 10, "q_value": 0.72, "prior": 0.55, "logit": 1.2},
+            {"action_id": 11, "q_value": 0.67, "prior": 0.30, "logit": 0.7},  # drop=0.05 <= 0.08 (allowed in casual, blocked in normal 0.03)
+            {"action_id": 12, "q_value": 0.40, "prior": 0.15, "logit": 0.1},  # drop=0.32 > 0.08 (strictly forbidden!)
+        ],
+    }
+    rng_casual = random.Random(2026)
+    picks_casual = [select_persona_action(adv_drop, legal_3, PERSONA_PRESETS["casual"], rng=rng_casual) for _ in range(300)]
+    assert 12 not in picks_casual, "max_prob_drop guard failed: forbidden blunder action 12 was picked!"
+    assert 10 in picks_casual and 11 in picks_casual, f"expected controlled sampling over {{10, 11}}, got {set(picks_casual)}"
+
+    rng_normal = random.Random(2026)
+    picks_normal = [select_persona_action(adv_drop, legal_3, PERSONA_PRESETS["normal"], rng=rng_normal) for _ in range(100)]
+    assert set(picks_normal) == {10}, f"normal max_prob_drop=0.03 should exclude drop=0.05, got {set(picks_normal)}"
+
+    # Greedy tiers (instant/serious/tryhard) must strictly pick top-1
+    for gkey in ("instant", "serious", "tryhard"):
+        rng_g = random.Random(7)
+        picks_g = {select_persona_action(adv_drop, legal_3, PERSONA_PRESETS[gkey], rng=rng_g) for _ in range(30)}
+        assert picks_g == {10}, f"greedy tier {gkey} deviated: {picks_g}"
+
+    # Safe fallback when advice is empty or recommends non-legal id
+    assert select_persona_action({"recommended_action_id": 999, "candidates": []}, legal_3, PERSONA_PRESETS["casual"]) == 10
+
+    # 4) compute_human_think_delay dynamic intervals
+    rng_d = random.Random(123)
+    dec_single = {"decision_type": "IdleCmd", "legal_actions": [{"action_id": 0, "category": "to_ep"}]}
+    dec_multi = {"decision_type": "IdleCmd", "legal_actions": [{"action_id": i, "category": "activate"} for i in range(6)]}
+    dec_chain = {"decision_type": "SelectChain", "legal_actions": [{"action_id": 0, "category": "activate"}, {"action_id": 1, "category": "cancel"}]}
+
+    # instant -> always 0.0
+    assert compute_human_think_delay(dec_multi, adv_drop, PERSONA_PRESETS["instant"], rng=rng_d) == 0.0
+
+    # single legal action -> fast [0.2, 0.5]
+    for pkey in ("casual", "normal", "serious", "tryhard"):
+        for _ in range(25):
+            d_fast = compute_human_think_delay(dec_single, {"candidates": [{"action_id": 0, "q_value": 0.5, "prior": 1.0}]}, PERSONA_PRESETS[pkey], rng=rng_d)
+            assert 0.2 <= d_fast <= 0.5, f"{pkey} single-action delay out of [0.2, 0.5]: {d_fast}"
+
+    # close top1/top2 q_value should average longer than wide gap
+    adv_close = {"candidates": [{"action_id": 0, "q_value": 0.55, "prior": 0.52}, {"action_id": 1, "q_value": 0.54, "prior": 0.48}]}
+    adv_wide = {"candidates": [{"action_id": 0, "q_value": 0.88, "prior": 0.90}, {"action_id": 1, "q_value": 0.25, "prior": 0.10}]}
+    close_samples = [compute_human_think_delay(dec_multi, adv_close, PERSONA_PRESETS["serious"], rng=rng_d) for _ in range(80)]
+    wide_samples = [compute_human_think_delay(dec_multi, adv_wide, PERSONA_PRESETS["serious"], rng=rng_d) for _ in range(80)]
+    avg_close = sum(close_samples) / len(close_samples)
+    avg_wide = sum(wide_samples) / len(wide_samples)
+    assert avg_close > avg_wide, f"expected close-q delay ({avg_close:.3f}s) > wide-q delay ({avg_wide:.3f}s)"
+    assert all(0.3 <= x <= 3.5 for x in close_samples + wide_samples)
+
+    # SelectChain moderate pause within preset bounds
+    chain_samples = [compute_human_think_delay(dec_chain, adv_close, PERSONA_PRESETS["normal"], rng=rng_d) for _ in range(40)]
+    assert all(0.3 <= x <= 2.8 for x in chain_samples)
+
+    return {
+        "persona_ok": True,
+        "presets": list(PERSONA_ORDER),
+        "live_neural_search_mode": live_ns_mode,
+        "max_prob_drop_guard": "PASS",
+        "avg_delay_close_q_s": round(avg_close, 3),
+        "avg_delay_wide_q_s": round(avg_wide, 3),
+        "avg_delay_chain_s": round(sum(chain_samples) / len(chain_samples), 3),
+    }
+
+
 def _run_mock_server_session(
     mode: str,
     harness_path: str,
@@ -2986,6 +3503,8 @@ def _run_mock_server_session(
     target_version: int = 0x1361,
     test_lobby_autostart: bool = False,
     observer: bool = False,
+    persona: str = "instant",
+    no_human_delay: bool = False,
 ) -> Dict[str, Any]:
     received_ctos: List[Tuple[int, bytes]] = []
     ready_evt = threading.Event()
@@ -3094,8 +3613,9 @@ def _run_mock_server_session(
     t.start()
     assert ready_evt.wait(5.0), "Mock server failed to start"
 
-    advice_file = tmp_dir / f"advice_{mode}_{int(inject_vererror)}_{int(inject_retry)}_{int(test_lobby_autostart)}_{int(observer)}.jsonl"
-    status_file = tmp_dir / f"status_{mode}_{int(inject_vererror)}_{int(inject_retry)}_{int(test_lobby_autostart)}_{int(observer)}.json"
+    advice_file = tmp_dir / f"advice_{mode}_{persona}_{int(inject_vererror)}_{int(inject_retry)}_{int(test_lobby_autostart)}_{int(observer)}.jsonl"
+    status_file = tmp_dir / f"status_{mode}_{persona}_{int(inject_vererror)}_{int(inject_retry)}_{int(test_lobby_autostart)}_{int(observer)}.json"
+    t_run_start = time.monotonic()
     st = run_bridge_client(
         host="127.0.0.1",
         port=port_holder[0],
@@ -3112,7 +3632,10 @@ def _run_mock_server_session(
         version=0x1360,
         cdb_path=DEFAULT_CDB_PATH,
         observer=observer,
+        persona=persona,
+        no_human_delay=no_human_delay,
     )
+    elapsed_run_s = time.monotonic() - t_run_start
     t.join(timeout=5.0)
 
     protos = [p for p, _ in received_ctos]
@@ -3158,8 +3681,10 @@ def _run_mock_server_session(
 
     return {
         "mode": mode,
+        "persona": st.get("persona"),
         "ctos_response_count": len(resps),
         "advice_rows": len(advice_rows),
+        "elapsed_s": round(elapsed_run_s, 3),
         "winner": st["winner"],
         "version_retried": st["version_retried"],
         "negotiated_version": st["negotiated_version"],
@@ -3321,10 +3846,17 @@ def _run_mock_hot_control_and_recording(
 def run_self_test(harness_path: str, model_path: str) -> int:
     parser_rep = _unit_test_msg_parsers()
     battle_guard_rep = _unit_test_battle_guard()
+    persona_rep = _unit_test_persona_and_delay(harness_path, model_path)
     with tempfile.TemporaryDirectory(prefix="ygo_tcp_selftest_") as td:
         td_path = Path(td)
         auto_rep = _run_mock_server_session("auto", harness_path, model_path, td_path)
         copilot_rep = _run_mock_server_session("copilot", harness_path, model_path, td_path)
+        # Verify copilot mode with heavy human-delay persona (tryhard) NEVER blocks and sends 0 CTOS_RESPONSE
+        copilot_tryhard_rep = _run_mock_server_session(
+            "copilot", harness_path, model_path, td_path, persona="tryhard", no_human_delay=False
+        )
+        assert copilot_tryhard_rep["ctos_response_count"] == 0, "copilot+tryhard MUST send 0 CTOS_RESPONSE"
+        assert copilot_tryhard_rep["last_model_mode"] in ("neural_search", "fallback:fallback"), copilot_tryhard_rep
         reconn_retry_rep = _run_mock_server_session(
             "auto",
             harness_path,
@@ -3343,8 +3875,10 @@ def run_self_test(harness_path: str, model_path: str) -> int:
         "self_test": "PASS",
         "parsers": parser_rep,
         "battle_guard": battle_guard_rep,
+        "persona": persona_rep,
         "auto": auto_rep,
         "copilot": copilot_rep,
+        "copilot_tryhard_zero_resp": copilot_tryhard_rep,
         "copilot_observer": obs_rep,
         "vererror_0x1362_lobby_and_retry": reconn_retry_rep,
         "hot_control_and_recording": hot_rep,
@@ -3378,6 +3912,26 @@ def main() -> int:
     parser.add_argument("--trace-file", type=str, default="", help="Optional JSONL wire trace log path")
     parser.add_argument("--record-dir", type=str, default="", help="Optional directory for dual-track .yrp + .advice.jsonl + .summary.json recording")
     parser.add_argument("--control-stdin", action="store_true", help="Enable non-blocking JSON line control commands on stdin")
+    parser.add_argument(
+        "--persona",
+        choices=list(PERSONA_ORDER),
+        default="instant",
+        help="Human-like persona / difficulty tier (default: instant)",
+    )
+    parser.add_argument(
+        "--agent-mode",
+        choices=["onnx_pv", "neural_search"],
+        default=None,
+        help="Optional override for advisor agent mode",
+    )
+    parser.add_argument("--search-budget", type=int, default=None, help="Optional override for NeuralSearch budget")
+    parser.add_argument("--search-max-ms", type=float, default=None, help="Optional override for NeuralSearch max ms")
+    parser.add_argument(
+        "--no-human-delay",
+        action="store_true",
+        default=False,
+        help="Disable human-like thinking delay even on non-instant personas",
+    )
     parser.add_argument(
         "--battle-guard",
         dest="battle_guard",
@@ -3422,6 +3976,11 @@ def main() -> int:
         extra_script_dir=args.extra_script_dir,
         card_ir=args.card_ir,
         battle_guard=bool(args.battle_guard),
+        persona=args.persona,
+        agent_mode=args.agent_mode,
+        search_budget=args.search_budget,
+        search_max_ms=args.search_max_ms,
+        no_human_delay=bool(args.no_human_delay),
     )
     print(json.dumps(st, ensure_ascii=False, indent=2))
     return 0

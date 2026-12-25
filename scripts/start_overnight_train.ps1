@@ -10,12 +10,14 @@ param(
     [int]$Epochs = 4,
     [int]$Patience = 2,
     [string]$OnnxTol = "5e-4",
-    [int]$BatchSize = 128,
+    [int]$BatchSize = 256,
     [string]$Lr = "3e-4",
     [double]$Temp = 0.30,
     [int]$EvalPairs = 32,
+    [int]$ConfirmEvalPairs = 24,
     [double]$MirrorRatio = 0.25,
     [double]$PromoteThreshold = 0.55,
+    [string]$SeedShards = "",
     [string]$DeckPool = "assets/decks/pool",
     [string]$HoldoutPool = "assets/decks/holdout",
     [string]$InitPt = "data/selfplay/m95_teacher_4m/models/champion.pt",
@@ -149,6 +151,36 @@ if (Test-Path -LiteralPath $HoldoutPoolAbs -PathType Container) {
 
 Write-Host "Checks   : OK (pool=$PoolCount decks, holdout=$HoldoutCount decks)" -ForegroundColor Green
 
+$SeedShardArgs = @()
+if (-not [string]::IsNullOrWhiteSpace($SeedShards)) {
+    foreach ($rawTok in ($SeedShards -split ",")) {
+        $tok = $rawTok.Trim()
+        if (-not $tok) { continue }
+        if ($tok -match '[\*\?\[]') {
+            $globAbs = Resolve-RepoPath $tok
+            $matches = @(Get-ChildItem -Path $globAbs -File -ErrorAction SilentlyContinue)
+            if ($matches.Count -le 0) {
+                throw "Pre-flight check failed: SeedShards glob '$tok' matched 0 files"
+            }
+            $SeedShardArgs += ($tok -replace '\\', '/')
+        } else {
+            $tokAbs = Resolve-RepoPath $tok
+            if (Test-Path -LiteralPath $tokAbs -PathType Container) {
+                $csrCount = @(Get-ChildItem -LiteralPath $tokAbs -Filter "*.csr.npz" -File).Count
+                if ($csrCount -le 0) {
+                    throw "Pre-flight check failed: SeedShards directory '$tokAbs' contains 0 *.csr.npz files"
+                }
+            } elseif (-not (Test-Path -LiteralPath $tokAbs -PathType Leaf)) {
+                throw "Pre-flight check failed: SeedShards path not found '$tokAbs'"
+            }
+            $SeedShardArgs += (To-ArgPath $tok)
+        }
+    }
+    if ($SeedShardArgs.Count -gt 0) {
+        Write-Host "SeedShards: $($SeedShardArgs -join ', ')" -ForegroundColor Cyan
+    }
+}
+
 # 1b. Optional relay import from Colab before auto-resume detection
 if ($HasRelayImport) {
     $ImportArgs = @($RelayScriptArg, "import", "--bundle", $RelayImportArg, "--work-dir", $WorkDirArg)
@@ -189,6 +221,7 @@ $PyArgs = @(
     "--lr", "$Lr",
     "--temp", "$Temp",
     "--eval-pairs", "$EvalPairs",
+    "--confirm-eval-pairs", "$ConfirmEvalPairs",
     "--promote-threshold", "$PromoteThreshold",
     "--gamma", "0.995",
     "--arch-preset", $ArchPreset,
@@ -204,6 +237,10 @@ if ($Pfsp) {
 }
 if ($HasHoldout) {
     $PyArgs += @("--holdout-pool", $HoldoutPoolArg)
+}
+if ($SeedShardArgs.Count -gt 0) {
+    $PyArgs += "--seed-shards"
+    $PyArgs += $SeedShardArgs
 }
 if ($AutoResume) {
     $PyArgs += "--resume"

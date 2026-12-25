@@ -15,6 +15,7 @@ import argparse
 import concurrent.futures
 import csv
 import datetime as dt
+import glob
 import json
 import math
 import os
@@ -572,6 +573,157 @@ def _resolve_pool_paths(work_dir: Path, raw_pool: List[str]) -> List[Path]:
     return out
 
 
+def _resolve_seed_shards(raw_items: List[str]) -> List[Path]:
+    """Expand comma-separated paths, directories (*.csr.npz), and glob patterns into deduplicated CSR paths."""
+    resolved: List[Path] = []
+    seen: set[str] = set()
+    for raw_item in raw_items:
+        for tok in str(raw_item).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            has_glob = any(ch in tok for ch in ("*", "?", "["))
+            matched: List[Path] = []
+            if has_glob:
+                matched = sorted(Path(m) for m in glob.glob(tok) if Path(m).is_file())
+                if not matched:
+                    raise FileNotFoundError(f"Seed shard glob matched no files: {tok}")
+            else:
+                sp = Path(tok)
+                if sp.is_dir():
+                    matched = sorted(sp.glob("*.csr.npz"))
+                    if not matched:
+                        raise FileNotFoundError(f"No *.csr.npz files found in seed shard directory: {sp}")
+                elif sp.is_file():
+                    matched = [sp]
+                else:
+                    raise FileNotFoundError(f"Seed shard not found: {sp}")
+            for p in matched:
+                key = str(p.resolve())
+                if key not in seen:
+                    seen.add(key)
+                    resolved.append(p)
+    return resolved
+
+
+def _select_training_shards(
+    all_selfplay_shards: List[Path],
+    seed_shards: List[Path],
+    window_shards: int,
+) -> List[Path]:
+    """Select sliding-window self-play shards + anchored seed shards without exceeding window_shards.
+
+    Places recent self-play shards first (oldest -> newest) and anchored seed shards last so
+    --max-samples tail-truncation trims the oldest self-play data first instead of dropping seed shards.
+    Always retains at least the latest self-play shard when available.
+    """
+    cap = max(1, int(window_shards))
+    if not seed_shards:
+        return list(all_selfplay_shards[-cap:])
+    if not all_selfplay_shards:
+        return list(seed_shards[-cap:])
+    max_seed = max(0, cap - 1)
+    if len(seed_shards) > max_seed:
+        omitted = len(seed_shards) - max_seed
+        print(
+            f"[warn] seed_shards truncated to fit window_shards={cap}: "
+            f"keeping {max_seed}/{len(seed_shards)} seed shard(s) ({omitted} omitted) "
+            f"so at least 1 self-play shard is retained",
+            flush=True,
+        )
+    active_seeds = list(seed_shards[:max_seed])
+    selfplay_slots = max(1, cap - len(active_seeds))
+    recent_selfplay = list(all_selfplay_shards[-selfplay_slots:])
+    return recent_selfplay + active_seeds
+
+
+def _evaluate_promotion_gate(
+    vs_champ_wr: float,
+    vs_heur_wr: float,
+    vs_rand_wr: float,
+    promote_threshold: float,
+    prev_best_heur: float,
+    rand_floor: float = 0.65,
+) -> dict:
+    heur_floor = max(0.45, float(prev_best_heur) - 0.15)
+    raw_promote = (vs_champ_wr >= promote_threshold) or (
+        vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.45
+    )
+    promoted = (
+        (vs_champ_wr >= promote_threshold and vs_rand_wr >= rand_floor and vs_heur_wr >= heur_floor)
+        or (vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.48 and vs_rand_wr >= rand_floor)
+    )
+    return {
+        "promoted": bool(promoted),
+        "raw_promote": bool(raw_promote),
+        "heur_floor": float(heur_floor),
+        "rand_floor": float(rand_floor),
+    }
+
+
+def _should_confirm_arena(
+    vs_champ_wr: float,
+    vs_heur_wr: float,
+    vs_rand_wr: float,
+    promote_threshold: float,
+    prev_best_heur: float,
+    confirm_eval_pairs: int,
+    champ_band: float = 0.04,
+    floor_margin: float = 0.08,
+    rand_floor: float = 0.65,
+) -> Tuple[bool, str]:
+    """Decide whether to trigger stage-2 confirmation arena evaluation.
+
+    Condition A: vs_champ_wr in borderline band [promote_threshold - 0.04, promote_threshold)
+                 (and anti-regression floors are either met or within floor_margin).
+    Condition B: vs_champ_wr >= promote_threshold, blocked by vs_heur or vs_rand floor
+                 by a small gap (<= 0.08).
+    """
+    if int(confirm_eval_pairs) <= 0:
+        return False, ""
+    gate = _evaluate_promotion_gate(
+        vs_champ_wr=vs_champ_wr,
+        vs_heur_wr=vs_heur_wr,
+        vs_rand_wr=vs_rand_wr,
+        promote_threshold=promote_threshold,
+        prev_best_heur=prev_best_heur,
+        rand_floor=rand_floor,
+    )
+    if gate["promoted"]:
+        return False, ""
+    heur_gap = max(0.0, gate["heur_floor"] - vs_heur_wr)
+    rand_gap = max(0.0, gate["rand_floor"] - vs_rand_wr)
+    eps = 1e-9
+    if vs_champ_wr >= promote_threshold - eps:
+        if (heur_gap > 0.0 or rand_gap > 0.0) and heur_gap <= floor_margin + eps and rand_gap <= floor_margin + eps:
+            blockers = []
+            if heur_gap > 0.0:
+                blockers.append(f"heur_gap={heur_gap:.3f}")
+            if rand_gap > 0.0:
+                blockers.append(f"rand_gap={rand_gap:.3f}")
+            return True, f"near_floor_block({','.join(blockers)})"
+        return False, ""
+    if (promote_threshold - champ_band - eps) <= vs_champ_wr < promote_threshold:
+        if heur_gap <= floor_margin + eps and rand_gap <= floor_margin + eps:
+            return True, f"borderline_champ(wr={vs_champ_wr:.3f},band=[{promote_threshold - champ_band:.3f},{promote_threshold:.3f}))"
+    return False, ""
+
+
+def _merge_arena_results(r1: dict, r2: dict) -> dict:
+    """Combine exact win/game counts across stage-1 and stage-2 arena runs."""
+    wins = int(r1.get("agent_a_wins", 0)) + int(r2.get("agent_a_wins", 0))
+    games = int(r1.get("total_games", 0)) + int(r2.get("total_games", 0))
+    draws = int(r1.get("draws", 0)) + int(r2.get("draws", 0))
+    decks_used = max(int(r1.get("decks_used", 0)), int(r2.get("decks_used", 0)))
+    return {
+        "agent_a_wins": wins,
+        "total_games": games,
+        "agent_a_win_rate": wins / max(1, games),
+        "draws": draws,
+        "decks_used": decks_used,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Unattended self-play training loop for ygo-duel-ai.")
     parser.add_argument("--harness", type=str, default="build/headless_harness.exe")
@@ -582,7 +734,7 @@ def main() -> int:
     parser.add_argument("--init-pt", type=str, default="data/checkpoints/iter1/best.pt")
     parser.add_argument("--init-checkpoint", type=str, default="", help="Alias for --init-pt")
     parser.add_argument("--init-onnx", type=str, default="data/checkpoints/ygo_pv_iter1.onnx")
-    parser.add_argument("--seed-shards", nargs="*", default=[], help="Anchored high-quality CSR .npz shards (comma or space separated)")
+    parser.add_argument("--seed-shards", nargs="*", default=[], help="Anchored high-quality CSR .npz shards (files, dirs, globs, comma or space separated)")
     parser.add_argument("--work-dir", type=str, default="data/selfplay/fk_modern")
     parser.add_argument("--max-iters", type=int, default=20)
     parser.add_argument("--max-hours", type=float, default=6.0)
@@ -599,6 +751,12 @@ def main() -> int:
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--temp", type=float, default=0.30)
     parser.add_argument("--eval-pairs", type=int, default=32)
+    parser.add_argument(
+        "--confirm-eval-pairs",
+        type=int,
+        default=0,
+        help="Optional stage-2 confirmation eval pairs on borderline/near-floor arena results (0=off)",
+    )
     parser.add_argument("--promote-threshold", type=float, default=0.55)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--seed-base", type=int, default=20261250)
@@ -622,6 +780,8 @@ def main() -> int:
         parser.error("--window-shards must be >= 1.")
     if args.eval_pairs < 1:
         parser.error("--eval-pairs must be >= 1.")
+    if args.confirm_eval_pairs < 0:
+        parser.error("--confirm-eval-pairs must be >= 0.")
     if args.patience < 0:
         parser.error("--patience must be >= 0.")
     if args.onnx_tol <= 0.0:
@@ -665,21 +825,13 @@ def main() -> int:
     if args.init_checkpoint:
         args.init_pt = args.init_checkpoint
 
-    seed_shards: List[Path] = []
-    for raw_item in args.seed_shards:
-        for tok in str(raw_item).split(","):
-            tok = tok.strip()
-            if tok:
-                sp = Path(tok)
-                if not sp.exists():
-                    raise FileNotFoundError(f"Seed shard not found: {sp}")
-                seed_shards.append(sp)
+    seed_shards = _resolve_seed_shards(args.seed_shards)
 
     print(
         f"[decks] pool_size={len(deck_list)} holdout_size={len(holdout_list)} "
         f"stress_size={len(stress_list)} mirror_ratio={args.mirror_ratio:.2f} "
         f"arch={args.arch_preset} pfsp={args.pfsp} collect_agent={args.collect_agent} "
-        f"seed_shards={len(seed_shards)}",
+        f"confirm_eval_pairs={args.confirm_eval_pairs} seed_shards={len(seed_shards)}",
         flush=True,
     )
 
@@ -706,6 +858,13 @@ def main() -> int:
         state = json.loads(state_path.read_text(encoding="utf-8"))
         if not champion_pt.exists() or not champion_onnx.exists():
             raise FileNotFoundError("Missing champion.pt or champion.onnx in work_dir/models/")
+        if not seed_shards and state.get("seed_shards"):
+            saved_seeds = [s for s in state.get("seed_shards", []) if Path(s).exists()]
+            if saved_seeds:
+                seed_shards = _resolve_seed_shards(saved_seeds)
+                print(f"[resume] restored {len(seed_shards)} seed_shards from state.json", flush=True)
+        elif seed_shards:
+            state["seed_shards"] = [str(p) for p in seed_shards]
         start_iter = int(state["iter"]) + 1
         print(
             f"[resume] work_dir={work_dir} next_iter={start_iter} "
@@ -748,6 +907,7 @@ def main() -> int:
             "best_heuristic_wr": round(base_heur_wr, 6),
             "pool": [],
             "pfsp_stats": {},
+            "seed_shards": [str(p) for p in seed_shards],
             "total_games": 0,
             "total_elapsed_sec": 0.0,
             "created_at": _utc_iso_now(),
@@ -921,7 +1081,7 @@ def main() -> int:
 
         # Step 2: Sliding-window GPU Advantage-Weighted training + ONNX check
         all_shards = sorted(shards_dir.glob("iter_*.csr.npz"))
-        window_shards = seed_shards + all_shards[-args.window_shards :]
+        window_shards = _select_training_shards(all_shards, seed_shards, args.window_shards)
         run_dir = runs_dir / iter_tag
         rem_minutes = max(1.0, (args.max_hours - elapsed_h) * 60.0)
         try:
@@ -999,15 +1159,86 @@ def main() -> int:
         vs_rand_wr = float(r_rand.get("agent_a_win_rate", 0.0))
 
         prev_best_heur = float(state.get("best_heuristic_wr", 0.0))
-        rand_floor = 0.65
-        heur_floor = max(0.45, prev_best_heur - 0.15)
-        raw_promote = (vs_champ_wr >= args.promote_threshold) or (
-            vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.45
+        gate = _evaluate_promotion_gate(
+            vs_champ_wr=vs_champ_wr,
+            vs_heur_wr=vs_heur_wr,
+            vs_rand_wr=vs_rand_wr,
+            promote_threshold=args.promote_threshold,
+            prev_best_heur=prev_best_heur,
         )
-        promoted = (
-            (vs_champ_wr >= args.promote_threshold and vs_rand_wr >= rand_floor and vs_heur_wr >= heur_floor)
-            or (vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.48 and vs_rand_wr >= rand_floor)
+        rand_floor = gate["rand_floor"]
+        heur_floor = gate["heur_floor"]
+        raw_promote = gate["raw_promote"]
+        promoted = gate["promoted"]
+
+        need_confirm, confirm_reason = _should_confirm_arena(
+            vs_champ_wr=vs_champ_wr,
+            vs_heur_wr=vs_heur_wr,
+            vs_rand_wr=vs_rand_wr,
+            promote_threshold=args.promote_threshold,
+            prev_best_heur=prev_best_heur,
+            confirm_eval_pairs=args.confirm_eval_pairs,
         )
+        if need_confirm:
+            confirm_seed = arena_seed + 10000
+            confirm_rand_pairs = (
+                args.confirm_eval_pairs
+                if vs_rand_wr < rand_floor
+                else max(5, args.confirm_eval_pairs // 2)
+            )
+            print(
+                f"  [arena-confirm] triggered ({confirm_reason}): "
+                f"stage1 vs_champ={vs_champ_wr:.3f} ({r_champ['agent_a_wins']}/{r_champ['total_games']}) "
+                f"vs_heur={vs_heur_wr:.3f} ({r_heur['agent_a_wins']}/{r_heur['total_games']}) "
+                f"vs_rand={vs_rand_wr:.3f} ({r_rand['agent_a_wins']}/{r_rand['total_games']}) -> "
+                f"running +{args.confirm_eval_pairs}p (rand +{confirm_rand_pairs}p) seed={confirm_seed}",
+                flush=True,
+            )
+            try:
+                confirm_rng = random.Random(confirm_seed)
+                r2_champ = _run_multi_deck_arena(
+                    harness, deck_list, args.confirm_eval_pairs, confirm_seed,
+                    cand_onnx, "onnx_pv", champion_onnx, f"{iter_tag}:confirm_champ",
+                    args.workers, confirm_rng,
+                )
+                r2_heur = _run_multi_deck_arena(
+                    harness, deck_list, args.confirm_eval_pairs, confirm_seed + 1000,
+                    cand_onnx, "ir_heuristic", None, f"{iter_tag}:confirm_heur",
+                    args.workers, confirm_rng,
+                )
+                r2_rand = _run_multi_deck_arena(
+                    harness, deck_list, confirm_rand_pairs, confirm_seed + 2000,
+                    cand_onnx, "random", None, f"{iter_tag}:confirm_rand",
+                    args.workers, confirm_rng,
+                )
+                r_champ = _merge_arena_results(r_champ, r2_champ)
+                r_heur = _merge_arena_results(r_heur, r2_heur)
+                r_rand = _merge_arena_results(r_rand, r2_rand)
+                vs_champ_wr = float(r_champ["agent_a_win_rate"])
+                vs_heur_wr = float(r_heur["agent_a_win_rate"])
+                vs_rand_wr = float(r_rand["agent_a_win_rate"])
+                gate = _evaluate_promotion_gate(
+                    vs_champ_wr=vs_champ_wr,
+                    vs_heur_wr=vs_heur_wr,
+                    vs_rand_wr=vs_rand_wr,
+                    promote_threshold=args.promote_threshold,
+                    prev_best_heur=prev_best_heur,
+                )
+                raw_promote = gate["raw_promote"]
+                promoted = gate["promoted"]
+                arena_sec = round(time.monotonic() - arena_t0, 2)
+                print(
+                    f"  [arena-confirm] merged: "
+                    f"vs_champ={vs_champ_wr:.3f} ({r_champ['agent_a_wins']}/{r_champ['total_games']}) "
+                    f"vs_heur={vs_heur_wr:.3f} ({r_heur['agent_a_wins']}/{r_heur['total_games']}) "
+                    f"vs_rand={vs_rand_wr:.3f} ({r_rand['agent_a_wins']}/{r_rand['total_games']}) | "
+                    f"final_promoted={promoted}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"  [error] Step 3 confirmation arena failed for {iter_tag}: {exc}", flush=True)
+                continue
+
         if raw_promote and not promoted:
             print(
                 f"  [arena] promote_blocked_by_floor: vs_champ={vs_champ_wr:.3f} "

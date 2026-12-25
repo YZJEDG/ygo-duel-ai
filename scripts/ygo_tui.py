@@ -63,6 +63,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "port": 7911,
     "name": "YGO_AI",
     "mode": "auto",  # auto | copilot | copilot_observer
+    "persona": "normal",  # instant | casual | normal | serious | tryhard
     "deck": DEFAULT_DECK,
     "model": DEFAULT_MODEL,
     "turn_order": "auto",  # auto | first | second
@@ -71,6 +72,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_connect": True,
     "record_dir": "data/replays/live",
     "top_k": 3,
+}
+
+PERSONA_ORDER: Tuple[str, ...] = ("instant", "casual", "normal", "serious", "tryhard")
+
+PERSONA_LABELS: Dict[str, str] = {
+    "instant": "极速测试 (无延迟)",
+    "casual": "休闲 (轻松娱乐)",
+    "normal": "进阶 (拟人推荐)",
+    "serious": "认真 (高强对局)",
+    "tryhard": "全力 (深度搜索)",
 }
 
 PHASE_NAMES: Dict[int, str] = {
@@ -372,6 +383,8 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
         cfg["top_k"] = 3
     if cfg.get("mode") not in MODE_LABELS:
         cfg["mode"] = "auto"
+    if cfg.get("persona") not in PERSONA_LABELS:
+        cfg["persona"] = "normal"
     if cfg.get("turn_order") not in TURN_ORDER_LABELS:
         cfg["turn_order"] = "auto"
     if cfg.get("hand_choice") not in HAND_CHOICE_LABELS:
@@ -975,7 +988,7 @@ class BridgeSession:
         self._advice_cache_size = 0
         self._advice_history: List[Dict[str, Any]] = []
 
-    def start(self) -> None:
+    def build_cmd(self) -> List[str]:
         raw_mode = str(self.cfg.get("mode", "auto"))
         bridge_mode = "auto" if raw_mode == "auto" else "copilot"
         is_obs = raw_mode == "copilot_observer"
@@ -986,6 +999,9 @@ class BridgeSession:
         cdb_arg = str(self.cfg.get("cdb_path", "") or str(DEFAULT_CDB))
         extra_script_arg = str(self.cfg.get("extra_script_dir", "") or "")
         card_ir_arg = str(self.cfg.get("card_ir", "") or "")
+        persona_arg = str(self.cfg.get("persona", "normal") or "normal")
+        if persona_arg not in PERSONA_LABELS:
+            persona_arg = "normal"
 
         cmd = [
             _python_exe(),
@@ -998,6 +1014,7 @@ class BridgeSession:
             "--harness", str(DEFAULT_HARNESS),
             "--cdb", cdb_arg,
             "--mode", bridge_mode,
+            "--persona", persona_arg,
             "--top-k", str(int(self.cfg.get("top_k", 3))),
             "--turn-order", str(self.cfg.get("turn_order", "auto")),
             "--hand-choice", str(self.cfg.get("hand_choice", "random")),
@@ -1015,6 +1032,10 @@ class BridgeSession:
             cmd += ["--pass", room_pass]
         if is_obs:
             cmd += ["--observer"]
+        return cmd
+
+    def start(self) -> None:
+        cmd = self.build_cmd()
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
@@ -1167,7 +1188,9 @@ class YgoTuiApp:
         print(self.st.cyan("║ ") + f"目标: {self.cfg['host']}:{self.cfg['port']} [{port_badge}]  |  自动守候: {auto_badge}  |  模式: {MODE_LABELS.get(str(self.cfg['mode']), self.cfg['mode'])}")
         print(self.st.cyan("║ ") + f"卡组: {self._deck_summary_line()}")
         model_name = Path(str(self.cfg["model"])).parent.parent.name + "/" + Path(str(self.cfg["model"])).name if "selfplay" in str(self.cfg["model"]) else str(self.cfg["model"])
-        print(self.st.cyan("║ ") + f"模型: {model_name}  |  先后攻: {TURN_ORDER_LABELS.get(str(self.cfg['turn_order']), '自动')}  |  猜拳: {HAND_CHOICE_LABELS.get(str(self.cfg['hand_choice']), '随机')}")
+        persona_key = str(self.cfg.get("persona", "normal") or "normal")
+        persona_label = PERSONA_LABELS.get(persona_key, PERSONA_LABELS["normal"])
+        print(self.st.cyan("║ ") + f"模型: {model_name}  |  拟人难度: {self.st.magenta(persona_label)}  |  先后攻: {TURN_ORDER_LABELS.get(str(self.cfg['turn_order']), '自动')}  |  猜拳: {HAND_CHOICE_LABELS.get(str(self.cfg['hand_choice']), '随机')}")
         print(self.st.cyan(f"╚{line}╝"))
 
     def run(self) -> int:
@@ -1219,7 +1242,7 @@ class YgoTuiApp:
                         print(self.st.yellow("提示: 已手动断开当前房间；按 [1] 可立即重连，或等房间重开后自动进房。"))
                     elif self.last_status_msg:
                         print(self.st.yellow(f"状态: {self.last_status_msg}"))
-                    print(self.st.dim("操作: ↑↓ 选择  Enter 确认  数字键直达  R 刷新卡组池  Q 退出"))
+                    print(self.st.dim("操作: ↑↓ 选择  Enter 确认  数字键直达  P 切换难度  R 刷新卡组池  Q 退出"))
                     last_render = now
                     last_port_open = port_open
 
@@ -1233,6 +1256,12 @@ class YgoTuiApp:
                     cursor = (cursor + 1) % len(menu_items)
                 elif k in ("q", "Q", "ESC"):
                     break
+                elif k in ("p", "P"):
+                    cur_p = str(self.cfg.get("persona", "normal"))
+                    nxt_p = PERSONA_ORDER[(PERSONA_ORDER.index(cur_p) + 1) % len(PERSONA_ORDER)] if cur_p in PERSONA_ORDER else "normal"
+                    self.cfg["persona"] = nxt_p
+                    save_config(self.cfg)
+                    self.last_status_msg = f"已切换拟人难度: {PERSONA_LABELS[nxt_p]}"
                 elif k in ("r", "R"):
                     self.refresh_assets()
                     self.last_status_msg = f"已刷新: {len(self.decks)} 套卡组, {len(self.models)} 个模型"
@@ -1417,6 +1446,7 @@ class YgoTuiApp:
             ("port", "目标端口 (Port)", "int"),
             ("name", "AI 昵称 (Name)", "str"),
             ("room_pass", "房间密码 (留空无密码)", "str"),
+            ("persona", "拟人难度档位 (instant/casual/normal/serious/tryhard)", "cycle_persona"),
             ("turn_order", "猜拳赢后先后攻 (auto/first/second)", "cycle_tp"),
             ("hand_choice", "猜拳策略 (random/rock/scissors/paper)", "cycle_rps"),
             ("auto_connect", "自动守候建房并进房", "bool"),
@@ -1433,6 +1463,8 @@ class YgoTuiApp:
                 val = self.cfg.get(key)
                 if ftype == "bool":
                     val_s = "开启" if val else "关闭"
+                elif ftype == "cycle_persona":
+                    val_s = f"{val} ({PERSONA_LABELS.get(str(val), '')})"
                 elif ftype == "cycle_tp":
                     val_s = f"{val} ({TURN_ORDER_LABELS.get(str(val), '')})"
                 elif ftype == "cycle_rps":
@@ -1456,6 +1488,9 @@ class YgoTuiApp:
                 key, label, ftype = fields[cursor]
                 if ftype == "bool":
                     self.cfg[key] = not bool(self.cfg.get(key))
+                elif ftype == "cycle_persona":
+                    cur = str(self.cfg.get(key, "normal"))
+                    self.cfg[key] = PERSONA_ORDER[(PERSONA_ORDER.index(cur) + 1) % len(PERSONA_ORDER)] if cur in PERSONA_ORDER else "normal"
                 elif ftype == "cycle_tp":
                     opts = ["auto", "first", "second"]
                     cur = str(self.cfg.get(key, "auto"))
@@ -1593,8 +1628,10 @@ class YgoTuiApp:
         if not duel_started:
             print(self.st.bold(self.st.cyan("=== 大厅准备面板（不断线热控制） ===")))
             conn_s = self.st.green("已连接") if connected else self.st.yellow("连接中...")
+            p_key = str(st.get("persona") or self.cfg.get("persona", "normal"))
+            p_lbl = str(st.get("persona_label") or PERSONA_LABELS.get(p_key, p_key))
             print(f"状态: {conn_s}  |  目标: {self.cfg['host']}:{self.cfg['port']}  |  协议: {st.get('negotiated_version', '-')}")
-            print(f"席位: {self.st.white(seat_desc + host_tag)}  |  模式: {self.st.cyan(mode)}  |  观战人数: {st.get('watchers', 0)}")
+            print(f"席位: {self.st.white(seat_desc + host_tag)}  |  模式: {self.st.cyan(mode)}  |  难度: {self.st.magenta(p_lbl)}  |  观战人数: {st.get('watchers', 0)}")
             deck_str = str(st.get("deck") or self.cfg["deck"])
             d_info = find_deck_info(deck_str, self.decks)
             if d_info:
@@ -1634,7 +1671,9 @@ class YgoTuiApp:
         bar = make_bar(win_prob, 26)
         prob_color = self.st.green if win_prob >= 0.55 else (self.st.red if win_prob <= 0.45 else self.st.yellow)
 
-        print(self.st.bold(self.st.cyan(f"=== 实战实时监控  T{turn} [{phase_s}]  |  {seat_desc}  |  mode={mode} ===")))
+        p_key = str(st.get("persona") or self.cfg.get("persona", "normal"))
+        p_lbl = str(st.get("persona_label") or PERSONA_LABELS.get(p_key, p_key))
+        print(self.st.bold(self.st.cyan(f"=== 实战实时监控  T{turn} [{phase_s}]  |  {seat_desc}  |  mode={mode}  |  {p_lbl} ===")))
         print(f"LP: P0 {self.st.white(str(lp[0]))}  vs  P1 {self.st.white(str(lp[1]))}    胜率: [{prob_color(bar)}] {prob_color(f'{win_prob*100:.1f}%')}")
         print(
             f"决策: {st.get('advice_count', 0)}  |  均耗时: {st.get('avg_advise_ms', 0.0):.2f}ms  |  "
@@ -1868,14 +1907,29 @@ def run_self_test() -> int:
 
     with tempfile.TemporaryDirectory(prefix="ygo_tui_selftest_") as td:
         td_path = Path(td)
+        # Legacy config without "persona" must fall back to "normal"
+        legacy_cfg_path = td_path / "legacy_tui_config.json"
+        legacy_cfg_path.write_text(json.dumps({"host": "127.0.0.1", "port": 7911, "mode": "auto"}), encoding="utf-8")
+        legacy_loaded = load_config(legacy_cfg_path)
+        assert legacy_loaded["persona"] == "normal", f"legacy fallback failed: {legacy_loaded}"
+
         cfg_path = td_path / "tui_last_config.json"
-        test_cfg = dict(DEFAULT_CONFIG)
-        test_cfg["port"] = 17911
-        test_cfg["deck"] = "assets/decks/fire_king_p0.ydk"
-        test_cfg["turn_order"] = "second"
-        save_config(test_cfg, cfg_path)
-        loaded = load_config(cfg_path)
-        assert loaded["port"] == 17911 and loaded["turn_order"] == "second" and loaded["auto_connect"] is True
+        for pkey in PERSONA_ORDER:
+            test_cfg = dict(DEFAULT_CONFIG)
+            test_cfg["port"] = 17911
+            test_cfg["deck"] = "assets/decks/fire_king_p0.ydk"
+            test_cfg["turn_order"] = "second"
+            test_cfg["persona"] = pkey
+            save_config(test_cfg, cfg_path)
+            loaded = load_config(cfg_path)
+            assert loaded["port"] == 17911 and loaded["turn_order"] == "second" and loaded["auto_connect"] is True
+            assert loaded["persona"] == pkey
+            bs = BridgeSession(loaded)
+            try:
+                bcmd = bs.build_cmd()
+                assert "--persona" in bcmd and bcmd[bcmd.index("--persona") + 1] == pkey
+            finally:
+                bs.cleanup_temp()
 
         # Mock .advice.jsonl for Top-3 turning-point review
         advice_path = td_path / "mock.advice.jsonl"
@@ -1923,6 +1977,8 @@ def run_self_test() -> int:
         "models_found": len(models),
         "sample_model": models[0],
         "config_roundtrip_ok": True,
+        "persona_tiers": list(PERSONA_ORDER),
+        "persona_default": DEFAULT_CONFIG["persona"],
         "review_top_turn": review["turning_points"][0]["turn"],
         "review_top_delta": review["turning_points"][0]["delta"],
         "mcp_snippet_ok": True,
