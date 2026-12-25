@@ -821,47 +821,21 @@ def run_yrp_deep_analysis(
         return {"ok": False, "error": f"未找到 C++ 内核: {DEFAULT_HARNESS}"}
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
-    tmp_path: Optional[Path] = None
     try:
-        import parse_yrp_to_jsonl  # type: ignore
+        import yrp_to_shard  # type: ignore
 
-        parsed = parse_yrp_to_jsonl.parse_yrp_bytes(yrp_path.read_bytes(), source_name=yrp_path.name)
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
-            json.dump(parsed, tf, ensure_ascii=False)
-            tmp_path = Path(tf.name)
-        model_arg = model_path
         mp = _resolve_path(model_path)
-        if mp.is_file():
-            model_arg = _to_display_rel(mp)
-        cmd = [
-            str(DEFAULT_HARNESS),
-            "--analyze-yrp-json", str(tmp_path),
-            "--p0-onnx-model", model_arg,
-            "--blunder-threshold", f"{blunder_threshold:g}",
-        ]
-        proc = subprocess.run(
-            cmd,
-            text=True,
-            capture_output=True,
-            cwd=str(REPO_ROOT),
-            timeout=120,
-            encoding="utf-8",
-            errors="replace",
+        return yrp_to_shard.analyze_replay_compat(
+            replay_path=yrp_path,
+            harness_exe=DEFAULT_HARNESS,
+            model_onnx=mp if mp.is_file() else model_path,
+            blunder_threshold=blunder_threshold,
+            top_k=3,
+            agent_mode="onnx_pv",
+            repo_root=REPO_ROOT,
         )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()[:500]
-            return {"ok": False, "error": f"内核返回错误 (rc={proc.returncode}): {err}"}
-        data = json.loads(proc.stdout)
-        data["source_yrp"] = str(yrp_path)
-        return data
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
 
 
 def scan_replays(record_dir: Path = DEFAULT_RECORD_DIR, mdpro3_replay_dir: Path = MDPRO3_REPLAY_DIR) -> List[Dict[str, Any]]:
@@ -1759,21 +1733,27 @@ class YgoTuiApp:
                 if not yrp_analysis.get("ok"):
                     print(self.st.red(f"C++ 深度分析失败: {yrp_analysis.get('error')}"))
                 else:
+                    src_tag = str(yrp_analysis.get("source_format") or yrp_analysis.get("analysis_source") or "yrp")
                     print(
-                        self.st.green("C++ --analyze-yrp-json 完成: ")
+                        self.st.green(f"深度分析完成 [{src_tag}]: ")
                         + f"steps={yrp_analysis.get('total_steps')}  turns={yrp_analysis.get('turns')}  "
                         + f"winner=P{yrp_analysis.get('winner')}  FoW违规={yrp_analysis.get('fog_of_war_violations')}  "
                         + f"失误数={len(yrp_analysis.get('blunders') or [])}"
                     )
-                    for b in (yrp_analysis.get("blunders") or [])[:5]:
-                        dp = float(b.get("delta_win_prob", 0.0)) * 100.0
-                        print(
-                            f"  [T{b.get('turn')} P{b.get('player')} Step#{b.get('step')}] "
-                            f"Δ={dp:+.1f}% | 实走: {b.get('chosen_action')} | Top1: {b.get('top1_action')}"
-                        )
+                    if yrp_analysis.get("warning"):
+                        print(self.st.yellow(f"  提示: {yrp_analysis.get('warning')}"))
+                    top_b = yrp_analysis.get("top_blunders") or (yrp_analysis.get("blunders") or [])[:3]
+                    if top_b:
+                        print(self.st.bold("  Top-3 伏笔转折:"))
+                        for idx, b in enumerate(top_b[:3], start=1):
+                            dp = float(b.get("delta_win_prob", 0.0)) * 100.0
+                            print(
+                                f"    #{idx} [T{b.get('turn')} P{b.get('player')} Step#{b.get('step')}] "
+                                f"Δ={dp:+.1f}% | 实走: {b.get('chosen_action')} | Top1: {b.get('top1_action')}"
+                            )
 
             print(line)
-            ops = "[A] 调用 C++ --analyze-yrp-json 深度分析  " if (yrp_path and yrp_path.is_file()) else ""
+            ops = "[A] 深度复盘分析 (.yrp / .yrp3d)  " if (yrp_path and yrp_path.is_file()) else ""
             print(self.st.dim(f"操作: {ops}[Q / ESC / Enter] 返回"))
 
             k = read_key(timeout_s=0.3)
@@ -1782,11 +1762,8 @@ class YgoTuiApp:
             if k in ("q", "Q", "ESC", "ENTER"):
                 return
             if k in ("a", "A") and yrp_path and yrp_path.is_file():
-                if yrp_path.suffix.lower() == ".yrp3d":
-                    yrp_analysis = {"ok": False, "error": ".yrp3d 为 MDPro3 3D 扩展容器，当前 C++ 分析器仅支持标准 .yrp。"}
-                else:
-                    print("\n正在调用 build/headless_harness.exe --analyze-yrp-json ...")
-                    yrp_analysis = run_yrp_deep_analysis(yrp_path, model_path=str(self.cfg.get("model", DEFAULT_MODEL)))
+                print("\n正在执行深度复盘分析 ...")
+                yrp_analysis = run_yrp_deep_analysis(yrp_path, model_path=str(self.cfg.get("model", DEFAULT_MODEL)))
 
     def replays_screen(self) -> None:
         rec_dir = _resolve_path(str(self.cfg.get("record_dir", "data/replays/live") or "data/replays/live"))

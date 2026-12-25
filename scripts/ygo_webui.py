@@ -1271,33 +1271,40 @@ class WebUIState:
             report = ygo_tui.analyze_advice_jsonl(a_path, summary=summary_obj)
             return 200, {"ok": True, "kind": "advice", "review": report}
 
-        # YRP / YRP3D branch
-        y_path, err = _validate_whitelisted_path(raw_yrp, allowed_dirs, (".yrp", ".yrp3d"))
+        # YRP / YRP2 / YRP3D branch
+        y_path, err = _validate_whitelisted_path(raw_yrp, allowed_dirs, (".yrp", ".yrp2", ".yrp3d"))
         if y_path is None:
             return 400, {"ok": False, "error": f"录像路径非法: {err}"}
-        if y_path.suffix.lower() == ".yrp3d":
-            return 200, {
-                "ok": False,
-                "is_yrp3d": True,
-                "error": "检测到 MDPro3 3D 录像 (.yrp3d)，当前 C++ 内核仅支持标准 .yrp 录像深度分析。",
-            }
         if not _safe_is_file(y_path):
             return 404, {"ok": False, "error": f"录像文件不存在: {y_path.name}"}
 
+        is_yrp3d = y_path.suffix.lower() == ".yrp3d"
         if not deep_analyze:
+            hint_msg = (
+                "MDPro3 3D 录像 (.yrp3d) 已就绪，点击「深度分析」自动分流（内嵌 .yrp 或 3D 消息流透明桥接）。"
+                if is_yrp3d
+                else "标准 .yrp 录像就绪，点击「深度分析」开始复盘。"
+            )
             return 200, {
                 "ok": True,
                 "kind": "yrp_info",
+                "is_yrp3d": is_yrp3d,
                 "replay_yrp": str(y_path),
                 "name": y_path.name,
                 "size": y_path.stat().st_size,
-                "message": "标准 .yrp 录像就绪，点击「深度分析（C++ 内核）」开始复盘。",
+                "message": hint_msg,
             }
 
         with self._lock:
             model_path = str(self.cfg.get("model", ygo_tui.DEFAULT_MODEL) or ygo_tui.DEFAULT_MODEL)
         analysis = ygo_tui.run_yrp_deep_analysis(y_path, model_path=model_path)
-        return 200, {"ok": bool(analysis.get("ok", False)), "kind": "yrp_deep", "analysis": analysis}
+        return 200, {
+            "ok": bool(analysis.get("ok", False)),
+            "is_yrp3d": is_yrp3d,
+            "kind": "yrp_deep",
+            "analysis": analysis,
+            "error": "" if analysis.get("ok", False) else str(analysis.get("error", "深度分析失败")),
+        }
 
     def get_mcp_config_snapshot(self) -> Dict[str, Any]:
         snippet = ygo_tui.build_mcp_config_snippet()
@@ -3255,8 +3262,8 @@ window.openReplay = async function(idx, deep = false) {
       <span class="badge ok">均耗时 ${Number(rev.avg_ms||0).toFixed(1)}ms</span>
       <span class="badge warn">最大耗时 ${Number(rev.max_ms||0).toFixed(1)}ms</span>
     </div>`;
-    if (r.replay_yrp && !r.is_yrp3d) {
-      html += `<button class="small primary" style="margin-bottom:10px" onclick="openReplay(${idx}, true)">深度分析（C++ 内核）</button>`;
+    if (r.replay_yrp) {
+      html += `<button class="small primary" style="margin-bottom:10px" onclick="openReplay(${idx}, true)">深度分析（胜率曲线 / Top-3 伏笔）</button>`;
     }
     html += '<h4>Top-3 胜率转折 / 伏笔点</h4>';
     if (!tps.length) {
@@ -3271,17 +3278,61 @@ window.openReplay = async function(idx, deep = false) {
     }
     detail.innerHTML = html;
   } else if (data.kind === 'yrp_info') {
-    detail.innerHTML = `<p>${esc(data.message)}</p><p class="muted">文件: ${esc(data.name)} (${data.size} bytes)</p>
-      <button class="primary" onclick="openReplay(${idx}, true)">深度分析（C++ 内核）</button>`;
+    const tag = data.is_yrp3d ? '<span class="badge warn">.yrp3d 透明桥接</span> ' : '<span class="badge info">.yrp</span> ';
+    detail.innerHTML = `<p>${tag}${esc(data.message)}</p><p class="muted">文件: ${esc(data.name)} (${data.size} bytes)</p>
+      <button class="primary" onclick="openReplay(${idx}, true)">深度分析（胜率曲线 / Top-3 伏笔）</button>`;
   } else if (data.kind === 'yrp_deep') {
     const an = data.analysis || {};
-    const blunders = an.blunders || an.turning_points || [];
+    const curve = Array.isArray(an.win_prob_curve) ? an.win_prob_curve : [];
+    const blunders = Array.isArray(an.blunders) ? an.blunders : (Array.isArray(an.turning_points) ? an.turning_points : []);
+    const topBlunders = Array.isArray(an.top_blunders) && an.top_blunders.length ? an.top_blunders : blunders.slice().sort((a, b) => Number(a.delta_win_prob||0) - Number(b.delta_win_prob||0)).slice(0, 3);
+    const srcFmt = an.source_format || an.analysis_source || 'yrp';
+    let svgHtml = '';
+    if (curve.length >= 2) {
+      const W = 620, H = 170, padL = 38, padR = 12, padT = 12, padB = 22;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const xOf = i => padL + (curve.length > 1 ? (i / (curve.length - 1)) * plotW : 0);
+      const yOf = wp => padT + (1 - Math.max(0, Math.min(1, Number(wp || 0)))) * plotH;
+      const pts = curve.map((c, i) => `${xOf(i).toFixed(1)},${yOf(c.win_prob).toFixed(1)}`).join(' ');
+      const blunderSteps = new Set(blunders.map(b => Number(b.step)));
+      const dots = curve.map((c, i) => blunderSteps.has(Number(c.step))
+        ? `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(c.win_prob).toFixed(1)}" r="3.5" fill="var(--md-error,#f2b8b5)"><title>T${esc(c.turn)} Step#${esc(c.step)} ${(Number(c.win_prob||0)*100).toFixed(1)}%</title></circle>`
+        : '').join('');
+      const y50 = yOf(0.5).toFixed(1);
+      svgHtml = `<div style="margin:10px 0"><svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;border-radius:10px;background:rgba(127,127,127,0.08)">
+        <line x1="${padL}" y1="${padT}" x2="${W-padR}" y2="${padT}" stroke="currentColor" stroke-opacity="0.12" stroke-dasharray="3,3"/>
+        <line x1="${padL}" y1="${y50}" x2="${W-padR}" y2="${y50}" stroke="currentColor" stroke-opacity="0.28" stroke-dasharray="4,4"/>
+        <line x1="${padL}" y1="${padT+plotH}" x2="${W-padR}" y2="${padT+plotH}" stroke="currentColor" stroke-opacity="0.12" stroke-dasharray="3,3"/>
+        <text x="${padL-6}" y="${padT+4}" font-size="10" text-anchor="end" fill="currentColor" opacity="0.6">100%</text>
+        <text x="${padL-6}" y="${Number(y50)+3}" font-size="10" text-anchor="end" fill="currentColor" opacity="0.6">50%</text>
+        <text x="${padL-6}" y="${padT+plotH+3}" font-size="10" text-anchor="end" fill="currentColor" opacity="0.6">0%</text>
+        <polyline fill="none" stroke="var(--md-primary,#a8c7fa)" stroke-width="2" points="${pts}"/>
+        ${dots}
+        <text x="${padL}" y="${H-5}" font-size="10" fill="currentColor" opacity="0.55">Step 0</text>
+        <text x="${W-padR}" y="${H-5}" font-size="10" text-anchor="end" fill="currentColor" opacity="0.55">Step ${curve.length - 1}</text>
+      </svg></div>`;
+    }
+    let tpHtml = '<h4 style="margin:8px 0 6px">Top-3 伏笔转折</h4>';
+    if (!topBlunders.length) {
+      tpHtml += '<div class="muted">未检测到明显失误或胜率骤降。</div>';
+    } else {
+      tpHtml += topBlunders.map((b, i) => `<div class="list-item" style="cursor:default">
+        <strong>#${i+1} T${esc(b.turn)} P${esc(b.player)} Step#${esc(b.step)} · Δ ${(Number(b.delta_win_prob||0)*100).toFixed(1)}%</strong>
+        <span class="muted tabular">(Win ${(Number(b.win_prob||0)*100).toFixed(1)}%)</span>
+        <div style="font-size:12px;margin-top:4px">实走: ${esc(b.chosen_action || '')} · 推荐 Top1: ${esc(b.top1_action || '')}</div>
+      </div>`).join('');
+    }
+    const warnHtml = an.warning ? `<div class="badge warn" style="margin:6px 0;white-space:normal">${esc(an.warning)}</div>` : '';
     detail.innerHTML = `<div class="row" style="margin-bottom:8px">
       <span class="badge ok">深度分析完成</span>
-      <span class="badge info">步数 ${an.total_steps ?? '-'}</span>
+      <span class="badge info">${esc(srcFmt)}</span>
+      <span class="badge info">步数 ${an.total_steps ?? curve.length}</span>
       <span class="badge info">回合 ${an.turns ?? '-'}</span>
+      <span class="badge info">胜方 ${an.winner >= 0 ? 'P' + an.winner : '未知'}</span>
       <span class="badge warn">失误/转折 ${blunders.length}</span>
-    </div><pre class="code">${esc(JSON.stringify(an, null, 2).slice(0, 6000))}</pre>`;
+    </div>${warnHtml}${svgHtml}${tpHtml}
+    <details style="margin-top:10px"><summary class="muted" style="cursor:pointer;font-size:12px">查看原始 JSON</summary>
+    <pre class="code" style="margin-top:6px">${esc(JSON.stringify(an, null, 2).slice(0, 6000))}</pre></details>`;
   }
 };
 
@@ -3948,9 +3999,23 @@ def run_self_test() -> int:
             rev = json.loads(raw)
             assert rev["ok"] is True and len(rev["review"]["turning_points"]) >= 1, rev
 
-            # 8) POST /api/replays/review (.yrp3d friendly hint, not 500)
+            # 8) POST /api/replays/review (.yrp3d info & deep_analyze on synthetic .yrp3d)
             c, raw, _ = _http_req(f"{base}/api/replays/review", method="POST", body={"replay_yrp": str(yrp3d_path)})
             assert c == 200 and json.loads(raw).get("is_yrp3d") is True, (c, raw)
+            # 8b) deep_analyze=True on valid synthetic .yrp3d
+            import parse_yrp_to_jsonl as _py2j  # type: ignore
+            real3d = tmp_dir / "synth_3d.yrp3d"
+            real3d.write_bytes(_py2j.build_synthetic_yrp3d())
+            c, raw, _ = _http_req(
+                f"{base}/api/replays/review",
+                method="POST",
+                body={"replay_yrp": str(real3d), "deep_analyze": True},
+            )
+            assert c == 200, (c, raw)
+            r3d = json.loads(raw)
+            assert r3d["ok"] is True and r3d["kind"] == "yrp_deep" and r3d["is_yrp3d"] is True, r3d
+            assert r3d["analysis"]["source_format"] == "yrp3d_msg_stream", r3d["analysis"]
+            assert r3d["analysis"]["total_steps"] >= 1, r3d["analysis"]
 
             # 9) Security: path traversal rejected with HTTP 400
             c, raw, _ = _http_req(f"{base}/api/replays/review", method="POST", body={"advice_jsonl": r"..\..\Windows\System32\cmd.exe"})

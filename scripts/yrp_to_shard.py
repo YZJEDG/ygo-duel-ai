@@ -869,6 +869,370 @@ def _write_temp_ydk(path: Path, deck: Dict[str, List[int]]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _to_cli_rel_path(path: Path, repo_root: Path) -> str:
+    """Return a repo-relative POSIX path when possible to avoid MinGW non-ASCII path issues."""
+    try:
+        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _format_action_label(act: Dict[str, Any]) -> str:
+    code = int(act.get("card_code", 0) or 0)
+    cat = str(act.get("category") or "")
+    if code != 0:
+        return f"{cat}:{code}"
+    return cat if cat else f"action_{int(act.get('action_id', 0))}"
+
+
+def _extract_top_blunders(
+    curve: List[Dict[str, Any]],
+    blunders: List[Dict[str, Any]],
+    limit: int = 3,
+) -> List[Dict[str, Any]]:
+    """Return up to `limit` worst win-prob drops (preferring flagged blunders)."""
+    pool = blunders if blunders else [
+        c for c in curve if float(c.get("delta_win_prob", 0.0) or 0.0) < 0.0
+    ]
+    if not pool:
+        return []
+    ranked = sorted(
+        pool,
+        key=lambda e: float(e.get("delta_win_prob", 0.0) or 0.0),
+    )
+    return ranked[: max(1, int(limit))]
+
+
+def _annotate_headless_replay_result(
+    result: Dict[str, Any],
+    replay_path: Path,
+    parsed: Dict[str, Any],
+) -> Dict[str, Any]:
+    result["ok"] = bool(result.get("ok", True))
+    result["analysis_source"] = "headless_replay"
+    result["source_yrp"] = str(replay_path)
+    src_fmt = str(parsed.get("format") or replay_path.suffix.lstrip(".").lower())
+    result["source_format"] = src_fmt
+    if src_fmt == "yrp3d" and parsed.get("embedded_format"):
+        result["embedded_format"] = str(parsed.get("embedded_format") or "")
+    if "players" not in result and isinstance(parsed.get("players"), list):
+        result["players"] = parsed["players"]
+    curve = result.get("win_prob_curve") if isinstance(result.get("win_prob_curve"), list) else []
+    blunders = result.get("blunders") if isinstance(result.get("blunders"), list) else []
+    result["top_blunders"] = _extract_top_blunders(curve, blunders, limit=3)
+    stopped_step = int(result.get("replay_stopped_step", -1))
+    if stopped_step >= 0:
+        result["partial_replay"] = True
+        result["warning"] = (
+            f"Headless replay stopped early at step {stopped_step} "
+            f"(evaluated {result.get('total_steps', 0)}/{result.get('input_responses', 0)} responses). "
+            "This commonly occurs for yrp2 seed_sequence or observer/puzzle replays in single-seed "
+            "headless_harness; win_prob_curve and blunders are partial."
+        )
+    else:
+        result["partial_replay"] = False
+    return result
+
+
+def _analyze_yrp3d_msg_stream(
+    raw_bytes: bytes,
+    parsed: Dict[str, Any],
+    replay_path: Path,
+    harness: Path,
+    model_path: Path,
+    blunder_threshold: float,
+    repo_root: Path,
+    top_k: int = 3,
+    agent_mode: str = "onnx_pv",
+) -> Dict[str, Any]:
+    """Path B: analyze a client-perspective .yrp3d MSG_* stream via FoWBoardState + persistent --advise-stdio."""
+    from ygo_tcp_bridge import HarnessAdvisor
+
+    meta = parsed.get("yrp3d_meta", {})
+    packets, _, _ = iter_yrp3d_packets(raw_bytes)
+    resps = [bytes.fromhex(h) for h in parsed.get("responses_hex", []) if isinstance(h, str)]
+    persp = int(meta.get("perspective_player", 0)) & 1
+    decks = parsed.get("decks", [])
+    blunder_thresh = -blunder_threshold if blunder_threshold > 0.0 else blunder_threshold
+
+    board = FoWBoardState(perspective_player=persp)
+    if persp < len(decks) and isinstance(decks[persp], dict):
+        board.set_deck_codes(decks[persp].get("main", []), decks[persp].get("extra", []))
+
+    prev_wp: List[float] = [0.5, 0.5]
+    has_prev_wp: List[bool] = [False, False]
+    prev_snapshots: List[Tuple[int, float, bool]] = []
+    curve: List[Dict[str, Any]] = []
+    blunders: List[Dict[str, Any]] = []
+
+    resp_idx = 0
+    orig_cwd = Path.cwd()
+    need_chdir = orig_cwd.resolve() != repo_root.resolve()
+    if need_chdir:
+        os.chdir(str(repo_root))
+    advisor = HarnessAdvisor(
+        harness_path=_to_cli_rel_path(harness, repo_root),
+        model_path=_to_cli_rel_path(model_path, repo_root),
+        top_k=max(1, int(top_k)),
+        agent_mode=agent_mode,
+        serve_state_path="",
+    )
+    try:
+        for func, payload in packets:
+            if func == MSG_NEW_TURN:
+                pass
+            elif func == MSG_SUMMONING and len(payload) >= 8:
+                code = struct.unpack_from("<I", payload, 0)[0]
+                con = payload[4] & 1
+                board.push_history(con, 1, code, 0)
+            elif func == MSG_ATTACK and len(payload) >= 4:
+                con = payload[0] & 1
+                board.push_history(con, 3, 0, 0)
+            elif func == MSG_CHAIN_DISABLED:
+                board.push_history(board.turn_player, 5, 0, len(board.current_chain))
+
+            if func == YRP3D_MSG_WAITING:
+                resp_idx += 1
+                continue
+            if func == YRP3D_MSG_RETRY:
+                resp_idx = max(0, resp_idx - 1)
+                if curve and curve[-1].get("step") == resp_idx:
+                    popped = curve.pop()
+                    if blunders and blunders[-1].get("step") == resp_idx:
+                        blunders.pop()
+                    if prev_snapshots:
+                        snap_p, snap_wp, snap_has = prev_snapshots.pop()
+                        prev_wp[snap_p] = snap_wp
+                        has_prev_wp[snap_p] = snap_has
+                    else:
+                        p_idx = int(popped.get("player", persp)) & 1
+                        has_prev_wp[p_idx] = False
+                        prev_wp[p_idx] = 0.5
+                continue
+
+            dec = parse_game_msg_decision(func, payload, board)
+            if func not in YRP3D_DECISION_MSGS:
+                continue
+
+            step_pos = resp_idx
+            resp = resps[resp_idx] if resp_idx < len(resps) else None
+            resp_idx += 1
+
+            if dec is None:
+                continue
+            legal_actions = dec.get("legal_actions", [])
+            raw_responses = dec.get("raw_responses", [])
+            if not legal_actions:
+                continue
+
+            p = int(dec.get("player", persp)) & 1
+            advice = advisor.advise(board, dec)
+            wp = float(advice.get("root_win_prob", 0.5))
+            delta = (wp - prev_wp[p]) if has_prev_wp[p] else 0.0
+
+            rec_id = int(advice.get("recommended_action_id", legal_actions[0].get("action_id", 0)))
+            top1_idx = 0
+            for ai, act in enumerate(legal_actions):
+                if int(act.get("action_id", -1)) == rec_id:
+                    top1_idx = ai
+                    break
+            top1_label = _format_action_label(legal_actions[top1_idx])
+
+            chosen_idx = _match_response_to_action_idx(resp, legal_actions, raw_responses)
+            if 0 <= chosen_idx < len(legal_actions):
+                chosen_label = _format_action_label(legal_actions[chosen_idx])
+                matched_top1 = chosen_idx == top1_idx
+            else:
+                chosen_label = "raw_response"
+                matched_top1 = False
+
+            entry = {
+                "step": step_pos,
+                "turn": int(board.turn_count),
+                "phase": int(board.phase),
+                "player": p,
+                "win_prob": round(wp, 6),
+                "chosen_action": chosen_label,
+                "top1_action": top1_label,
+                "delta_win_prob": round(delta, 6),
+            }
+            curve.append(entry)
+            prev_snapshots.append((p, prev_wp[p], has_prev_wp[p]))
+
+            if has_prev_wp[p] and delta <= blunder_thresh and not matched_top1:
+                blunders.append(entry)
+            prev_wp[p] = wp
+            has_prev_wp[p] = True
+    finally:
+        advisor.close()
+        if need_chdir:
+            os.chdir(str(orig_cwd))
+
+    raw_winner = meta.get("winner")
+    winner = int(raw_winner) if raw_winner in (0, 1) else -1
+    return {
+        "ok": True,
+        "analysis_source": "yrp3d_stream",
+        "partial_replay": False,
+        "model_path": _to_cli_rel_path(model_path, repo_root),
+        "source_yrp": str(replay_path),
+        "source_format": "yrp3d_msg_stream",
+        "embedded_format": str(parsed.get("embedded_format") or ""),
+        "players": parsed.get("players", []),
+        "total_steps": len(curve),
+        "input_responses": len(resps),
+        "turns": int(board.turn_count),
+        "winner": winner,
+        "replay_stopped_step": -1,
+        "fog_of_war_violations": 0,
+        "blunder_threshold": blunder_thresh,
+        "win_prob_curve": curve,
+        "blunders": blunders,
+        "top_blunders": _extract_top_blunders(curve, blunders, limit=3),
+    }
+
+
+def _run_headless_analyze_json_safe(
+    parsed: Dict[str, Any],
+    replay_path: Path,
+    harness: Path,
+    model_path: Path,
+    blunder_threshold: float,
+    repo_root: Path,
+    tmp_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Run headless_harness.exe --analyze-yrp-json using a repo-relative ASCII temp file."""
+    safe_dir = Path(tmp_dir) if tmp_dir is not None else (repo_root / "data" / "replays")
+    safe_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = safe_dir / f".tmp_analyze_{os.urandom(6).hex()}.json"
+    try:
+        tmp_path.write_text(json.dumps(parsed, ensure_ascii=False), encoding="utf-8")
+        tmp_arg = _to_cli_rel_path(tmp_path, repo_root)
+        cmd = [
+            _to_cli_rel_path(harness, repo_root),
+            "--analyze-yrp-json", tmp_arg,
+            "--p0-onnx-model", _to_cli_rel_path(model_path, repo_root),
+            "--blunder-threshold", f"{blunder_threshold:g}",
+        ]
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            cwd=str(repo_root),
+            timeout=120,
+            encoding="utf-8",
+            errors="replace",
+            env=_cpu_worker_env(),
+        )
+        if proc.returncode != 0:
+            err = (proc.stdout or proc.stderr or "").strip()[:500]
+            raise RuntimeError(f"analyze_replay failed (rc={proc.returncode}): {err}")
+        stdout = (proc.stdout or "").strip()
+        if not stdout:
+            raise RuntimeError(f"analyze_replay returned empty stdout: {(proc.stderr or '')[:400]}")
+        idx = stdout.rfind("\n{")
+        blob = stdout[idx + 1 :] if idx >= 0 else stdout
+        result = json.loads(blob)
+        return _annotate_headless_replay_result(result, replay_path, parsed)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def analyze_replay_compat(
+    replay_path: Path | str,
+    harness_exe: Optional[Path | str] = None,
+    model_onnx: Optional[Path | str] = None,
+    blunder_threshold: float = -0.15,
+    top_k: int = 3,
+    agent_mode: str = "onnx_pv",
+    repo_root: Optional[Path | str] = None,
+    tmp_dir: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Unified replay analyzer supporting .yrp, .yrp2, and MDPro3 .yrp3d transparently.
+
+    - Standard .yrp / .yrp2: invokes `headless_harness.exe --analyze-yrp-json` via a
+      repo-relative ASCII temp file under `data/replays/.tmp_analyze_<rand>.json`.
+    - .yrp3d dual-path routing:
+      * Path A (embedded .yrp / reconstructable seed+responses): uses headless_harness
+        when no client-perspective decision stream requires yrp2 multi-seed replay.
+      * Path B (MSG_* 3D stream fallback): replays client-perspective decisions through
+        FoWBoardState + persistent `HarnessAdvisor` (`--advise-stdio`), returning the
+        exact same schema with `source_format="yrp3d_msg_stream"`.
+    """
+    root = Path(repo_root).resolve() if repo_root is not None else _SCRIPTS_DIR.parent.resolve()
+    rep_p = Path(replay_path)
+    if not rep_p.is_file():
+        raise FileNotFoundError(f"Replay not found: {rep_p}")
+
+    harness_p = Path(harness_exe) if harness_exe is not None else (root / DEFAULT_HARNESS)
+    if not harness_p.is_absolute():
+        harness_p = root / harness_p
+    if not harness_p.is_file():
+        raise FileNotFoundError(f"Harness not found: {harness_p}")
+
+    model_str = str(model_onnx).strip() if model_onnx is not None else ""
+    if model_str:
+        model_p = Path(model_str)
+        if not model_p.is_absolute():
+            model_p = root / model_p
+    else:
+        model_p = root / DEFAULT_MODEL
+
+    raw_bytes = rep_p.read_bytes()
+    parsed = parse_yrp_bytes(raw_bytes, source_name=rep_p.name)
+    safe_tmp_dir = Path(tmp_dir) if tmp_dir is not None else None
+
+    if parsed.get("format") != "yrp3d":
+        return _run_headless_analyze_json_safe(
+            parsed=parsed,
+            replay_path=rep_p,
+            harness=harness_p,
+            model_path=model_p,
+            blunder_threshold=blunder_threshold,
+            repo_root=root,
+            tmp_dir=safe_tmp_dir,
+        )
+
+    meta = parsed.get("yrp3d_meta", {})
+    has_embedded = bool(meta.get("has_embedded_yrp", False))
+    decision_packets = int(meta.get("decision_packets", 0))
+
+    # Client-perspective .yrp3d streams with decision packets (especially yrp2 multi-seed
+    # recordings that single-seed headless_harness cannot replay past step 0) route directly
+    # to Path B. Observer/embedded recordings without client decision packets route to Path A.
+    if decision_packets > 0:
+        return _analyze_yrp3d_msg_stream(
+            raw_bytes=raw_bytes,
+            parsed=parsed,
+            replay_path=rep_p,
+            harness=harness_p,
+            model_path=model_p,
+            blunder_threshold=blunder_threshold,
+            repo_root=root,
+            top_k=top_k,
+            agent_mode=agent_mode,
+        )
+
+    if has_embedded:
+        return _run_headless_analyze_json_safe(
+            parsed=parsed,
+            replay_path=rep_p,
+            harness=harness_p,
+            model_path=model_p,
+            blunder_threshold=blunder_threshold,
+            repo_root=root,
+            tmp_dir=safe_tmp_dir,
+        )
+
+    raise ValueError(
+        f"无法分析 .yrp3d ({rep_p.name})：既不包含可重演的内嵌 .yrp，也不含客户端决策消息流。"
+    )
+
+
 def run_analyze_yrp_json(
     parsed: Dict[str, Any],
     harness: Path,
