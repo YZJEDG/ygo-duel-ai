@@ -1884,7 +1884,15 @@ def main() -> int:
         )
         return 0
 
+    stop_sentinel = work_dir / "STOP"
+
     for it in range(start_iter, args.max_iters + 1):
+        if stop_sentinel.is_file():
+            print(
+                f"[stop] STOP sentinel detected ({stop_sentinel}) before iter {it}. Stopping cleanly.",
+                flush=True,
+            )
+            break
         elapsed_h = (time.monotonic() - session_t0) / 3600.0
         if elapsed_h >= args.max_hours:
             print(
@@ -2267,7 +2275,13 @@ def main() -> int:
             flush=True,
         )
 
-        # Check time budget before GPU training
+        # Check STOP sentinel and time budget before GPU training
+        if stop_sentinel.is_file():
+            print(
+                f"[stop] STOP sentinel detected ({stop_sentinel}) before training {iter_tag}. Keeping shard and stopping cleanly.",
+                flush=True,
+            )
+            break
         elapsed_h = (time.monotonic() - session_t0) / 3600.0
         if elapsed_h >= args.max_hours:
             print(
