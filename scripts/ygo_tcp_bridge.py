@@ -203,8 +203,8 @@ GO_SECOND_DECK_KEYWORDS = (
     "电子龙",
 )
 
-# RPS wire value mapping matching existing bridge/tcp_host convention
-HAND_CHOICE_MAP = {"rock": 1, "scissors": 2, "paper": 3}
+# Official YGOPro/MDPro3 RPS wire value mapping: 1=scissors, 2=rock, 3=paper
+HAND_CHOICE_MAP = {"scissors": 1, "rock": 2, "paper": 3}
 
 DEFAULT_CLIENT_VERSION = 0x1360
 DEFAULT_MODEL_PATH = "data/selfplay/m11_local/models/champion.onnx"
@@ -2991,6 +2991,9 @@ def run_bridge_client(
                                     r_ok for s_idx, r_ok in seat_ready.items() if s_idx != status["seat"] and s_idx < 2
                                 )
                                 if other_ready:
+                                    # Leave a brief UI settle window so clients like YGOMobile finish
+                                    # updating their ready lobby before STOC_SELECT_HAND arrives.
+                                    time.sleep(0.7)
                                     send_frame(sock, CTOS_HS_START)
                                     start_sent = True
                                     status["auto_start_sent"] = True
@@ -3030,6 +3033,7 @@ def run_bridge_client(
                             chosen_hand = choose_hand_result(hand_choice)
                             status["chosen_hand"] = chosen_hand
                             send_frame(sock, CTOS_HAND_RESULT, bytes([chosen_hand]))
+                            _emit_status()
                     elif proto == STOC_SELECT_TP:
                         if active_mode == "auto" and not status["is_observer"]:
                             chosen_tp = choose_turn_order(turn_order, deck_path, main_codes)
@@ -3439,7 +3443,7 @@ def _unit_test_msg_parsers() -> Dict[str, Any]:
     # RPS randomization & turn-order selection
     rps_samples = {choose_hand_result("random") for _ in range(60)}
     assert rps_samples.issubset({1, 2, 3}) and len(rps_samples) >= 2
-    assert choose_hand_result("rock") == 1 and choose_hand_result("scissors") == 2 and choose_hand_result("paper") == 3
+    assert choose_hand_result("scissors") == 1 and choose_hand_result("rock") == 2 and choose_hand_result("paper") == 3
     assert choose_turn_order("auto", "assets/decks/tenpai_test.ydk", []) == 0
     assert choose_turn_order("auto", "assets/decks/my_deck.ydk", [39931513]) == 0
     assert choose_turn_order("auto", "assets/decks/fire_king_p0.ydk", [14558127]) == 1

@@ -2454,7 +2454,7 @@ struct LobbyClient {
     bool joined = false;
     bool closed = false;
     ParsedLobbyDeck deck;
-    uint8_t hand_choice = 0; // 1=rock,2=scissors,3=paper
+    uint8_t hand_choice = 0; // YGOPro wire: 1=scissors, 2=rock, 3=paper
     uint8_t tp_choice = 0;
     bool side_done = false;
 };
@@ -2464,6 +2464,10 @@ struct LobbyRoom {
     uint8_t mode = kModeSingle; // 0=single, 1=match, 2=tag
     std::mutex pending_mutex;
     std::vector<std::unique_ptr<LobbyClient>> pending_clients;
+    std::atomic<int> human_count{0};
+    std::atomic<int> ai_count{0};
+    std::atomic<int> max_seats{2};
+    std::atomic<bool> in_duel{false};
     std::atomic<bool> done{false};
 };
 
@@ -2525,9 +2529,65 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
     std::atomic<uint32_t> completed_duels{0};
     std::atomic<uint64_t> replay_seq{0};
     std::mutex rooms_mutex;
+    std::mutex dump_rooms_mutex;
     std::unordered_map<std::string, std::shared_ptr<LobbyRoom>> rooms;
     std::vector<std::thread> room_threads;
     std::mutex threads_mutex;
+
+    const std::filesystem::path lobby_rooms_path = [&]() {
+        if (!cfg.replay_dir.empty()) {
+            const std::filesystem::path base(cfg.replay_dir);
+            if (base.has_parent_path() && !base.parent_path().empty()) {
+                return base.parent_path() / "lobby_rooms.json";
+            }
+        }
+        return std::filesystem::path("data/replays/lobby_rooms.json");
+    }();
+
+    auto dump_lobby_rooms_json = [&]() {
+        nlohmann::json arr = nlohmann::json::array();
+        {
+            std::lock_guard<std::mutex> lock(rooms_mutex);
+            for (const auto& kv : rooms) {
+                const auto& r = kv.second;
+                if (!r || r->done.load()) continue;
+                arr.push_back({
+                    {"room_key", r->room_key},
+                    {"mode", ModeToString(r->mode)},
+                    {"human_count", r->human_count.load()},
+                    {"ai_count", r->ai_count.load()},
+                    {"max_seats", r->max_seats.load()},
+                    {"in_duel", r->in_duel.load()}
+                });
+            }
+        }
+        const nlohmann::json doc = {
+            {"ok", true},
+            {"port", cfg.port},
+            {"updated_at", static_cast<int64_t>(std::time(nullptr))},
+            {"rooms", std::move(arr)}
+        };
+        std::lock_guard<std::mutex> dlock(dump_rooms_mutex);
+        std::error_code ec;
+        if (lobby_rooms_path.has_parent_path()) {
+            std::filesystem::create_directories(lobby_rooms_path.parent_path(), ec);
+        }
+        std::filesystem::path tmp = lobby_rooms_path;
+        tmp += ".tmp";
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) return;
+            const std::string text = doc.dump();
+            ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+            ofs.flush();
+        }
+#ifdef _WIN32
+        MoveFileExA(tmp.string().c_str(), lobby_rooms_path.string().c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+        std::filesystem::rename(tmp, lobby_rooms_path, ec);
+#endif
+    };
+    dump_lobby_rooms_json();
 
     auto run_room_loop = [&](std::shared_ptr<LobbyRoom> room) {
         const bool tag_mode = (room->mode == kModeTag);
@@ -2598,31 +2658,31 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
             return -1;
         };
 
-        auto ensure_host = [&]() {
+        auto ensure_host = [&]() -> LobbyClient* {
+            LobbyClient* cur_host = nullptr;
+            LobbyClient* seated_human = nullptr;
+            LobbyClient* seated_any = nullptr;
+            LobbyClient* any_cli = nullptr;
             for (auto& cp : clients) {
-                if (!cp->closed && cp->joined && cp->is_host) return;
-            }
-            for (auto& cp : clients) {
-                if (!cp->closed && cp->joined && cp->seat >= 0 && !cp->is_ai) {
-                    cp->is_host = true;
-                    send_type_change(*cp);
-                    return;
+                if (cp->closed || !cp->joined) continue;
+                if (!any_cli) any_cli = cp.get();
+                if (cp->is_host && !cur_host) cur_host = cp.get();
+                if (cp->seat >= 0) {
+                    if (!seated_any) seated_any = cp.get();
+                    if (!cp->is_ai && !seated_human) seated_human = cp.get();
                 }
             }
-            for (auto& cp : clients) {
-                if (!cp->closed && cp->joined && cp->seat >= 0) {
-                    cp->is_host = true;
-                    send_type_change(*cp);
-                    return;
-                }
+            // Always prefer a seated human as room host (hand over from AI seamlessly)
+            LobbyClient* desired = seated_human ? seated_human : (seated_any ? seated_any : any_cli);
+            if (!desired) return nullptr;
+            if (cur_host == desired) return nullptr;
+            if (cur_host) {
+                cur_host->is_host = false;
+                send_type_change(*cur_host);
             }
-            for (auto& cp : clients) {
-                if (!cp->closed && cp->joined) {
-                    cp->is_host = true;
-                    send_type_change(*cp);
-                    return;
-                }
-            }
+            desired->is_host = true;
+            send_type_change(*desired);
+            return desired;
         };
 
         auto try_yield_ai_seat = [&](LobbyClient& newcomer) -> int {
@@ -2659,13 +2719,16 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
         };
 
         auto send_join_game = [&](LobbyClient& c) {
+            // Exact YGOPro HostInfo layout (20 bytes):
+            //   0..3 lflist(u32), 4 rule(u8), 5 mode(u8), 6 duel_rule(u8),
+            //   7 no_check_deck(u8), 8 no_shuffle_deck(u8), 9..11 pad,
+            //   12..15 start_lp(i32), 16 start_hand(u8), 17 draw_count(u8), 18..19 time_limit(u16)
             uint8_t hi[20]{};
             hi[4] = 0;
             hi[5] = room->mode; // 0=Single, 1=Match (BO3), 2=Tag (2v2)
-            const uint16_t duel_rule = 5;
-            std::memcpy(hi + 6, &duel_rule, 2);
-            hi[8] = 1; // no_check_deck
-            hi[9] = 0; // shuffle deck
+            hi[6] = 5;          // duel_rule = Master Rule 2020 (5)
+            hi[7] = 1;          // no_check_deck = 1
+            hi[8] = 0;          // no_shuffle_deck = 0 (shuffle deck normally!)
             std::memcpy(hi + 12, &eff_lp, 4);
             hi[16] = static_cast<uint8_t>(cfg.start_hand);
             hi[17] = static_cast<uint8_t>(cfg.draw_count);
@@ -2683,8 +2746,10 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
             clients.push_back(std::move(cli_u));
             LobbyClient& ref = *clients.back();
             send_join_game(ref);
-            ensure_host();
-            send_type_change(ref);
+            LobbyClient* host_updated = ensure_host();
+            if (host_updated != &ref) {
+                send_type_change(ref);
+            }
             for (auto& other : clients) {
                 if (other->closed || !other->joined || other->seat < 0 || other.get() == &ref) continue;
                 std::vector<uint8_t> pkt = EncodeUtf16Fixed(other->name, 40);
@@ -2701,15 +2766,30 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
             broadcast_watch_count();
         };
 
+        auto update_room_counts = [&]() {
+            int hc = 0;
+            int ac = 0;
+            for (const auto& cp : clients) {
+                if (cp->closed || !cp->joined) continue;
+                if (cp->is_ai) ++ac;
+                else ++hc;
+            }
+            room->human_count.store(hc);
+            room->ai_count.store(ac);
+            dump_lobby_rooms_json();
+        };
+
         auto drain_pending = [&](bool allow_ai_yield = false) {
             std::vector<std::unique_ptr<LobbyClient>> incoming;
             {
                 std::lock_guard<std::mutex> lock(room->pending_mutex);
                 incoming.swap(room->pending_clients);
             }
+            if (incoming.empty()) return;
             for (auto& c : incoming) {
                 admit_client(std::move(c), allow_ai_yield);
             }
+            update_room_counts();
         };
 
         auto all_seats_ready = [&]() -> bool {
@@ -2739,6 +2819,7 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
             if (changed) {
                 ensure_host();
                 broadcast_watch_count();
+                update_room_counts();
             }
         };
 
@@ -2880,7 +2961,32 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
             LobbyClient* t1_b = tag_mode ? get_seat_client(3) : nullptr;
             if (!t0_a || !t1_a || (tag_mode && (!t0_b || !t1_b))) continue;
 
-            // ---- Phase 2: Initial RPS & TP (captains) ----
+            // ---- Phase 2: Start duel UI first, then RPS & TP (captains) ----
+            // Match official YGOPro SingleDuel::StartDuel wire order:
+            //   1) STOC_DUEL_START  (hides lobby / "exit" panel on YGOMobile & classic YGOPro)
+            //   2) STOC_DECK_COUNT  (initializes deck/extra/side counts)
+            //   3) STOC_SELECT_HAND (shows rock-paper-scissors hands cleanly on the field)
+            room->in_duel.store(true);
+            dump_lobby_rooms_json();
+            broadcast(kStocDuelStart, nullptr, 0);
+            {
+                const uint16_t dc_t0[6] = {
+                    static_cast<uint16_t>(t0_a->deck.main.size()),
+                    static_cast<uint16_t>(t0_a->deck.extra.size()),
+                    static_cast<uint16_t>(t0_a->deck.side.size()),
+                    static_cast<uint16_t>(t1_a->deck.main.size()),
+                    static_cast<uint16_t>(t1_a->deck.extra.size()),
+                    static_cast<uint16_t>(t1_a->deck.side.size()),
+                };
+                const uint16_t dc_t1[6] = {dc_t0[3], dc_t0[4], dc_t0[5], dc_t0[0], dc_t0[1], dc_t0[2]};
+                for (auto& cp : clients) {
+                    if (cp->closed || !cp->joined) continue;
+                    const int team = (cp->seat >= 0) ? SeatToTeam(cp->seat, tag_mode) : -1;
+                    const uint16_t* dc = (team == 1) ? dc_t1 : dc_t0;
+                    if (!SendFrame(cp->fd, kStocDeckCount, reinterpret_cast<const uint8_t*>(dc), 12)) cp->closed = true;
+                }
+            }
+
             int rps_winner_team = -1;
             bool aborted_pre = false;
             while (rps_winner_team < 0 && !aborted_pre && !stop_flag.load()) {
@@ -2922,10 +3028,32 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                 if (t1_b) SendFrame(t1_b->fd, kStocHandResult, hr1, 2);
                 for (auto& cp : clients) if (!cp->closed && cp->joined && cp->seat < 0) SendFrame(cp->fd, kStocHandResult, hr0, 2);
                 if (h0 == h1) continue;
-                const bool t0_wins = (h0 == 1 && h1 == 2) || (h0 == 2 && h1 == 3) || (h0 == 3 && h1 == 1);
+                // YGOPro/MDPro3 official wire mapping: 1=scissors, 2=rock, 3=paper
+                const bool t0_wins = (h0 == 1 && h1 == 3) || (h0 == 2 && h1 == 1) || (h0 == 3 && h1 == 2);
                 rps_winner_team = t0_wins ? 0 : 1;
+                EmitLobbyJson({
+                    {"event", "rps_result"},
+                    {"room", room->room_key},
+                    {"h0", h0},
+                    {"h1", h1},
+                    {"winner_team", rps_winner_team}
+                });
             }
-            if (aborted_pre || stop_flag.load()) { cleanup_closed(); continue; }
+            if (aborted_pre || stop_flag.load()) {
+                room->in_duel.store(false);
+                dump_lobby_rooms_json();
+                if (!stop_flag.load()) {
+                    broadcast(kStocDuelEnd, nullptr, 0);
+                    for (auto& cp : clients) {
+                        if (!cp->closed && cp->joined && cp->seat >= 0) {
+                            cp->ready = false;
+                            broadcast_player_change(cp->seat, kPlayerChangeNotReady);
+                        }
+                    }
+                }
+                cleanup_closed();
+                continue;
+            }
 
             auto ask_tp = [&](LobbyClient* picker, int picker_team) -> int {
                 picker->tp_choice = 255;
@@ -2957,7 +3085,21 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
             };
 
             int first_team = ask_tp((rps_winner_team == 0) ? t0_a : t1_a, rps_winner_team);
-            if (first_team < 0) { cleanup_closed(); continue; }
+            if (first_team < 0) {
+                room->in_duel.store(false);
+                dump_lobby_rooms_json();
+                if (!stop_flag.load()) {
+                    broadcast(kStocDuelEnd, nullptr, 0);
+                    for (auto& cp : clients) {
+                        if (!cp->closed && cp->joined && cp->seat >= 0) {
+                            cp->ready = false;
+                            broadcast_player_change(cp->seat, kPlayerChangeNotReady);
+                        }
+                    }
+                }
+                cleanup_closed();
+                continue;
+            }
 
             // ---- Phase 3: Match / Single / Tag duel loop ----
             int match_wins[2] = {0, 0};
@@ -2986,8 +3128,10 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                     return core_of_team[team];
                 };
 
-                broadcast(kStocDuelStart, nullptr, 0);
-                {
+                // Game 1 already sent STOC_DUEL_START + STOC_DECK_COUNT before RPS (Phase 2).
+                // Subsequent Match (BO3) games resend them after side-decking.
+                if (games_played > 0) {
+                    broadcast(kStocDuelStart, nullptr, 0);
                     LobbyClient* p0_m = team_members[first_team][0];
                     LobbyClient* p1_m = team_members[second_team][0];
                     const uint16_t dc_t0[6] = {
@@ -3332,6 +3476,8 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                 first_team = next_first;
             }
 
+            room->in_duel.store(false);
+            dump_lobby_rooms_json();
             broadcast(kStocDuelEnd, nullptr, 0);
             const uint32_t idx = ++completed_duels;
             EmitLobbyJson({
@@ -3370,6 +3516,7 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                 rooms.erase(it);
             }
         }
+        dump_lobby_rooms_json();
     };
 
     auto route_client = [&](SocketHandle cfd) {
@@ -3414,14 +3561,19 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                 target_room = std::make_shared<LobbyRoom>();
                 target_room->room_key = rc.room_key;
                 target_room->mode = rc.mode;
+                target_room->max_seats.store((rc.mode == kModeTag) ? 4 : 2);
                 rooms[rc.room_key] = target_room;
                 created = true;
             }
+            const bool newcomer_is_ai = cli->is_ai;
             {
                 std::lock_guard<std::mutex> plock(target_room->pending_mutex);
                 target_room->pending_clients.push_back(std::move(cli));
             }
+            if (newcomer_is_ai) target_room->ai_count.fetch_add(1);
+            else target_room->human_count.fetch_add(1);
         }
+        dump_lobby_rooms_json();
         if (created) {
             EmitLobbyJson({
                 {"event", "room_created"},
