@@ -1674,6 +1674,170 @@ void TestM18DiyOverlayInvariants(const ygo_ai::CardIRDatabase& base_ir_db) {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void TestM18_5GameplayFixesInvariants(const ygo_ai::CardIRDatabase& ir_db) {
+    std::cout << "[TEST] test_m18_5_gameplay_fixes_invariants\n";
+    ygo_ai::TensorEncoder enc(&ir_db);
+
+    // 1. Direct TensorEncoder verification for MSG_SELECT_EFFECTYN unpacked info_loc
+    {
+        ygo_ai::DecisionContext ctx;
+        ctx.type = ygo_ai::DecisionType::SelectEffectYN;
+        ctx.player = 0;
+        ctx.state.perspective_player = 0;
+        ctx.state.turn_count = 1;
+        ctx.state.phase = PHASE_MAIN1;
+        ctx.cand_self_count = 1;
+        ctx.cand_opp_count = 0;
+        ctx.cand_deck_gy_count = 1;
+        ctx.legal_actions = {
+            {0, "yes", 2526224, 1000, LOCATION_GRAVE, 2, 1, {}, false, 0},
+            {1, "no", 2526224, 1000, 0, 0, 0, {}, false, 0xFF}
+        };
+        const auto obs = enc.Encode(ctx, nullptr);
+        Expect(std::abs(obs.action_feats[0][30] - 0.8f) < 1e-5f, "M18.5 EFFECTYN yes GY a[30]==0.8");
+        Expect(obs.action_feats[0][33] == 1.0f && obs.action_feats[0][34] == 0.0f && obs.action_feats[0][35] == 1.0f,
+               "M18.5 EFFECTYN yes self GY a[33..35]");
+        Expect(obs.action_feats[1][30] == 0.0f && obs.action_feats[1][33] == 0.0f &&
+               obs.action_feats[1][34] == 0.0f && obs.action_feats[1][35] == 0.0f,
+               "M18.5 EFFECTYN no keeps zero location/ownership");
+        Expect(obs.global_feats[76] == 1.0f && obs.global_feats[77] == 0.0f &&
+               obs.global_feats[78] == 0.0f && obs.global_feats[79] == 1.0f,
+               "M18.5 EFFECTYN self GY g[76..79]");
+    }
+    {
+        ygo_ai::DecisionContext ctx;
+        ctx.type = ygo_ai::DecisionType::SelectEffectYN;
+        ctx.player = 0;
+        ctx.state.perspective_player = 0;
+        ctx.state.turn_count = 1;
+        ctx.state.phase = PHASE_MAIN1;
+        ctx.cand_self_count = 0;
+        ctx.cand_opp_count = 1;
+        ctx.cand_deck_gy_count = 0;
+        ctx.legal_actions = {
+            {0, "yes", 14558127, 1001, LOCATION_MZONE, 1, 1, {}, false, 1},
+            {1, "no", 14558127, 1001, 0, 0, 0, {}, false, 0xFF}
+        };
+        const auto obs = enc.Encode(ctx, nullptr);
+        Expect(std::abs(obs.action_feats[0][30] - 0.4f) < 1e-5f, "M18.5 EFFECTYN opp MZONE a[30]==0.4");
+        Expect(obs.action_feats[0][33] == 0.0f && obs.action_feats[0][34] == 1.0f && obs.action_feats[0][35] == 0.0f,
+               "M18.5 EFFECTYN opp MZONE a[33..35]");
+        Expect(obs.global_feats[76] == 0.0f && obs.global_feats[77] == 1.0f &&
+               obs.global_feats[78] == 0.0f && obs.global_feats[79] == 0.0f,
+               "M18.5 EFFECTYN opp MZONE g[76..79]");
+    }
+
+    // 2. Real DuelRunner check: MSG_SELECT_EFFECTYN info_loc + MSG_SELECT_CARD multi-pick combos
+    struct M18_5InspectorAgent : public ygo_ai::IDecisionAgent {
+        const ygo_ai::TensorEncoder* encoder = nullptr;
+        uint32_t effectyn_seen = 0;
+        bool effectyn_ok = true;
+        uint32_t multicard_seen = 0;
+        bool multicard_ok = true;
+        uint32_t multicard_max_combos = 0;
+        std::mt19937 rng{2026185};
+
+        uint32_t ChooseActionIndex(const ygo_ai::DecisionContext& ctx) override {
+            if (ctx.legal_actions.empty()) return 0;
+            if (ctx.type == ygo_ai::DecisionType::SelectEffectYN && ctx.legal_actions.size() >= 2) {
+                ++effectyn_seen;
+                const auto& yes = ctx.legal_actions[0];
+                const auto& no = ctx.legal_actions[1];
+                const auto obs = encoder->Encode(ctx, nullptr);
+                if (yes.location == 0 || yes.target_controller > 1 || no.target_controller != 0xFF ||
+                    (ctx.cand_self_count + ctx.cand_opp_count) != 1 ||
+                    obs.action_feats[0][30] <= 0.0f ||
+                    (obs.action_feats[0][33] + obs.action_feats[0][34]) != 1.0f ||
+                    (obs.global_feats[76] + obs.global_feats[77]) != 1.0f) {
+                    effectyn_ok = false;
+                }
+                return 0; // activate to keep game active
+            }
+            if (ctx.type == ygo_ai::DecisionType::SelectCard && ctx.min_select >= 2) {
+                uint32_t sc_cnt = 0;
+                std::vector<std::vector<uint8_t>> seen_resps;
+                for (const auto& act : ctx.legal_actions) {
+                    if (act.category == "select_cards") {
+                        ++sc_cnt;
+                        if (!act.is_bytes_response || act.raw_responseb.size() != 1 + ctx.min_select ||
+                            act.raw_responseb[0] != ctx.min_select) {
+                            multicard_ok = false;
+                        } else {
+                            for (size_t k = 2; k < act.raw_responseb.size(); ++k) {
+                                if (act.raw_responseb[k] <= act.raw_responseb[k - 1]) {
+                                    multicard_ok = false;
+                                }
+                            }
+                        }
+                        if (std::find(seen_resps.begin(), seen_resps.end(), act.raw_responseb) != seen_resps.end()) {
+                            multicard_ok = false;
+                        }
+                        seen_resps.push_back(act.raw_responseb);
+                    }
+                }
+                ++multicard_seen;
+                multicard_max_combos = std::max(multicard_max_combos, sc_cnt);
+                if (sc_cnt < 1 || sc_cnt > 8) {
+                    multicard_ok = false;
+                }
+                // Intentionally submit non-zero combination (index 1) when >= 2 combos exist
+                return (sc_cnt >= 2) ? 1U : 0U;
+            }
+            // Prefer activating Graceful Charity (79571449) when available in IdleCmd
+            for (uint32_t i = 0; i < ctx.legal_actions.size(); ++i) {
+                if (ctx.legal_actions[i].card_code == 79571449U && ctx.legal_actions[i].category == "activate") {
+                    return i;
+                }
+            }
+            std::uniform_int_distribution<uint32_t> dist(0, static_cast<uint32_t>(ctx.legal_actions.size() - 1));
+            return dist(rng);
+        }
+    };
+
+    // 2a. Multi-card select test using Graceful Charity (79571449): draw 3, discard 2 from hand (min=2, count>=6 -> 8 combos)
+    {
+        M18_5InspectorAgent agent;
+        agent.encoder = &enc;
+        ygo_ai::DeckData gc_deck;
+        for (int i = 0; i < 20; ++i) gc_deck.main.push_back(79571449U); // Graceful Charity
+        for (int i = 0; i < 20; ++i) gc_deck.main.push_back(89631139U); // Blue-Eyes White Dragon
+        ygo_ai::DuelConfig cfg;
+        cfg.cdb_path = "assets/cards.cdb";
+        cfg.script_dir = "third_party/ygopro-scripts";
+        cfg.use_deck0_override = true;
+        cfg.use_deck1_override = true;
+        cfg.deck0_override = gc_deck;
+        cfg.deck1_override = gc_deck;
+        cfg.max_turns = 6;
+        cfg.seed = 20261851;
+        const auto res = ygo_ai::DuelRunner(cfg).RunMatch(agent, agent, &ir_db);
+        Expect(res.script_errors == 0 && res.retry_count == 0,
+               "M18.5 multi-card select duel has 0 script_errors and 0 retries");
+        Expect(agent.multicard_seen > 0 && agent.multicard_ok && agent.multicard_max_combos >= 2 && agent.multicard_max_combos <= 8,
+               "M18.5 MSG_SELECT_CARD(min>=2) generates 2..8 valid unique combos");
+    }
+
+    // 2b. Live MSG_SELECT_EFFECTYN test on modern Fire King deck
+    {
+        M18_5InspectorAgent agent;
+        agent.encoder = &enc;
+        for (uint64_t s = 0; s < 4 && agent.effectyn_seen == 0; ++s) {
+            ygo_ai::DuelConfig cfg;
+            cfg.cdb_path = "assets/cards.cdb";
+            cfg.script_dir = "third_party/ygopro-scripts";
+            cfg.deck0_path = "assets/decks/fire_king_modern_ht.ydk";
+            cfg.deck1_path = "assets/decks/fire_king_modern_ht.ydk";
+            cfg.max_turns = 12;
+            cfg.seed = 20261852 + s;
+            const auto res = ygo_ai::DuelRunner(cfg).RunMatch(agent, agent, &ir_db);
+            Expect(res.script_errors == 0 && res.retry_count == 0,
+                   "M18.5 Fire King duel has 0 script_errors and 0 retries");
+        }
+        Expect(agent.effectyn_seen > 0 && agent.effectyn_ok,
+               "M18.5 live MSG_SELECT_EFFECTYN unpacks info_loc with non-zero features");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1702,6 +1866,7 @@ int main() {
     TestM16PcrAndGumbelInvariants(ir_db);
     TestM15ShadowLookaheadInvariants(ir_db);
     TestM18DiyOverlayInvariants(ir_db);
+    TestM18_5GameplayFixesInvariants(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";

@@ -205,10 +205,13 @@ def _check_harness_invariants(res: dict, label: str, stderr_text: str = "") -> N
     fow = int(res.get("fog_of_war_violations", -1))
     if retries != 0 or script_err != 0 or fow != 0:
         detail = ""
+        first_err_match = res.get("first_script_error_match")
+        if script_err > 0 and isinstance(first_err_match, dict) and first_err_match:
+            detail += f" | first_script_error_match={json.dumps(first_err_match, ensure_ascii=False)}"
         if stderr_text and stderr_text.strip():
             err_lines = [ln.strip() for ln in stderr_text.splitlines() if "[ocgcore error]" in ln]
             snippet = " | ".join(err_lines) if err_lines else stderr_text.strip()
-            detail = f" | stderr={snippet[-600:]}"
+            detail += f" | stderr={snippet[-600:]}"
         raise RuntimeError(
             f"Invariant violation in {label}: "
             f"retry_count={retries}, script_errors={script_err}, fog_of_war_violations={fow}{detail}"
@@ -948,6 +951,7 @@ def _run_training(
     amp: bool = False,
     onnx_rtol: float = 1e-3,
     aux_loss_weight: float = 0.15,
+    value_loss_weight: float = 1.0,
     human_shards_dir: str = "",
     human_mix_ratio: float = 0.15,
     human_max_repeats: int = 3,
@@ -978,6 +982,7 @@ def _run_training(
         "--max-samples", str(max_samples),
         "--max-minutes", f"{max(1.0, max_minutes):.2f}",
         "--aux-loss-weight", f"{aux_loss_weight:g}",
+        "--value-loss-weight", f"{value_loss_weight:g}",
         "--seed", str(seed),
     ]
     if amp:
@@ -1402,6 +1407,7 @@ def main() -> int:
     parser.add_argument("--seed-base", type=int, default=20261250)
     parser.add_argument("--arch-preset", type=str, default="baseline", choices=["baseline", "teacher_4m", "entity_crossattn_v1"])
     parser.add_argument("--aux-loss-weight", type=float, default=0.15, help="Training-only auxiliary head loss weight (0=off)")
+    parser.add_argument("--value-loss-weight", type=float, default=1.0, help="Weight for value MSE loss in trainer (default 1.0)")
     parser.add_argument("--amp", action="store_true", help="Enable CUDA AMP in trainer")
     parser.add_argument("--pfsp", action="store_true", help="Enable Prioritized Fictitious Self-Play league sampling")
     parser.add_argument("--stress-pool", type=str, default="assets/decks/m8_stress", help="Optional M8 stress deck dir for PFSP")
@@ -2171,6 +2177,7 @@ def main() -> int:
                 arch_preset=args.arch_preset,
                 amp=args.amp,
                 aux_loss_weight=args.aux_loss_weight,
+                value_loss_weight=args.value_loss_weight,
                 human_shards_dir=args.human_shards_dir if live_rl_enabled else "",
                 human_mix_ratio=args.human_mix_ratio,
                 human_max_repeats=args.human_max_repeats,

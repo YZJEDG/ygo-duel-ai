@@ -123,6 +123,7 @@ MSG_MOVE = 50
 MSG_POS_CHANGE = 53
 MSG_SET = 54
 MSG_CHAINING = 70
+MSG_CHAIN_SOLVED = 73
 MSG_CHAIN_END = 74
 MSG_DRAW = 90
 MSG_DAMAGE = 91
@@ -1366,6 +1367,20 @@ def parse_game_msg_decision(
             state.push_history(trig_con, 0, code, chain_depth=chain_cnt)
         return None
 
+    if msg_id == MSG_CHAIN_SOLVED:
+        chain_idx = r.read_u8() if r.remaining() >= 1 else 0
+        if state.current_chain:
+            matched_pos = None
+            for i in range(len(state.current_chain) - 1, -1, -1):
+                if int(state.current_chain[i].get("chain_index", -1)) == int(chain_idx):
+                    matched_pos = i
+                    break
+            if matched_pos is not None:
+                state.current_chain.pop(matched_pos)
+            else:
+                state.current_chain.pop()
+        return None
+
     if msg_id == MSG_CHAIN_END:
         state.current_chain.clear()
         return None
@@ -1710,11 +1725,26 @@ def parse_game_msg_decision(
         player = r.read_u8() & 1 if r.remaining() >= 1 else state.perspective_player
         code = 0
         desc = 0
+        loc = 0
+        seq = 0
+        con = 255
+        cand_self_c = 0
+        cand_opp_c = 0
+        cand_dg_c = 0
         if msg_id == MSG_SELECT_EFFECTYN:
             if r.remaining() >= 4:
                 code = r.read_u32() & 0x7FFFFFFF
             if r.remaining() >= 4:
-                r.skip(4)  # info_loc
+                info_loc = r.read_u32()
+                con = info_loc & 1
+                loc = (info_loc >> 8) & 0xFF
+                seq = (info_loc >> 16) & 0xFF
+                if con == (player & 1):
+                    cand_self_c = 1
+                else:
+                    cand_opp_c = 1
+                if loc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED):
+                    cand_dg_c = 1
             if r.remaining() >= 4:
                 desc = r.read_u32()
         else:
@@ -1722,8 +1752,26 @@ def parse_game_msg_decision(
                 desc = r.read_u32()
         hint_msg = state.consume_select_hint(player)
         actions = [
-            {"action_id": 0, "category": "yes", "card_code": int(code), "desc_id": int(desc), "location": 0, "sequence": 0, "raw_responsei": 1},
-            {"action_id": 1, "category": "no", "card_code": int(code), "desc_id": int(desc), "location": 0, "sequence": 0, "raw_responsei": 0},
+            {
+                "action_id": 0,
+                "category": "yes",
+                "card_code": int(code),
+                "desc_id": int(desc),
+                "location": int(loc),
+                "sequence": int(seq),
+                "raw_responsei": 1,
+                "target_controller": int(con),
+            },
+            {
+                "action_id": 1,
+                "category": "no",
+                "card_code": int(code),
+                "desc_id": int(desc),
+                "location": 0,
+                "sequence": 0,
+                "raw_responsei": 0,
+                "target_controller": 255,
+            },
         ]
         return {
             "msg_id": msg_id,
@@ -1732,6 +1780,9 @@ def parse_game_msg_decision(
             "cancelable": False,
             "hint_msg": hint_msg,
             "select_desc": int(desc),
+            "cand_self_count": cand_self_c,
+            "cand_opp_count": cand_opp_c,
+            "cand_deck_gy_count": cand_dg_c,
             "legal_actions": actions,
             "raw_responses": [struct.pack("<I", 1), struct.pack("<I", 0)],
         }
@@ -3711,14 +3762,36 @@ def _unit_test_msg_parsers() -> Dict[str, Any]:
     assert 65681983 not in exp_fow["opp_revealed_codes"]
     assert exp_fow["opp_revealed_codes"] == [10045474, 23434538, 24224830]
 
-    # MSG_CHAINING(70) / MSG_CHAIN_END(74)
-    ch_body = struct.pack("<IIBBBIB", 14558127, 0, 0, LOCATION_HAND, 0, 42, 1)
-    parse_game_msg_decision(MSG_CHAINING, ch_body, st_dk)
-    assert len(st_dk.current_chain) == 1
+    # MSG_CHAINING(70) / MSG_CHAIN_SOLVED(73) / MSG_CHAIN_END(74)
+    ch_body1 = struct.pack("<IIBBBIB", 14558127, 0, 0, LOCATION_HAND, 0, 42, 1)
+    ch_body2 = struct.pack("<IIBBBIB", 23434538, 0, 1, LOCATION_HAND, 1, 43, 2)
+    parse_game_msg_decision(MSG_CHAINING, ch_body1, st_dk)
+    parse_game_msg_decision(MSG_CHAINING, ch_body2, st_dk)
+    assert len(st_dk.current_chain) == 2
     assert st_dk.current_chain[0]["code"] == 14558127 and st_dk.current_chain[0]["chain_index"] == 1
     assert st_dk.current_chain[0]["triggering_player"] == 0 and st_dk.current_chain[0]["triggering_location"] == LOCATION_HAND
+    # Pop CL2 first (LIFO resolution)
+    parse_game_msg_decision(MSG_CHAIN_SOLVED, bytes([2]), st_dk)
+    assert len(st_dk.current_chain) == 1 and st_dk.current_chain[0]["chain_index"] == 1
+    # Pop CL1
+    parse_game_msg_decision(MSG_CHAIN_SOLVED, bytes([1]), st_dk)
+    assert st_dk.current_chain == []
+    # Extra MSG_CHAIN_SOLVED on empty stack must be safe
+    parse_game_msg_decision(MSG_CHAIN_SOLVED, bytes([9]), st_dk)
+    assert st_dk.current_chain == []
+    parse_game_msg_decision(MSG_CHAINING, ch_body1, st_dk)
     parse_game_msg_decision(MSG_CHAIN_END, b"", st_dk)
     assert st_dk.current_chain == []
+
+    # MSG_SELECT_EFFECTYN(12): 4-byte info_loc unpack -> yes action location/seq/controller & cand counts
+    info_loc_gy = 0 | (LOCATION_GRAVE << 8) | (3 << 16) | (POS_FACEUP_ATTACK << 24)
+    effyn_body = bytes([0]) + struct.pack("<III", 14558127, info_loc_gy, 1000)
+    d_effyn = parse_game_msg_decision(MSG_SELECT_EFFECTYN, effyn_body, st_dk)
+    assert d_effyn is not None and d_effyn["decision_type"] == "SelectEffectYN"
+    assert d_effyn["cand_self_count"] == 1 and d_effyn["cand_opp_count"] == 0 and d_effyn["cand_deck_gy_count"] == 1
+    a_yes, a_no = d_effyn["legal_actions"][0], d_effyn["legal_actions"][1]
+    assert a_yes["location"] == LOCATION_GRAVE and a_yes["sequence"] == 3 and a_yes["target_controller"] == 0
+    assert a_no["location"] == 0 and a_no["sequence"] == 0 and a_no["target_controller"] == 255
 
     # Empty MSG_SELECT_CHAIN(16) descriptor carries chain_cnt=0 and cancelable=True
     d_empty_chain = parse_game_msg_decision(MSG_SELECT_CHAIN, bytes([0, 0, 0]) + struct.pack("<II", 0, 0), st_dk)

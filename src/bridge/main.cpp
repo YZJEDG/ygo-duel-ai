@@ -1716,6 +1716,7 @@ int main(int argc, char* argv[]) {
     uint64_t total_loop_breaks = 0;
     ygo_ai::BeliefEvalStats belief_stats;
     std::string last_retry_msg;
+    nlohmann::json first_script_error_match = nlohmann::json::object();
     bool has_sample = false;
     ygo_ai::FullDuelState sample_state;
     ygo_ai::DecisionContext sample_context;
@@ -2028,6 +2029,13 @@ int main(int argc, char* argv[]) {
         total_turns += r.turns;
         total_decisions += r.decisions;
         total_retries += r.retry_count;
+        if (r.script_errors > 0 && first_script_error_match.empty()) {
+            first_script_error_match = {
+                {"deck0", cfg.deck0_path},
+                {"deck1", cfg.deck1_path},
+                {"seed", seed}
+            };
+        }
         total_script_errors += r.script_errors;
         total_fow_violations += r.fog_of_war_violations;
         total_chain_windows += r.chain_windows;
@@ -2184,6 +2192,7 @@ int main(int argc, char* argv[]) {
         {"retry_count", total_retries},
         {"last_retry_msg", last_retry_msg},
         {"script_errors", total_script_errors},
+        {"first_script_error_match", first_script_error_match},
         {"fog_of_war_violations", total_fow_violations},
         {"chain_windows", total_chain_windows},
         {"ir_loaded", ir_loaded},

@@ -350,8 +350,108 @@ uint32_t CheckFogOfWar(const FullDuelState& state) {
     return violations;
 }
 
-void SkipInfoLoc(BufReader& r) {
-    r.Skip(4);
+void ReadInfoLoc(BufReader& r, uint8_t* out_con, uint8_t* out_loc, uint8_t* out_seq) {
+    const uint32_t info_loc = r.ReadU32();
+    if (out_con) *out_con = static_cast<uint8_t>(info_loc & 1U);
+    if (out_loc) *out_loc = static_cast<uint8_t>((info_loc >> 8) & 0xFFU);
+    if (out_seq) *out_seq = static_cast<uint8_t>((info_loc >> 16) & 0xFFU);
+}
+
+std::vector<std::vector<uint8_t>> GenerateSelectCardCombos(
+    uint8_t count,
+    uint8_t pick,
+    uint8_t me,
+    const std::vector<uint8_t>& cons,
+    size_t max_combos = 8) {
+    std::vector<std::vector<uint8_t>> chosen;
+    if (pick == 0 || count < pick || max_combos == 0) {
+        return chosen;
+    }
+    auto emit_lex = [](const std::vector<uint8_t>& pool,
+                       size_t k,
+                       size_t limit,
+                       std::vector<std::vector<uint8_t>>& out) {
+        if (k == 0 || pool.size() < k || limit == 0) {
+            return;
+        }
+        std::vector<size_t> pos(k);
+        for (size_t i = 0; i < k; ++i) pos[i] = i;
+        while (out.size() < limit) {
+            std::vector<uint8_t> combo;
+            combo.reserve(k);
+            for (size_t i = 0; i < k; ++i) combo.push_back(pool[pos[i]]);
+            out.push_back(std::move(combo));
+            size_t idx = k;
+            while (idx > 0) {
+                --idx;
+                if (pos[idx] != idx + pool.size() - k) {
+                    ++pos[idx];
+                    for (size_t j = idx + 1; j < k; ++j) {
+                        pos[j] = pos[j - 1] + 1;
+                    }
+                    break;
+                }
+                if (idx == 0) {
+                    return;
+                }
+            }
+        }
+    };
+    std::vector<uint8_t> opp_idx;
+    std::vector<uint8_t> self_idx;
+    opp_idx.reserve(count);
+    self_idx.reserve(count);
+    for (uint8_t i = 0; i < count; ++i) {
+        if (i < cons.size() && cons[i] != me) {
+            opp_idx.push_back(i);
+        } else {
+            self_idx.push_back(i);
+        }
+    }
+    // 1. Pure opponent combinations
+    if (opp_idx.size() >= pick && chosen.size() < max_combos) {
+        emit_lex(opp_idx, pick, max_combos, chosen);
+    }
+    // 2. Mixed faction combinations (higher opponent count first)
+    if (chosen.size() < max_combos && !opp_idx.empty() && !self_idx.empty()) {
+        const size_t max_k_opp = std::min<size_t>(pick - 1, opp_idx.size());
+        for (size_t k_opp = max_k_opp; k_opp >= 1 && chosen.size() < max_combos; --k_opp) {
+            const size_t k_self = pick - k_opp;
+            if (k_self > self_idx.size()) {
+                continue;
+            }
+            const size_t need = max_combos - chosen.size();
+            std::vector<std::vector<uint8_t>> o_combos;
+            std::vector<std::vector<uint8_t>> s_combos;
+            emit_lex(opp_idx, k_opp, need, o_combos);
+            emit_lex(self_idx, k_self, need, s_combos);
+            for (const auto& oc : o_combos) {
+                for (const auto& sc : s_combos) {
+                    if (chosen.size() >= max_combos) break;
+                    std::vector<uint8_t> merged;
+                    merged.reserve(pick);
+                    merged.insert(merged.end(), oc.begin(), oc.end());
+                    merged.insert(merged.end(), sc.begin(), sc.end());
+                    std::sort(merged.begin(), merged.end());
+                    if (std::find(chosen.begin(), chosen.end(), merged) == chosen.end()) {
+                        chosen.push_back(std::move(merged));
+                    }
+                }
+                if (chosen.size() >= max_combos) break;
+            }
+        }
+    }
+    // 3. Pure self combinations
+    if (self_idx.size() >= pick && chosen.size() < max_combos) {
+        emit_lex(self_idx, pick, max_combos, chosen);
+    }
+    if (chosen.empty()) {
+        std::vector<uint8_t> fallback;
+        fallback.reserve(pick);
+        for (uint8_t i = 0; i < pick; ++i) fallback.push_back(i);
+        chosen.push_back(std::move(fallback));
+    }
+    return chosen;
 }
 
 bool SelectSumDFS(const std::vector<std::pair<int32_t, int32_t>>& params,
@@ -1204,13 +1304,20 @@ DuelResult DriveDuelLoop(
                 DecisionContext ctx;
                 ctx.type = DecisionType::SelectEffectYN;
                 ctx.player = r.ReadU8();
-                const uint32_t code = r.ReadU32();
-                SkipInfoLoc(r);
+                const uint32_t code = r.ReadU32() & 0x7FFFFFFFU;
+                uint8_t con = 0xFF;
+                uint8_t loc = 0;
+                uint8_t seq = 0;
+                ReadInfoLoc(r, &con, &loc, &seq);
                 const uint32_t desc = r.ReadU32();
                 ctx.select_desc = desc;
+                ctx.cand_self_count = (con == (ctx.player & 1U)) ? 1U : 0U;
+                ctx.cand_opp_count = (con != (ctx.player & 1U)) ? 1U : 0U;
+                ctx.cand_deck_gy_count = (loc == LOCATION_DECK || loc == LOCATION_GRAVE ||
+                                          loc == LOCATION_EXTRA || loc == LOCATION_REMOVED) ? 1U : 0U;
                 ctx.legal_actions = {
-                    {0, "yes", code, desc, 0, 0, 1, {}, false},
-                    {1, "no", code, desc, 0, 0, 0, {}, false}
+                    {0, "yes", code, desc, loc, seq, 1, {}, false, con},
+                    {1, "no", code, desc, 0, 0, 0, {}, false, 0xFF}
                 };
                 submit_decision(ctx, "code=" + std::to_string(code));
                 break;
@@ -1290,10 +1397,27 @@ DuelResult DriveDuelLoop(
                     }
                 } else {
                     const uint8_t pick = static_cast<uint8_t>(effective_min);
-                    std::vector<uint8_t> resp;
-                    resp.push_back(pick);
-                    for (uint8_t i = 0; i < pick; ++i) resp.push_back(i);
-                    ctx.legal_actions.push_back({0, "select_cards", codes[0], 0, locs[0], seqs[0], 0, std::move(resp), true, cons[0]});
+                    const auto combos = GenerateSelectCardCombos(
+                        count, pick, static_cast<uint8_t>(ctx.player & 1U), cons, 8);
+                    for (const auto& combo : combos) {
+                        std::vector<uint8_t> resp;
+                        resp.reserve(1 + combo.size());
+                        resp.push_back(pick);
+                        for (uint8_t idx : combo) resp.push_back(idx);
+                        const uint8_t rep = combo[0];
+                        ctx.legal_actions.push_back({
+                            static_cast<uint32_t>(ctx.legal_actions.size()),
+                            "select_cards",
+                            codes[rep],
+                            0,
+                            locs[rep],
+                            seqs[rep],
+                            0,
+                            std::move(resp),
+                            true,
+                            cons[rep]
+                        });
+                    }
                 }
                 if (ctx.cancelable && count > 0) {
                     ctx.legal_actions.push_back({static_cast<uint32_t>(ctx.legal_actions.size()),

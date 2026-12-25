@@ -1447,6 +1447,7 @@ def compute_losses(
     action_mask: torch.Tensor | None = None,
     sample_weight: torch.Tensor | None = None,
     correction_label_smoothing: float = 0.05,
+    value_loss_weight: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     pol_valid = action_counts > 1
     if policy_mask is not None:
@@ -1523,7 +1524,8 @@ def compute_losses(
             sw_v = sample_weight[pol_valid].to(dtype=w.dtype, device=w.device).clamp_min(0.0)
             w = torch.where(ic_v, sw_v, w)
 
-        policy_loss = (ce * w).sum() / pol_valid.sum().to(dtype=ce.dtype).clamp_min(1.0)
+        w_eff = w.to(dtype=ce.dtype).clamp_min(0.0)
+        policy_loss = (ce * w_eff).sum() / w_eff.sum().clamp_min(1e-6)
     else:
         policy_loss = logits.sum() * 0.0
 
@@ -1558,7 +1560,7 @@ def compute_losses(
         if aux_parts:
             aux_loss = torch.stack(aux_parts).mean()
 
-    total_loss = policy_loss + value_loss + float(aux_loss_weight) * aux_loss
+    total_loss = policy_loss + float(value_loss_weight) * value_loss + float(aux_loss_weight) * aux_loss
     return total_loss, policy_loss, value_loss, aux_loss
 
 
@@ -1567,6 +1569,7 @@ def evaluate(
     loader: DataLoader,
     device: torch.device,
     aux_loss_weight: float = 0.0,
+    value_loss_weight: float = 1.0,
 ) -> Dict[str, float]:
     model.eval()
     total_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
@@ -1616,6 +1619,8 @@ def evaluate(
                 aux_loss_weight=aux_loss_weight if use_aux else 0.0,
                 policy_mask=pm,
                 target_policy_probs=tp,
+                val_mask=batch["val_mask"].to(device, non_blocking=True),
+                value_loss_weight=value_loss_weight,
             )
             bsz = int(g.shape[0])
             total_loss_sum += total_l.detach().to(torch.float64) * bsz
@@ -2241,6 +2246,7 @@ def main() -> int:
     parser.add_argument("--correction-max-repeats", type=int, default=5, help="Hard max repeats per correction sample per iter")
     parser.add_argument("--correction-label-smoothing", type=float, default=0.05, help="Legal-action-only label smoothing eps for corrections")
     parser.add_argument("--aux-loss-weight", type=float, default=0.15, help="Weight for training-only auxiliary heads (0=off)")
+    parser.add_argument("--value-loss-weight", type=float, default=1.0, help="Weight for value MSE loss in total_loss (default 1.0)")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()
@@ -2267,6 +2273,8 @@ def main() -> int:
         parser.error("--onnx-rtol must be >= 0.")
     if args.aux_loss_weight < 0.0:
         parser.error("--aux-loss-weight must be >= 0.")
+    if args.value_loss_weight < 0.0:
+        parser.error("--value-loss-weight must be >= 0.")
     if args.batch_size < 1:
         parser.error("--batch-size must be >= 1.")
     if args.num_workers < 0:
@@ -2309,7 +2317,8 @@ def main() -> int:
     print(
         f"[train] device={device} ({device_name}) torch={torch.__version__} preset={args.arch_preset} "
         f"batch_size={args.batch_size} num_workers={args.num_workers} pin_memory={use_cuda} "
-        f"amp={'bfloat16' if use_bf16 else ('float16+scaler' if use_amp else 'fp32')}",
+        f"amp={'bfloat16' if use_bf16 else ('float16+scaler' if use_amp else 'fp32')} "
+        f"value_loss_weight={args.value_loss_weight:g}",
         flush=True,
     )
 
@@ -2641,6 +2650,7 @@ def main() -> int:
                     action_mask=am,
                     sample_weight=batch["sample_weight"].to(device, non_blocking=True),
                     correction_label_smoothing=args.correction_label_smoothing,
+                    value_loss_weight=args.value_loss_weight,
                 )
 
             # Single host-device sync to inspect all scalar losses
@@ -2690,7 +2700,13 @@ def main() -> int:
         train_aux = tr_aux_sum / max(1, tr_n)
         pol_mask_ratio = tr_pol_valid_n / max(1, tr_n)
         soft_pol_ratio = tr_soft_pol_n / max(1, tr_pol_valid_n)
-        val_metrics = evaluate(model, val_loader, device, aux_loss_weight=args.aux_loss_weight if use_aux_train else 0.0)
+        val_metrics = evaluate(
+            model,
+            val_loader,
+            device,
+            aux_loss_weight=args.aux_loss_weight if use_aux_train else 0.0,
+            value_loss_weight=args.value_loss_weight,
+        )
         ep_s = time.monotonic() - ep_t0
         peak_mb = (torch.cuda.max_memory_allocated(device) / (1024 * 1024)) if use_cuda else 0.0
 
@@ -2768,6 +2784,7 @@ def main() -> int:
         "policy_weight_mode": args.policy_weight_mode,
         "adv_beta": args.adv_beta,
         "aux_loss_weight": args.aux_loss_weight,
+        "value_loss_weight": args.value_loss_weight,
         "init_from": args.init_from,
         "patience": args.patience,
         "onnx_tol": args.onnx_tol,

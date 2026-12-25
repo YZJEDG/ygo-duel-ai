@@ -24,6 +24,7 @@ param(
     [string]$InitOnnx = "data/selfplay/m95_teacher_4m/models/champion.onnx",
     [string]$ArchPreset = "teacher_4m",
     [double]$AuxLossWeight = 0.15,
+    [double]$ValueLossWeight = 1.0,
     [string]$CollectAgent = "neural_search",
     [int]$SearchBudget = 8,
     [double]$SearchMaxMs = 40.0,
@@ -153,7 +154,7 @@ $RelayExportArg = To-ArgPath $RelayExportPath
 Write-Host "=== ygo-duel-ai M11 Offline Relay Trainer ===" -ForegroundColor Cyan
 Write-Host "RepoRoot : $RepoRoot"
 Write-Host "WorkDir  : $WorkDirAbs"
-Write-Host "Recipe   : arch=$ArchPreset collect=$CollectAgent(budget=$SearchBudget,max_ms=$SearchMaxMs) amp=$Amp pfsp=$Pfsp gamma=0.995"
+Write-Host "Recipe   : arch=$ArchPreset collect=$CollectAgent(budget=$SearchBudget,max_ms=$SearchMaxMs) amp=$Amp pfsp=$Pfsp vlw=$ValueLossWeight gamma=0.995"
 
 # 1. Offline pre-flight checks
 $RequiredFiles = @(
@@ -279,6 +280,7 @@ $PyArgs = @(
     "--gamma", "0.995",
     "--arch-preset", $ArchPreset,
     "--aux-loss-weight", "$AuxLossWeight",
+    "--value-loss-weight", "$ValueLossWeight",
     "--collect-agent", $CollectAgent,
     "--search-budget", "$SearchBudget",
     "--search-max-ms", "$SearchMaxMs",
