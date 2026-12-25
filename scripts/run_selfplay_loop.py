@@ -1951,6 +1951,7 @@ def main() -> int:
         worker_jsonls: List[Path] = []
         collect_t0 = time.monotonic()
         collect_failed = False
+        stop_requested_mid_collect = False
         games_collected = 0
         draws_total = 0
         rollout_stall_count = 0
@@ -2097,6 +2098,13 @@ def main() -> int:
                                 set(in_flight.keys()),
                                 return_when=concurrent.futures.FIRST_COMPLETED,
                             )
+                            if not stop_requested_mid_collect and stop_sentinel.is_file():
+                                stop_requested_mid_collect = True
+                                print(
+                                    f"  [stop] STOP sentinel detected during {iter_tag} collection; "
+                                    f"draining {len(in_flight)} in-flight pair(s) and stopping cleanly.",
+                                    flush=True,
+                                )
                             for fut in done:
                                 task = in_flight.pop(fut)
                                 res = fut.result()
@@ -2141,10 +2149,11 @@ def main() -> int:
                                         "opponent_type": task["opp_type"],
                                         "opponent_id": task["checkpoint_id"],
                                     })
-                                # Immediately refill the freed worker slot!
-                                nxt = _make_next_task()
-                                if nxt is not None:
-                                    _submit_one(nxt)
+                                # Immediately refill the freed worker slot unless STOP requested!
+                                if not stop_requested_mid_collect:
+                                    nxt = _make_next_task()
+                                    if nxt is not None:
+                                        _submit_one(nxt)
                 league.save()
                 avg_puct = (rollout_puct_sims / rollout_non_elided_calls) if rollout_non_elided_calls > 0 else 0.0
                 full_step_avg_sims = (rollout_puct_sims / rollout_pcr_full_steps) if rollout_pcr_full_steps > 0 else 0.0
@@ -2220,6 +2229,15 @@ def main() -> int:
         if collect_failed:
             print(f"  [skip] Skipping {iter_tag} to preserve healthy champion.", flush=True)
             continue
+
+        if stop_requested_mid_collect:
+            _cleanup_jsonl_in_dir(tmp_dir)
+            print(
+                f"[stop] STOP sentinel honored mid-collection for {iter_tag} "
+                f"(partial jsonl discarded). Stopping cleanly.",
+                flush=True,
+            )
+            break
 
         if live_rl_enabled and l2_completed_shas:
             _mark_l2_done(Path(args.human_manifest), l2_completed_shas)
