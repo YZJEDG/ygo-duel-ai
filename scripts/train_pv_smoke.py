@@ -285,7 +285,8 @@ class _ActionEntityCrossAttention(nn.Module):
         k = self.k_proj(kvn).reshape(bsz, ne, self.nhead, self.head_dim).permute(0, 2, 1, 3)
         v = self.v_proj(kvn).reshape(bsz, ne, self.nhead, self.head_dim).permute(0, 2, 1, 3)
         scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-        scores = scores.masked_fill(kv_key_padding_mask.unsqueeze(1).unsqueeze(2), -1e9)
+        mask_val = -1e4 if scores.dtype == torch.float16 else -1e9
+        scores = scores.masked_fill(kv_key_padding_mask.unsqueeze(1).unsqueeze(2), mask_val)
         attn = torch.softmax(scores, dim=-1)
         attn = self.attn_drop(attn)
         out = torch.matmul(attn, v).transpose(1, 2).reshape(bsz, na, self.d_model)
@@ -432,7 +433,8 @@ class YgoEntityPolicyValueNet(nn.Module):
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
             h_f32 = h.float()
             attn_scores = pool_layer(h_f32).squeeze(-1)
-            attn_scores = attn_scores.masked_fill(~valid_mask, -1e9)
+            mask_val = -1e4 if attn_scores.dtype == torch.float16 else -1e9
+            attn_scores = attn_scores.masked_fill(~valid_mask, mask_val)
             attn_weights = torch.softmax(attn_scores, dim=-1) * valid_mask.float()
             weight_sum = attn_weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
             attn_weights = attn_weights / weight_sum
@@ -491,13 +493,15 @@ class YgoEntityPolicyValueNet(nn.Module):
                 state_exp = state_vec.float().unsqueeze(1).expand(-1, act_ca.shape[1], -1)
                 logits = self.action_head(torch.cat([act_ca.float(), state_exp], dim=-1)).squeeze(-1)
                 a_valid = action_mask.to(dtype=torch.bool)
-                logits = logits.masked_fill(~a_valid, -1e9)
+                l_mask_val = -1e4 if logits.dtype == torch.float16 else -1e9
+                logits = logits.masked_fill(~a_valid, l_mask_val)
                 value = self.value_head(state_vec.float()).squeeze(-1)
         else:
             with torch.amp.autocast(device_type=state_vec.device.type, enabled=False):
                 logits = torch.einsum("bd,bad->ba", state_vec.float(), act_emb.float()) * self.scale
                 a_valid = action_mask.to(dtype=torch.bool)
-                logits = logits.masked_fill(~a_valid, -1e9)
+                l_mask_val = -1e4 if logits.dtype == torch.float16 else -1e9
+                logits = logits.masked_fill(~a_valid, l_mask_val)
                 value = self.value_head(state_vec.float()).squeeze(-1)
 
         if return_aux and self.use_aux_heads:

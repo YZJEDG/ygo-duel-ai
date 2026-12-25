@@ -118,7 +118,7 @@ bool IsHandtrapVulnerableAction(const LegalAction& act, const CardIRDatabase* ir
 } // namespace
 
 NeuralSearchAgent::NeuralSearchAgent(
-    std::shared_ptr<const OnnxPolicyValueModel> model,
+    std::shared_ptr<const IPolicyValueEvaluator> model,
     const CardIRDatabase* ir_db,
     NeuralSearchConfig cfg)
     : model_(std::move(model)),
@@ -297,6 +297,8 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
     // Root Policy evaluation to form prior P(a) and select Top-K candidates
     const TensorObservation root_obs = encoder_.Encode(ctx, ctx.belief);
     OnnxEvalResult root_eval = model_->Evaluate(root_obs);
+    ++inferences_run_;
+    total_infer_ms_ += root_eval.infer_ms;
     if (root_eval.logits.size() != ctx.legal_actions.size()) {
         const uint32_t chosen = fallback_.ChooseActionIndex(ctx);
         loop_.Record(ctx, ctx.legal_actions[chosen]);
@@ -512,6 +514,8 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
             ctx.belief,
             cfg_.quiescent_extra_steps,
             use_cf ? cf_ht_code : 0U);
+        inferences_run_ += sim_p0.InferencesRun() + sim_p1.InferencesRun();
+        total_infer_ms_ += sim_p0.TotalInferMs() + sim_p1.TotalInferMs();
         ++leaf_evals_;
 
         double leaf_val = 0.5;
@@ -530,6 +534,8 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
             } else {
                 const TensorObservation leaf_obs = encoder_.Encode(leaf_ctx, ctx.belief);
                 const OnnxEvalResult leaf_eval = model_->Evaluate(leaf_obs);
+                ++inferences_run_;
+                total_infer_ms_ += leaf_eval.infer_ms;
                 leaf_val = std::clamp(0.5 * (static_cast<double>(leaf_eval.value) + 1.0), 0.0, 1.0);
                 if (leaf_tt_.size() >= kMaxLeafTTEntries) {
                     leaf_tt_.clear();
@@ -548,6 +554,8 @@ uint32_t NeuralSearchAgent::ChooseActionIndex(const DecisionContext& ctx) {
             ++reg_cnt[sel];
         }
     }
+
+    total_puct_sims_ += total_visits;
 
     // Select final action by visit count, breaking ties by Q value and root prior
     size_t best_sel = 0;

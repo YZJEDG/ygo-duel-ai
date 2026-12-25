@@ -19,12 +19,14 @@ import glob
 import json
 import math
 import os
+import queue
 import random
 import re
 import shutil
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -196,6 +198,142 @@ def _check_harness_invariants(res: dict, label: str, stderr_text: str = "") -> N
         )
 
 
+def _resolve_pt_for_onnx(onnx_path: Path | None, work_dir: Path | None = None) -> Path | None:
+    if onnx_path is None:
+        return None
+    cand = onnx_path.with_suffix(".pt")
+    if cand.is_file():
+        return cand
+    if work_dir is not None:
+        name = onnx_path.stem
+        if name.startswith("champ_iter_"):
+            it_tag = name[len("champ_") :]
+            run_pt = work_dir / "runs" / it_tag / "best.pt"
+            if run_pt.is_file():
+                return run_pt
+        if name == "champion":
+            cp = work_dir / "models" / "champion.pt"
+            if cp.is_file():
+                return cp
+    return None
+
+
+class _ShmBatchInferSession:
+    """Context manager managing a Python PyTorch CUDA batch_infer_server.py lifecycle."""
+
+    def __init__(
+        self,
+        python_exe: str,
+        model_map: Dict[int, Path],
+        *,
+        arch_preset: str = "entity_crossattn_v1",
+        precision: str = "fp32",
+        batch_wait_us: int = 400,
+        target_batch: int = 8,
+        shm_prefix: str = "ygo_m14",
+        max_slots: int = 32,
+        ready_timeout_s: float = 60.0,
+    ) -> None:
+        self.python_exe = python_exe
+        self.model_map = dict(model_map)
+        self.arch_preset = arch_preset
+        self.precision = precision
+        self.batch_wait_us = batch_wait_us
+        self.target_batch = target_batch
+        self.shm_name = f"{shm_prefix}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        self.max_slots = max_slots
+        self.ready_timeout_s = ready_timeout_s
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self.ready_info: Dict[str, Any] = {}
+        self.shutdown_info: Dict[str, Any] = {}
+        self.slots: "queue.Queue[int]" = queue.Queue()
+        for sid in range(max_slots):
+            self.slots.put(sid)
+
+    def acquire_slot(self) -> int:
+        return self.slots.get()
+
+    def release_slot(self, slot_id: int) -> None:
+        self.slots.put(slot_id)
+
+    def __enter__(self) -> "_ShmBatchInferSession":
+        server_script = _SCRIPT_DIR / "batch_infer_server.py"
+        model_args = [f"{mid}={p}" for mid, p in sorted(self.model_map.items())]
+        cmd = [
+            self.python_exe,
+            str(server_script),
+            "--shm-name", self.shm_name,
+            "--models", *model_args,
+            "--arch-preset", self.arch_preset,
+            "--precision", self.precision,
+            "--batch-wait-us", str(self.batch_wait_us),
+            "--target-batch", str(self.target_batch),
+            "--exit-on-stdin-eof",
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            env=_worker_env(),
+        )
+        t0 = time.monotonic()
+        while True:
+            if self.proc.poll() is not None:
+                err_out = self.proc.stderr.read() if self.proc.stderr else ""
+                raise RuntimeError(f"batch_infer_server exited prematurely (rc={self.proc.returncode}): {err_out[-600:]}")
+            if (time.monotonic() - t0) > self.ready_timeout_s:
+                self.__exit__(None, None, None)
+                raise TimeoutError(f"batch_infer_server ready handshake timed out ({self.ready_timeout_s}s)")
+            assert self.proc.stdout is not None
+            line = self.proc.stdout.readline()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line.strip())
+            except json.JSONDecodeError:
+                continue
+            if msg.get("event") == "ready":
+                self.ready_info = msg
+                break
+            if msg.get("event") == "error":
+                self.__exit__(None, None, None)
+                raise RuntimeError(f"batch_infer_server startup error: {msg.get('error')}")
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            out_tail, _err_tail = proc.communicate(timeout=10.0)
+            for ln in (out_tail or "").splitlines():
+                try:
+                    msg = json.loads(ln.strip())
+                    if msg.get("event") == "shutdown":
+                        self.shutdown_info = msg
+                except json.JSONDecodeError:
+                    pass
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
 def _run_collection_batch(
     harness: Path,
     deck0: Path,
@@ -213,6 +351,9 @@ def _run_collection_batch(
     search_budget: int = 8,
     search_max_ms: float = 40.0,
     max_turns: int = 0,
+    shm_sess: Optional[_ShmBatchInferSession] = None,
+    p0_model_id: int = 0,
+    p1_model_id: Optional[int] = None,
 ) -> dict:
     cmd = [
         str(harness),
@@ -223,7 +364,6 @@ def _run_collection_batch(
         "--deck0", str(deck0),
         "--deck1", str(deck1),
         "--p0-agent", collect_agent,
-        "--p0-onnx-model", str(p0_onnx),
         "--p1-agent", p1_kind,
         "--nn-temp", f"{nn_temp:.4f}",
         "--gamma", f"{gamma:.6f}",
@@ -233,20 +373,40 @@ def _run_collection_batch(
         cmd.extend(["--max-turns", str(max_turns)])
     if collect_agent == "neural_search" or p1_kind == "neural_search":
         cmd.extend(["--search-budget", str(search_budget), "--search-max-ms", f"{search_max_ms:.2f}"])
-    if p1_kind in ("onnx_pv", "neural_search"):
-        if p1_onnx is None:
-            raise ValueError(f"p1_onnx is required when p1_kind={p1_kind} ({label})")
-        cmd.extend(["--p1-onnx-model", str(p1_onnx)])
 
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=_worker_env(),
+    use_shm_p0 = shm_sess is not None and p0_model_id in shm_sess.model_map
+    use_shm_p1 = p1_kind not in ("onnx_pv", "neural_search") or (
+        shm_sess is not None and p1_model_id is not None and p1_model_id in shm_sess.model_map
     )
-    elapsed_s = round(time.monotonic() - t0, 2)
+    use_shm = use_shm_p0 and use_shm_p1
+
+    slot_id: Optional[int] = None
+    if use_shm:
+        assert shm_sess is not None
+        slot_id = shm_sess.acquire_slot()
+        cmd.extend(["--infer-shm", shm_sess.shm_name, "--infer-slot", str(slot_id), "--infer-model-id", str(p0_model_id)])
+        if p1_kind in ("onnx_pv", "neural_search") and p1_model_id is not None:
+            cmd.extend(["--p1-infer-model-id", str(p1_model_id)])
+    else:
+        cmd.extend(["--p0-onnx-model", str(p0_onnx)])
+        if p1_kind in ("onnx_pv", "neural_search"):
+            if p1_onnx is None:
+                raise ValueError(f"p1_onnx is required when p1_kind={p1_kind} ({label})")
+            cmd.extend(["--p1-onnx-model", str(p1_onnx)])
+
+    try:
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=_worker_env(),
+        )
+        elapsed_s = round(time.monotonic() - t0, 2)
+    finally:
+        if slot_id is not None and shm_sess is not None:
+            shm_sess.release_slot(slot_id)
     if proc.returncode != 0:
         raise RuntimeError(
             f"Worker {label} failed (rc={proc.returncode}): {proc.stderr.strip()[-600:]}"
@@ -270,6 +430,9 @@ def _run_arena_eval(
     opponent_onnx: Path | None,
     label: str,
     max_turns: int = 0,
+    shm_sess: Optional[_ShmBatchInferSession] = None,
+    cand_model_id: int = 0,
+    opp_model_id: Optional[int] = None,
 ) -> dict:
     cmd = [
         str(harness),
@@ -280,26 +443,45 @@ def _run_arena_eval(
         "--deck0", str(deck0),
         "--deck1", str(deck1),
         "--p0-agent", "onnx_pv",
-        "--p0-onnx-model", str(candidate_onnx),
         "--p1-agent", opponent_kind,
         "--nn-temp", "0.0",
     ]
     if max_turns > 0:
         cmd.extend(["--max-turns", str(max_turns)])
-    if opponent_kind == "onnx_pv":
-        if opponent_onnx is None:
-            raise ValueError(f"opponent_onnx is required for {label}")
-        cmd.extend(["--p1-onnx-model", str(opponent_onnx)])
 
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=_worker_env(),
+    use_shm_p0 = shm_sess is not None and cand_model_id in shm_sess.model_map
+    use_shm_p1 = opponent_kind != "onnx_pv" or (
+        shm_sess is not None and opp_model_id is not None and opp_model_id in shm_sess.model_map
     )
-    elapsed_s = round(time.monotonic() - t0, 2)
+    use_shm = use_shm_p0 and use_shm_p1
+
+    slot_id: Optional[int] = None
+    if use_shm:
+        assert shm_sess is not None
+        slot_id = shm_sess.acquire_slot()
+        cmd.extend(["--infer-shm", shm_sess.shm_name, "--infer-slot", str(slot_id), "--infer-model-id", str(cand_model_id)])
+        if opponent_kind == "onnx_pv" and opp_model_id is not None:
+            cmd.extend(["--p1-infer-model-id", str(opp_model_id)])
+    else:
+        cmd.extend(["--p0-onnx-model", str(candidate_onnx)])
+        if opponent_kind == "onnx_pv":
+            if opponent_onnx is None:
+                raise ValueError(f"opponent_onnx is required for {label}")
+            cmd.extend(["--p1-onnx-model", str(opponent_onnx)])
+
+    try:
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=_worker_env(),
+        )
+        elapsed_s = round(time.monotonic() - t0, 2)
+    finally:
+        if slot_id is not None and shm_sess is not None:
+            shm_sess.release_slot(slot_id)
     if proc.returncode != 0:
         raise RuntimeError(
             f"Arena {label} failed (rc={proc.returncode}): {proc.stderr.strip()[-600:]}"
@@ -323,6 +505,9 @@ def _run_multi_deck_arena(
     workers: int,
     rng: random.Random,
     max_turns: int = 0,
+    shm_sess: Optional[_ShmBatchInferSession] = None,
+    cand_model_id: int = 0,
+    opp_model_id: Optional[int] = None,
 ) -> dict:
     """Evaluate candidate across multiple decks (mirror deck0==deck1 with --swap-seats
     so seat order is balanced and deck strength variance cancels out).
@@ -332,6 +517,9 @@ def _run_multi_deck_arena(
             harness, decks[0], decks[0], total_pairs, seed,
             candidate_onnx, opponent_kind, opponent_onnx, label,
             max_turns=max_turns,
+            shm_sess=shm_sess,
+            cand_model_id=cand_model_id,
+            opp_model_id=opp_model_id,
         )
         gf_g = int(r.get("going_first_games_a", 0))
         gf_w = int(r.get("going_first_wins_a", 0))
@@ -372,7 +560,7 @@ def _run_multi_deck_arena(
                     _run_arena_eval,
                     harness, dk, dk, npairs, _derive_seed64(seed, idx, 0),
                     candidate_onnx, opponent_kind, opponent_onnx, f"{label}:{dk.stem}",
-                    max_turns,
+                    max_turns, shm_sess, cand_model_id, opp_model_id,
                 )
             )
         for fut in concurrent.futures.as_completed(futs):
@@ -1169,6 +1357,9 @@ def main() -> int:
     parser.add_argument("--collect-agent", type=str, default="onnx_pv", choices=["onnx_pv", "neural_search"])
     parser.add_argument("--search-budget", type=int, default=8)
     parser.add_argument("--search-max-ms", type=float, default=40.0)
+    parser.add_argument("--infer-backend", type=str, default="local", choices=["local", "shm_gpu"])
+    parser.add_argument("--infer-precision", type=str, default="fp32", choices=["fp32", "bf16", "fp16"])
+    parser.add_argument("--infer-workers", type=int, default=0, help="Override worker count when --infer-backend shm_gpu (0=use --workers)")
     parser.add_argument("--tournament-every", type=int, default=0, help="Legacy alias for --eval-interval (0=use eval-interval)")
     parser.add_argument("--eval-interval", type=int, default=5, help="Run BO3 world tournament gatekeeper every N iters (0=off)")
     parser.add_argument("--eval-tournament", action="store_true", help="Standalone mode: run BO3 Swiss + Top-Cut acceptance track once and exit")
@@ -1439,6 +1630,7 @@ def main() -> int:
         base_heur_wr = float(base_eval.get("agent_a_win_rate", 0.0))
         baseline_copy = pool_dir / "baseline_iter_0000.onnx"
         _atomic_copy(init_onnx, baseline_copy)
+        _atomic_copy(init_pt, pool_dir / "baseline_iter_0000.pt")
         league.register_checkpoint("baseline_iter_0000", baseline_copy, 0, tag="baseline", elo=1000.0, agent_kind="onnx_pv")
         league.register_checkpoint("ir_heuristic", "", 0, tag="baseline", elo=1000.0, agent_kind="ir_heuristic")
         league_cfg.shuffle_fixed_from_iter = 1
@@ -1606,83 +1798,140 @@ def main() -> int:
                         "l2_sha": "",
                     }
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool_exec:
-                    def _submit_one(task: dict) -> None:
-                        out_jsonl = tmp_dir / f"{iter_tag}_{task['label']}.jsonl"
-                        worker_jsonls.append(out_jsonl)
-                        fut = pool_exec.submit(
-                            _run_collection_batch,
-                            harness,
-                            task["d0"],
-                            task["d1"],
-                            1,
-                            task["seed"],
-                            champion_onnx,
-                            task["p1_kind"],
-                            task["p1_onnx"],
-                            task["nn_temp"],
-                            args.gamma,
-                            out_jsonl,
-                            f"{iter_tag}:{task['label']}",
-                            args.collect_agent,
-                            args.search_budget,
-                            args.search_max_ms,
-                            league_cfg.max_turns,
-                        )
-                        in_flight[fut] = task
+                eff_collect_workers = args.infer_workers if (args.infer_backend == "shm_gpu" and args.infer_workers > 0) else args.workers
+                collect_shm_ctx = None
+                path_to_mid: Dict[str, int] = {}
+                if args.infer_backend == "shm_gpu" and champion_pt.is_file():
+                    mid_map: Dict[int, Path] = {0: champion_pt}
+                    path_to_mid[str(champion_onnx.resolve())] = 0
+                    next_mid = 1
+                    for ent in league.entries.values():
+                        if getattr(ent, "agent_kind", "") not in ("onnx_pv", "neural_search") or not ent.path:
+                            continue
+                        ep = Path(ent.path)
+                        if not ep.is_absolute():
+                            ep = work_dir / ep
+                        pt_p = _resolve_pt_for_onnx(ep, work_dir)
+                        if pt_p is not None and str(ep.resolve()) not in path_to_mid:
+                            mid_map[next_mid] = pt_p
+                            path_to_mid[str(ep.resolve())] = next_mid
+                            next_mid += 1
+                    collect_shm_ctx = _ShmBatchInferSession(
+                        args.python,
+                        mid_map,
+                        arch_preset=args.arch_preset,
+                        precision=args.infer_precision,
+                        shm_prefix="ygo_collect",
+                        max_slots=max(32, eff_collect_workers),
+                    )
+                rollout_puct_sims = 0
+                rollout_non_elided_calls = 0
+                rollout_inferences = 0
+                rollout_infer_ms_sum = 0.0
+                from contextlib import nullcontext
+                with (collect_shm_ctx if collect_shm_ctx is not None else nullcontext()) as active_shm:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=eff_collect_workers) as pool_exec:
+                        def _submit_one(task: dict) -> None:
+                            out_jsonl = tmp_dir / f"{iter_tag}_{task['label']}.jsonl"
+                            worker_jsonls.append(out_jsonl)
+                            p1_mid: Optional[int] = None
+                            if active_shm is not None and task["p1_onnx"] is not None:
+                                p1_mid = path_to_mid.get(str(Path(task["p1_onnx"]).resolve()))
+                            fut = pool_exec.submit(
+                                _run_collection_batch,
+                                harness,
+                                task["d0"],
+                                task["d1"],
+                                1,
+                                task["seed"],
+                                champion_onnx,
+                                task["p1_kind"],
+                                task["p1_onnx"],
+                                task["nn_temp"],
+                                args.gamma,
+                                out_jsonl,
+                                f"{iter_tag}:{task['label']}",
+                                args.collect_agent,
+                                args.search_budget,
+                                args.search_max_ms,
+                                league_cfg.max_turns,
+                                active_shm,
+                                0,
+                                p1_mid,
+                            )
+                            in_flight[fut] = task
 
-                    while len(in_flight) < args.workers:
-                        t = _make_next_task()
-                        if t is None:
-                            break
-                        _submit_one(t)
+                        while len(in_flight) < eff_collect_workers:
+                            t = _make_next_task()
+                            if t is None:
+                                break
+                            _submit_one(t)
 
-                    while in_flight:
-                        done, _pending = concurrent.futures.wait(
-                            set(in_flight.keys()),
-                            return_when=concurrent.futures.FIRST_COMPLETED,
-                        )
-                        for fut in done:
-                            task = in_flight.pop(fut)
-                            res = fut.result()
-                            g_cnt = int(res.get("total_games", 0))
-                            games_collected += g_cnt
-                            draws_total += int(res.get("draws_or_unresolved", 0))
-                            rollout_stall_count += int(res.get("stall_timeout_count", 0))
-                            rollout_turns_sum += float(res.get("avg_turns", 0.0)) * g_cnt
-                            rollout_gf_wins += int(res.get("going_first_wins_a", 0))
-                            rollout_gf_games += int(res.get("going_first_games_a", 0))
-                            rollout_gs_wins += int(res.get("going_second_wins_a", 0))
-                            rollout_gs_games += int(res.get("going_second_games_a", 0))
-                            opp_type_counts[task["opp_type"]] = opp_type_counts.get(task["opp_type"], 0) + 1
-                            matchup_type_counts[task["matchup_type"]] = matchup_type_counts.get(task["matchup_type"], 0) + 1
-                            if task["l2_sha"]:
-                                l2_completed_shas.append(task["l2_sha"])
-                            if task["opp_type"] in ("pfsp", "baseline") and task["checkpoint_id"] in league.entries:
-                                league.update_match_result(
-                                    task["checkpoint_id"],
-                                    float(res.get("agent_a_wins", 0.0)),
-                                    g_cnt,
-                                )
-                            for gr in res.get("game_records", []):
-                                rollout_meta_records.append({
-                                    "seed": gr.get("seed"),
-                                    "is_going_first": bool(gr.get("is_going_first", False)),
-                                    "winner_agent": gr.get("winner_agent"),
-                                    "turns": gr.get("turns"),
-                                    "stall_timeout": bool(gr.get("stall_timeout", False)),
-                                    "matchup_type": task["matchup_type"],
-                                    "opponent_type": task["opp_type"],
-                                    "opponent_id": task["checkpoint_id"],
-                                })
-                            # Immediately refill the freed worker slot!
-                            nxt = _make_next_task()
-                            if nxt is not None:
-                                _submit_one(nxt)
+                        while in_flight:
+                            done, _pending = concurrent.futures.wait(
+                                set(in_flight.keys()),
+                                return_when=concurrent.futures.FIRST_COMPLETED,
+                            )
+                            for fut in done:
+                                task = in_flight.pop(fut)
+                                res = fut.result()
+                                g_cnt = int(res.get("total_games", 0))
+                                games_collected += g_cnt
+                                draws_total += int(res.get("draws_or_unresolved", 0))
+                                rollout_stall_count += int(res.get("stall_timeout_count", 0))
+                                rollout_turns_sum += float(res.get("avg_turns", 0.0)) * g_cnt
+                                rollout_gf_wins += int(res.get("going_first_wins_a", 0))
+                                rollout_gf_games += int(res.get("going_first_games_a", 0))
+                                rollout_gs_wins += int(res.get("going_second_wins_a", 0))
+                                rollout_gs_games += int(res.get("going_second_games_a", 0))
+                                rollout_puct_sims += int(res.get("puct_sims", 0))
+                                sc = int(res.get("search_calls", 0))
+                                es = int(res.get("elided_searches", 0))
+                                if sc > es:
+                                    rollout_non_elided_calls += (sc - es)
+                                inf_c = int(res.get("inferences_run", 0))
+                                rollout_inferences += inf_c
+                                rollout_infer_ms_sum += float(res.get("total_infer_ms", 0.0))
+                                opp_type_counts[task["opp_type"]] = opp_type_counts.get(task["opp_type"], 0) + 1
+                                matchup_type_counts[task["matchup_type"]] = matchup_type_counts.get(task["matchup_type"], 0) + 1
+                                if task["l2_sha"]:
+                                    l2_completed_shas.append(task["l2_sha"])
+                                if task["opp_type"] in ("pfsp", "baseline") and task["checkpoint_id"] in league.entries:
+                                    league.update_match_result(
+                                        task["checkpoint_id"],
+                                        float(res.get("agent_a_wins", 0.0)),
+                                        g_cnt,
+                                    )
+                                for gr in res.get("game_records", []):
+                                    rollout_meta_records.append({
+                                        "seed": gr.get("seed"),
+                                        "is_going_first": bool(gr.get("is_going_first", False)),
+                                        "winner_agent": gr.get("winner_agent"),
+                                        "turns": gr.get("turns"),
+                                        "stall_timeout": bool(gr.get("stall_timeout", False)),
+                                        "matchup_type": task["matchup_type"],
+                                        "opponent_type": task["opp_type"],
+                                        "opponent_id": task["checkpoint_id"],
+                                    })
+                                # Immediately refill the freed worker slot!
+                                nxt = _make_next_task()
+                                if nxt is not None:
+                                    _submit_one(nxt)
                 league.save()
+                avg_puct = (rollout_puct_sims / rollout_non_elided_calls) if rollout_non_elided_calls > 0 else 0.0
+                avg_inf_ms = (rollout_infer_ms_sum / rollout_inferences) if rollout_inferences > 0 else 0.0
+                shm_stat = ""
+                if collect_shm_ctx is not None and collect_shm_ctx.shutdown_info:
+                    si = collect_shm_ctx.shutdown_info
+                    shm_stat = (
+                        f" shm(avg_bs={si.get('avg_batch_size')},gpu_ms={si.get('avg_gpu_ms')},"
+                        f"p95_wait={si.get('p95_wait_ms')},vram={si.get('peak_vram_mb')}MB)"
+                    )
                 print(
-                    f"  [collect-async] pairs={next_pair_idx} games={games_collected} draws={draws_total} "
-                    f"stall={rollout_stall_count} opp={opp_type_counts} matchup={matchup_type_counts}",
+                    f"  [collect-async] backend={args.infer_backend} workers={eff_collect_workers} "
+                    f"pairs={next_pair_idx} games={games_collected} draws={draws_total} "
+                    f"stall={rollout_stall_count} avg_puct_sims={avg_puct:.2f} avg_infer_ms={avg_inf_ms:.2f}"
+                    f"{shm_stat} opp={opp_type_counts} matchup={matchup_type_counts}",
                     flush=True,
                 )
             else:
@@ -1861,30 +2110,47 @@ def main() -> int:
         arena_t0 = time.monotonic()
 
         try:
-            arena_rng = random.Random(arena_seed)
-            r_champ = _run_multi_deck_arena(
-                harness, deck_list, args.eval_pairs, arena_seed,
-                cand_onnx, "onnx_pv", champion_onnx, f"{iter_tag}:vs_champ",
-                args.workers, arena_rng, max_turns=league_cfg.max_turns,
-            )
-            r_heur = _run_multi_deck_arena(
-                harness, deck_list, args.eval_pairs, arena_seed + 1000,
-                cand_onnx, "ir_heuristic", None, f"{iter_tag}:vs_heur",
-                args.workers, arena_rng, max_turns=league_cfg.max_turns,
-            )
-            r_rand = _run_multi_deck_arena(
-                harness, deck_list, rand_pairs, arena_seed + 2000,
-                cand_onnx, "random", None, f"{iter_tag}:vs_rand",
-                args.workers, arena_rng, max_turns=league_cfg.max_turns,
-            )
-            holdout_heur_wr = -1.0
-            if holdout_list:
-                r_hold = _run_multi_deck_arena(
-                    harness, holdout_list, len(holdout_list), arena_seed + 3000,
-                    cand_onnx, "ir_heuristic", None, f"{iter_tag}:holdout",
-                    args.workers, random.Random(arena_seed + 3000), max_turns=league_cfg.max_turns,
+            eff_eval_workers = args.infer_workers if (args.infer_backend == "shm_gpu" and args.infer_workers > 0) else args.workers
+            eval_shm_ctx = None
+            if args.infer_backend == "shm_gpu" and cand_pt.is_file() and champion_pt.is_file():
+                eval_shm_ctx = _ShmBatchInferSession(
+                    args.python,
+                    {0: cand_pt, 1: champion_pt},
+                    arch_preset=args.arch_preset,
+                    precision=args.infer_precision,
+                    shm_prefix="ygo_eval",
+                    max_slots=max(32, eff_eval_workers),
                 )
-                holdout_heur_wr = float(r_hold.get("agent_a_win_rate", 0.0))
+            from contextlib import nullcontext
+            arena_rng = random.Random(arena_seed)
+            with (eval_shm_ctx if eval_shm_ctx is not None else nullcontext()) as active_eval_shm:
+                r_champ = _run_multi_deck_arena(
+                    harness, deck_list, args.eval_pairs, arena_seed,
+                    cand_onnx, "onnx_pv", champion_onnx, f"{iter_tag}:vs_champ",
+                    eff_eval_workers, arena_rng, max_turns=league_cfg.max_turns,
+                    shm_sess=active_eval_shm, cand_model_id=0, opp_model_id=1,
+                )
+                r_heur = _run_multi_deck_arena(
+                    harness, deck_list, args.eval_pairs, arena_seed + 1000,
+                    cand_onnx, "ir_heuristic", None, f"{iter_tag}:vs_heur",
+                    eff_eval_workers, arena_rng, max_turns=league_cfg.max_turns,
+                    shm_sess=active_eval_shm, cand_model_id=0, opp_model_id=None,
+                )
+                r_rand = _run_multi_deck_arena(
+                    harness, deck_list, rand_pairs, arena_seed + 2000,
+                    cand_onnx, "random", None, f"{iter_tag}:vs_rand",
+                    eff_eval_workers, arena_rng, max_turns=league_cfg.max_turns,
+                    shm_sess=active_eval_shm, cand_model_id=0, opp_model_id=None,
+                )
+                holdout_heur_wr = -1.0
+                if holdout_list:
+                    r_hold = _run_multi_deck_arena(
+                        harness, holdout_list, len(holdout_list), arena_seed + 3000,
+                        cand_onnx, "ir_heuristic", None, f"{iter_tag}:holdout",
+                        eff_eval_workers, random.Random(arena_seed + 3000), max_turns=league_cfg.max_turns,
+                        shm_sess=active_eval_shm, cand_model_id=0, opp_model_id=None,
+                    )
+                    holdout_heur_wr = float(r_hold.get("agent_a_win_rate", 0.0))
         except Exception as exc:
             print(f"  [error] Step 3 arena failed for {iter_tag}: {exc}", flush=True)
             continue
@@ -2025,6 +2291,7 @@ def main() -> int:
             _atomic_copy(cand_onnx, champion_onnx)
             pool_copy = pool_dir / f"champ_{iter_tag}.onnx"
             _atomic_copy(cand_onnx, pool_copy)
+            _atomic_copy(cand_pt, pool_dir / f"champ_{iter_tag}.pt")
             rel_pool = pool_copy.relative_to(work_dir).as_posix()
             pool_list = list(state.get("pool", []))
             if rel_pool not in pool_list:

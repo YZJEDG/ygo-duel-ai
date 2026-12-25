@@ -83,6 +83,7 @@ add_library(ygo_ai_core STATIC
     src/decision/external_stdio_agent.cpp
     src/decision/rollout_search_agent.cpp
     src/decision/onnx_pv_agent.cpp
+    src/decision/shm_pv_agent.cpp
     src/decision/neural_search_agent.cpp
 )
 

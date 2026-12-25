@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bridge/decision_agent.h"
+#include "decision/pv_evaluator.h"
 #include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
 
@@ -12,12 +13,6 @@
 #include <vector>
 
 namespace ygo_ai {
-
-struct OnnxEvalResult {
-    std::vector<float> logits;
-    float value = 0.0f;
-    double infer_ms = 0.0;
-};
 
 struct ActionAdviceItem {
     uint32_t action_id = 0;
@@ -60,21 +55,21 @@ private:
 };
 
 // Thread-safe read-only wrapper around an ONNX Runtime Policy-Value session.
-class OnnxPolicyValueModel {
+class OnnxPolicyValueModel : public IPolicyValueEvaluator {
 public:
     OnnxPolicyValueModel();
-    ~OnnxPolicyValueModel();
+    ~OnnxPolicyValueModel() override;
 
     OnnxPolicyValueModel(const OnnxPolicyValueModel&) = delete;
     OnnxPolicyValueModel& operator=(const OnnxPolicyValueModel&) = delete;
 
     bool Load(const std::string& model_path, std::string* err_msg = nullptr);
-    bool IsLoaded() const;
-    size_t ExpectedGlobalDim() const { return expected_global_dim_; }
-    size_t ExpectedEntityDim() const { return expected_entity_dim_; }
-    size_t ExpectedActionDim() const { return expected_action_dim_; }
-    bool HasHistoryInput() const { return has_history_input_; }
-    OnnxEvalResult Evaluate(const TensorObservation& obs) const;
+    bool IsLoaded() const override;
+    size_t ExpectedGlobalDim() const override { return expected_global_dim_; }
+    size_t ExpectedEntityDim() const override { return expected_entity_dim_; }
+    size_t ExpectedActionDim() const override { return expected_action_dim_; }
+    bool HasHistoryInput() const override { return has_history_input_; }
+    OnnxEvalResult Evaluate(const TensorObservation& obs) const override;
 
     static bool IsCompiledWithOnnxRuntime();
 
@@ -90,7 +85,7 @@ private:
 class OnnxPolicyValueAgent : public IDecisionAgent {
 public:
     OnnxPolicyValueAgent(
-        std::shared_ptr<const OnnxPolicyValueModel> model,
+        std::shared_ptr<const IPolicyValueEvaluator> model,
         const CardIRDatabase* ir_db,
         float temperature = 0.0f,
         uint32_t seed = 42,
@@ -108,7 +103,7 @@ public:
     void ResetLoopState() { loop_.Reset(); }
 
 private:
-    std::shared_ptr<const OnnxPolicyValueModel> model_;
+    std::shared_ptr<const IPolicyValueEvaluator> model_;
     TensorEncoder encoder_;
     LoopSuppressor loop_;
     float temperature_ = 0.0f;

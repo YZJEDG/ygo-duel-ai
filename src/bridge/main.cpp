@@ -8,6 +8,7 @@
 #include "decision/neural_search_agent.h"
 #include "decision/onnx_pv_agent.h"
 #include "decision/rollout_search_agent.h"
+#include "decision/shm_pv_agent.h"
 #include "encoder/semantic_encoder.h"
 #include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
@@ -688,7 +689,7 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
     const std::string& name,
     uint32_t rollout_k,
     bool stdio_tensor,
-    const std::shared_ptr<const ygo_ai::OnnxPolicyValueModel>& onnx_model,
+    const std::shared_ptr<const ygo_ai::IPolicyValueEvaluator>& pv_model,
     float nn_temp,
     uint32_t search_dets,
     uint32_t search_budget,
@@ -700,7 +701,7 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
         return std::make_unique<ygo_ai::ExternalStdioAgent>(ir_db, name, stdio_tensor);
     }
     if (kind == "onnx_pv") {
-        return std::make_unique<ygo_ai::OnnxPolicyValueAgent>(onnx_model, ir_db, nn_temp, seed, true);
+        return std::make_unique<ygo_ai::OnnxPolicyValueAgent>(pv_model, ir_db, nn_temp, seed, true);
     }
     if (kind == "neural_search") {
         ygo_ai::NeuralSearchConfig ncfg;
@@ -711,7 +712,7 @@ std::unique_ptr<ygo_ai::IDecisionAgent> CreateAgent(
         ncfg.quiescent_extra_steps = 4;
         ncfg.max_search_ms = search_max_ms;
         ncfg.seed = seed;
-        return std::make_unique<ygo_ai::NeuralSearchAgent>(onnx_model, ir_db, ncfg);
+        return std::make_unique<ygo_ai::NeuralSearchAgent>(pv_model, ir_db, ncfg);
     }
     if (kind == "rollout_search") {
         ygo_ai::RolloutSearchConfig scfg;
@@ -871,6 +872,12 @@ int main(int argc, char* argv[]) {
     std::string lobby_pass;
     uint32_t lobby_max_duels = 0;
     std::string lobby_replay_dir = "data/replays/human";
+    std::string infer_shm_name;
+    uint32_t infer_slot_id = 0;
+    uint32_t infer_model_id = 0;
+    int32_t p1_infer_model_id = -1;
+    uint32_t infer_shm_timeout_ms = 5000U;
+    uint32_t infer_shm_hb_timeout_ms = 3000U;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -967,6 +974,18 @@ int main(int argc, char* argv[]) {
             lobby_max_duels = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--replay-dir" && i + 1 < argc) {
             lobby_replay_dir = argv[++i];
+        } else if (arg == "--infer-shm" && i + 1 < argc) {
+            infer_shm_name = argv[++i];
+        } else if (arg == "--infer-slot" && i + 1 < argc) {
+            infer_slot_id = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--infer-model-id" && i + 1 < argc) {
+            infer_model_id = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--p1-infer-model-id" && i + 1 < argc) {
+            p1_infer_model_id = std::stoi(argv[++i]);
+        } else if (arg == "--infer-timeout-ms" && i + 1 < argc) {
+            infer_shm_timeout_ms = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--infer-hb-timeout-ms" && i + 1 < argc) {
+            infer_shm_hb_timeout_ms = static_cast<uint32_t>(std::stoul(argv[++i]));
         }
     }
 
@@ -1056,25 +1075,52 @@ int main(int argc, char* argv[]) {
     if (p0_onnx_model_path.empty()) p0_onnx_model_path = onnx_model_path;
     if (p1_onnx_model_path.empty()) p1_onnx_model_path = onnx_model_path;
 
-    std::shared_ptr<ygo_ai::OnnxPolicyValueModel> p0_model;
-    std::shared_ptr<ygo_ai::OnnxPolicyValueModel> p1_model;
-    if (need_p0_onnx) {
-        p0_model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
-        std::string oerr;
-        if (!p0_model->Load(p0_onnx_model_path, &oerr)) {
-            std::cerr << "[ygo-duel-ai] Failed to load p0 ONNX model: " << oerr << "\n";
-            return 1;
+    const bool use_shm_infer = !infer_shm_name.empty();
+    std::shared_ptr<ygo_ai::ShmPvConnection> shm_conn;
+    std::shared_ptr<const ygo_ai::IPolicyValueEvaluator> p0_model;
+    std::shared_ptr<const ygo_ai::IPolicyValueEvaluator> p1_model;
+    if (use_shm_infer && (need_p0_onnx || need_p1_onnx)) {
+        shm_conn = std::make_shared<ygo_ai::ShmPvConnection>();
+        std::string serr;
+        if (!shm_conn->Connect(infer_shm_name, infer_slot_id, infer_shm_timeout_ms, infer_shm_hb_timeout_ms, &serr)) {
+            std::cerr << "[ygo-duel-ai] Failed to connect SHM inference server '" << infer_shm_name
+                      << "' slot=" << infer_slot_id << ": " << serr << "\n";
+            return 2;
         }
-    }
-    if (need_p1_onnx) {
-        if (p0_model && p1_onnx_model_path == p0_onnx_model_path) {
-            p1_model = p0_model;
-        } else {
-            p1_model = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+        const uint32_t eff_p1_model_id = (p1_infer_model_id >= 0) ? static_cast<uint32_t>(p1_infer_model_id) : infer_model_id;
+        if (need_p0_onnx) {
+            p0_model = std::make_shared<ygo_ai::ShmPvEvaluator>(shm_conn, infer_model_id);
+        }
+        if (need_p1_onnx) {
+            if (p0_model && eff_p1_model_id == infer_model_id) {
+                p1_model = p0_model;
+            } else {
+                p1_model = std::make_shared<ygo_ai::ShmPvEvaluator>(shm_conn, eff_p1_model_id);
+            }
+        }
+    } else {
+        std::shared_ptr<ygo_ai::OnnxPolicyValueModel> p0_onnx;
+        std::shared_ptr<ygo_ai::OnnxPolicyValueModel> p1_onnx;
+        if (need_p0_onnx) {
+            p0_onnx = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
             std::string oerr;
-            if (!p1_model->Load(p1_onnx_model_path, &oerr)) {
-                std::cerr << "[ygo-duel-ai] Failed to load p1 ONNX model: " << oerr << "\n";
+            if (!p0_onnx->Load(p0_onnx_model_path, &oerr)) {
+                std::cerr << "[ygo-duel-ai] Failed to load p0 ONNX model: " << oerr << "\n";
                 return 1;
+            }
+            p0_model = p0_onnx;
+        }
+        if (need_p1_onnx) {
+            if (p0_onnx && p1_onnx_model_path == p0_onnx_model_path) {
+                p1_model = p0_onnx;
+            } else {
+                p1_onnx = std::make_shared<ygo_ai::OnnxPolicyValueModel>();
+                std::string oerr;
+                if (!p1_onnx->Load(p1_onnx_model_path, &oerr)) {
+                    std::cerr << "[ygo-duel-ai] Failed to load p1 ONNX model: " << oerr << "\n";
+                    return 1;
+                }
+                p1_model = p1_onnx;
             }
         }
     }
@@ -1115,6 +1161,7 @@ int main(int argc, char* argv[]) {
     uint64_t total_search_calls = 0;
     uint64_t total_rollouts = 0;
     uint64_t total_leaf_evals = 0;
+    uint64_t total_puct_sims = 0;
     double total_search_ms = 0.0;
     uint64_t total_tt_hits = 0;
     uint64_t total_folded_actions = 0;
@@ -1160,6 +1207,8 @@ int main(int argc, char* argv[]) {
 
     const ygo_ai::DeckData base_deck_a = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck0) : ygo_ai::DeckData{};
     const ygo_ai::DeckData base_deck_b = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck1) : ygo_ai::DeckData{};
+    bool fatal_abort = false;
+    std::string fatal_abort_msg;
 
     auto run_one = [&](uint64_t seed,
                        bool swapped,
@@ -1235,7 +1284,15 @@ int main(int argc, char* argv[]) {
         auto p1 = CreateAgent(seat1_kind, ir_loaded ? &ir_db : nullptr, seed32 ^ 0x5A5A5A5AU ^ swap_salt, "p1", rollout_k, stdio_tensor, seat1_model, nn_temp, search_dets, search_budget, search_max_ms);
 
         ygo_ai::DuelRunner runner(cfg);
-        const ygo_ai::DuelResult r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
+        ygo_ai::DuelResult r;
+        try {
+            r = runner.RunMatch(*p0, *p1, ir_loaded ? &ir_db : nullptr);
+        } catch (const std::exception& e) {
+            fatal_abort = true;
+            fatal_abort_msg = e.what();
+            std::cerr << "[ygo-duel-ai] Match aborted cleanly: " << e.what() << "\n";
+            return 2;
+        }
 
         uint64_t game_loop_breaks_a = 0;
         uint64_t game_loop_breaks_b = 0;
@@ -1249,7 +1306,10 @@ int main(int argc, char* argv[]) {
             if (auto* ns = dynamic_cast<ygo_ai::NeuralSearchAgent*>(agent)) {
                 total_search_calls += ns->SearchCalls();
                 total_leaf_evals += ns->LeafEvals();
+                total_puct_sims += ns->PuctSims();
                 total_search_ms += ns->TotalSearchMs();
+                total_inferences += ns->InferencesRun();
+                total_infer_ms += ns->TotalInferMs();
                 total_loop_breaks += ns->LoopBreaks();
                 total_tt_hits += ns->TTHits();
                 total_folded_actions += ns->FoldedActions();
@@ -1452,9 +1512,11 @@ int main(int argc, char* argv[]) {
             const uint64_t seed_g1 = MixSeed64(base_seed, static_cast<uint64_t>(m) * 2ULL);
             run_one(seed_g1, false, nullptr, nullptr, m, 0, 0, 0);
             if (swap_seats) {
+                if (fatal_abort) break;
                 const uint64_t seed_g2 = MixSeed64(base_seed, static_cast<uint64_t>(m) * 2ULL + 1ULL);
                 run_one(seed_g2, true, nullptr, nullptr, m, 1, 0, 0);
             }
+            if (fatal_abort) break;
         }
         agent_a_match_wins = agent_a_wins;
         agent_b_match_wins = agent_b_wins;
@@ -1485,6 +1547,7 @@ int main(int argc, char* argv[]) {
                     }
                     const uint64_t game_seed = MixSeed64(mseed, static_cast<uint64_t>(rf * 8 + g + 1));
                     const int w = run_one(game_seed, !a_first, ovr_a, ovr_b, match_counter, g, swaps_a, swaps_b);
+                    if (fatal_abort) break;
                     if (w == 0) {
                         ++games_won_a;
                         // Loser (Agent B) chooses turn order for next game
@@ -1495,6 +1558,7 @@ int main(int argc, char* argv[]) {
                         a_first = !p0_prefer_second;
                     }
                 }
+                if (fatal_abort) break;
                 if (games_won_a >= 2 || games_won_a > games_won_b) {
                     ++agent_a_match_wins;
                 } else if (games_won_b >= 2 || games_won_b > games_won_a) {
@@ -1504,9 +1568,16 @@ int main(int argc, char* argv[]) {
                 }
                 ++match_counter;
             }
+            if (fatal_abort) break;
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
+    if (fatal_abort) {
+        if (dataset_ofs.is_open()) {
+            dataset_ofs.flush();
+        }
+        return 2;
+    }
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
     const int total_matches = agent_a_match_wins + agent_b_match_wins + match_draws;
 
@@ -1562,6 +1633,12 @@ int main(int argc, char* argv[]) {
         out["search_calls"] = total_search_calls;
         out["rollouts_run"] = total_rollouts;
         out["leaf_evals"] = total_leaf_evals;
+        out["puct_sims"] = total_puct_sims;
+        const uint64_t non_elided = (total_search_calls > total_elided_searches)
+                                        ? (total_search_calls - total_elided_searches)
+                                        : 0ULL;
+        out["avg_puct_sims"] = non_elided > 0 ? static_cast<double>(total_puct_sims) / static_cast<double>(non_elided) : 0.0;
+        out["avg_puct_sims_all"] = total_search_calls > 0 ? static_cast<double>(total_puct_sims) / static_cast<double>(total_search_calls) : 0.0;
         out["total_search_ms"] = total_search_ms;
         out["tt_hits"] = total_tt_hits;
         out["folded_actions"] = total_folded_actions;
@@ -1569,6 +1646,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (need_p0_onnx || need_p1_onnx) {
+        out["infer_backend"] = use_shm_infer ? "shm_gpu" : "local";
         out["nn_temp"] = nn_temp;
         out["inferences_run"] = total_inferences;
         out["total_infer_ms"] = total_infer_ms;

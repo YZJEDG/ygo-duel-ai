@@ -27,6 +27,9 @@ param(
     [string]$CollectAgent = "neural_search",
     [int]$SearchBudget = 8,
     [double]$SearchMaxMs = 40.0,
+    [string]$InferBackend = "local",
+    [string]$InferPrecision = "fp32",
+    [int]$InferWorkers = 0,
     [bool]$Amp = $true,
     [bool]$Pfsp = $true,
     [string]$RelayImport = "",
@@ -268,7 +271,10 @@ $PyArgs = @(
     "--aux-loss-weight", "$AuxLossWeight",
     "--collect-agent", $CollectAgent,
     "--search-budget", "$SearchBudget",
-    "--search-max-ms", "$SearchMaxMs"
+    "--search-max-ms", "$SearchMaxMs",
+    "--infer-backend", $InferBackend,
+    "--infer-precision", $InferPrecision,
+    "--infer-workers", "$InferWorkers"
 )
 if ($Amp) {
     $PyArgs += "--amp"

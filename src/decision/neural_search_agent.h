@@ -29,7 +29,7 @@ struct NeuralSearchConfig {
 class NeuralSearchAgent : public IDecisionAgent {
 public:
     NeuralSearchAgent(
-        std::shared_ptr<const OnnxPolicyValueModel> model,
+        std::shared_ptr<const IPolicyValueEvaluator> model,
         const CardIRDatabase* ir_db,
         NeuralSearchConfig cfg = {});
 
@@ -40,6 +40,9 @@ public:
 
     uint64_t SearchCalls() const { return search_calls_; }
     uint64_t LeafEvals() const { return leaf_evals_; }
+    uint64_t PuctSims() const { return total_puct_sims_; }
+    uint64_t InferencesRun() const { return inferences_run_ + fallback_.InferencesRun(); }
+    double TotalInferMs() const { return total_infer_ms_ + fallback_.TotalInferMs(); }
     double TotalSearchMs() const { return total_search_ms_; }
     uint64_t LoopBreaks() const { return loop_breaks_; }
     uint64_t TTHits() const { return tt_hits_; }
@@ -52,7 +55,7 @@ public:
 private:
     static constexpr size_t kMaxLeafTTEntries = 16384;
 
-    std::shared_ptr<const OnnxPolicyValueModel> model_;
+    std::shared_ptr<const IPolicyValueEvaluator> model_;
     const CardIRDatabase* ir_db_ = nullptr;
     TensorEncoder encoder_;
     LoopSuppressor loop_;
@@ -65,6 +68,9 @@ private:
 
     uint64_t search_calls_ = 0;
     uint64_t leaf_evals_ = 0;
+    uint64_t total_puct_sims_ = 0;
+    uint64_t inferences_run_ = 0;
+    double total_infer_ms_ = 0.0;
     double total_search_ms_ = 0.0;
     uint64_t loop_breaks_ = 0;
     uint64_t tt_hits_ = 0;

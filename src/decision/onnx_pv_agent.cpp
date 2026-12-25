@@ -495,7 +495,7 @@ OnnxEvalResult OnnxPolicyValueModel::Evaluate(const TensorObservation& obs) cons
 }
 
 OnnxPolicyValueAgent::OnnxPolicyValueAgent(
-    std::shared_ptr<const OnnxPolicyValueModel> model,
+    std::shared_ptr<const IPolicyValueEvaluator> model,
     const CardIRDatabase* ir_db,
     float temperature,
     uint32_t seed,
