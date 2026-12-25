@@ -721,6 +721,7 @@ def _run_training(
     arch_preset: str = "baseline",
     amp: bool = False,
     onnx_rtol: float = 1e-3,
+    aux_loss_weight: float = 0.15,
     human_shards_dir: str = "",
     human_mix_ratio: float = 0.15,
     human_max_repeats: int = 3,
@@ -746,6 +747,7 @@ def _run_training(
         "--lr", str(lr),
         "--max-samples", str(max_samples),
         "--max-minutes", f"{max(1.0, max_minutes):.2f}",
+        "--aux-loss-weight", f"{aux_loss_weight:g}",
         "--seed", str(seed),
     ]
     if amp:
@@ -817,8 +819,34 @@ def _append_metrics_row(metrics_path: Path, row: dict) -> None:
                     writer.writeheader()
                     for r in merged_rows:
                         writer.writerow({k: r.get(k, "") for k in METRICS_HEADER})
-                os.replace(tmp, metrics_path)
+                replaced = False
+                for _attempt in range(10):
+                    try:
+                        os.replace(tmp, metrics_path)
+                        replaced = True
+                        break
+                    except PermissionError:
+                        time.sleep(0.15)
+                if not replaced:
+                    # Windows fallback when a read-only viewer (e.g. WebUI) holds metrics.csv open
+                    content = tmp.read_text(encoding="utf-8")
+                    with metrics_path.open("r+", encoding="utf-8", newline="") as rf:
+                        rf.seek(0)
+                        rf.write(content)
+                        rf.truncate()
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
                 return
+        for _attempt in range(10):
+            try:
+                with metrics_path.open("a", encoding="utf-8", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=METRICS_HEADER, extrasaction="ignore")
+                    writer.writerow({k: row.get(k, "") for k in METRICS_HEADER})
+                return
+            except PermissionError:
+                time.sleep(0.15)
         with metrics_path.open("a", encoding="utf-8", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=METRICS_HEADER, extrasaction="ignore")
             writer.writerow({k: row.get(k, "") for k in METRICS_HEADER})
@@ -1133,7 +1161,8 @@ def main() -> int:
     parser.add_argument("--promote-threshold", type=float, default=0.55)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--seed-base", type=int, default=20261250)
-    parser.add_argument("--arch-preset", type=str, default="baseline", choices=["baseline", "teacher_4m"])
+    parser.add_argument("--arch-preset", type=str, default="baseline", choices=["baseline", "teacher_4m", "entity_crossattn_v1"])
+    parser.add_argument("--aux-loss-weight", type=float, default=0.15, help="Training-only auxiliary head loss weight (0=off)")
     parser.add_argument("--amp", action="store_true", help="Enable CUDA AMP in trainer")
     parser.add_argument("--pfsp", action="store_true", help="Enable Prioritized Fictitious Self-Play league sampling")
     parser.add_argument("--stress-pool", type=str, default="assets/decks/m8_stress", help="Optional M8 stress deck dir for PFSP")
@@ -1803,6 +1832,7 @@ def main() -> int:
                 seed=args.seed_base + it * 31,
                 arch_preset=args.arch_preset,
                 amp=args.amp,
+                aux_loss_weight=args.aux_loss_weight,
                 human_shards_dir=args.human_shards_dir if live_rl_enabled else "",
                 human_mix_ratio=args.human_mix_ratio,
                 human_max_repeats=args.human_max_repeats,

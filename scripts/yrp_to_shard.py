@@ -46,6 +46,7 @@ from parse_yrp_to_jsonl import (
     parse_yrp_bytes,
 )
 from ygo_tcp_bridge import (
+    LOCATION_DECK,
     LOCATION_EXTRA,
     LOCATION_GRAVE,
     LOCATION_HAND,
@@ -61,8 +62,12 @@ from ygo_tcp_bridge import (
 
 # Exact tensor dimensions matching src/encoder/tensor_encoder.h & scripts/train_pv_smoke.py
 GLOBAL_DIM_V2 = 48
+GLOBAL_DIM_V3 = 64
+GLOBAL_DIM_V4 = 80
 ENTITY_DIM = 48
+ENTITY_DIM_V2 = 49
 ACTION_DIM = 32
+ACTION_DIM_V2 = 36
 HISTORY_DIM = 24
 MAX_ENTITIES = 96
 MAX_HISTORY = 16
@@ -279,8 +284,17 @@ class PythonTensorEncoder:
         state: Dict[str, Any],
         public_history: Sequence[Dict[str, Any]],
         turn_summon_count: int = 0,
+        decision_type: str = "",
+        cancelable: bool = False,
+        min_select: int = 0,
+        max_select: int = 0,
+        hint_msg: int = 0,
+        cand_self_count: int = 0,
+        cand_opp_count: int = 0,
+        cand_deck_gy_count: int = 0,
+        legal_actions: Sequence[Dict[str, Any]] = (),
     ) -> np.ndarray:
-        g = np.zeros((GLOBAL_DIM_V2,), dtype=np.float32)
+        g = np.zeros((GLOBAL_DIM_V4,), dtype=np.float32)
         me = int(state.get("perspective_player", 0)) & 1
         opp = 1 - me
         lp = state.get("lp", [8000, 8000])
@@ -403,12 +417,104 @@ class PythonTensorEncoder:
         lp_sum = float(max(1, lp_me + lp_opp))
         g[47] = _clamp_f((lp_me - lp_opp) / lp_sum, -1.0, 1.0)
 
-        for i in range(GLOBAL_DIM_V2):
+        # 48..63: explicit LIFO chain ownership & public chain-top Card-IR tags (matches tensor_encoder.cpp)
+        chain = list(state.get("current_chain", []) or [])
+        if chain:
+            cn = len(chain)
+            self_links = sum(1 for ch in chain if (int(ch.get("triggering_player", 0)) & 1) == me)
+            opp_links = cn - self_links
+            top = chain[-1]
+            top_is_self = (int(top.get("triggering_player", 0)) & 1) == me
+            g[48] = 1.0
+            g[49] = 1.0 if top_is_self else 0.0
+            g[50] = 0.0 if top_is_self else 1.0
+            g[51] = _clamp_f(self_links / float(cn), 0.0, 1.0)
+            g[52] = _clamp_f(opp_links / float(cn), 0.0, 1.0)
+            if cn >= 2:
+                prev = chain[-2]
+                g[54] = 1.0 if (int(prev.get("triggering_player", 0)) & 1) != me else 0.0
+            top_code = int(top.get("code", 0) or 0)
+            if top_code != 0 and self.ir_db is not None:
+                ir = self.ir_db.find(top_code)
+                if ir is not None:
+                    g[55] = 1.0 if (ir.type & TYPE_MONSTER) else 0.0
+                    g[56] = 1.0 if (ir.type & TYPE_SPELL) else 0.0
+                    g[57] = 1.0 if (ir.type & TYPE_TRAP) else 0.0
+                    g[58] = 1.0 if ir.is_handtrap else 0.0
+                    has_neg = (
+                        ("NEGATE" in ir.categories)
+                        or ("DISABLE" in ir.categories)
+                        or any("NEGATE" in op or "DISABLE" in op for op in ir.op_actions)
+                    )
+                    g[59] = 1.0 if has_neg else 0.0
+                    g[60] = 1.0 if (("DESTROY" in ir.categories) or ("DESTROY" in ir.op_actions)) else 0.0
+                    g[61] = 1.0 if (("SEARCH_DECK" in ir.op_actions) or ("DRAW" in ir.op_actions)) else 0.0
+            tloc = int(top.get("triggering_location", 0) or 0)
+            g[62] = 1.0 if (tloc & (LOCATION_HAND | LOCATION_GRAVE | LOCATION_REMOVED)) else 0.0
+            g[63] = 1.0 if (tloc & (LOCATION_MZONE | LOCATION_SZONE)) else 0.0
+        g[53] = 1.0 if decision_type in ("SelectChain", "chain") else 0.0
+
+        # 64..79: M13 selection intent semantics, constraints & candidate ownership distribution (matches C++)
+        hmsg = int(hint_msg or 0)
+        is_select_decision = decision_type in (
+            "SelectCard", "card",
+            "SelectUnselectCard", "unselect_card",
+            "SelectTribute", "tribute",
+            "SelectSum", "sum",
+            "SelectEffectYN", "effect_yn",
+            "SelectOption", "option",
+            "SelectYesNo", "yes_no",
+            "SortCard", "sort_card",
+            "SelectCounter", "counter",
+        )
+        if is_select_decision or hmsg != 0:
+            g[64] = 1.0 if hmsg in (502, 521) else 0.0
+            g[65] = 1.0 if hmsg in (504, 501) else 0.0
+            g[66] = 1.0 if hmsg == 506 else 0.0
+            g[67] = 1.0 if hmsg in (509, 508, 527) else 0.0
+            g[68] = 1.0 if hmsg == 503 else 0.0
+            g[69] = 1.0 if (hmsg in (500, 531, 519) or decision_type in ("SelectTribute", "tribute")) else 0.0
+            g[70] = 1.0 if hmsg == 573 else 0.0
+            g[71] = 1.0 if hmsg in (505, 507) else 0.0
+            g[72] = 1.0 if (
+                hmsg in (551, 550, 555, 556, 511, 512, 513, 533, 520, 518, 528, 510)
+                or decision_type in ("SelectEffectYN", "effect_yn", "SelectOption", "option")
+            ) else 0.0
+
+            g[73] = _clamp_f(float(min_select) / 5.0, 0.0, 1.0)
+            g[74] = _clamp_f(float(max_select) / 5.0, 0.0, 1.0)
+            g[75] = 1.0 if cancelable else 0.0
+
+            self_c = int(cand_self_count or 0)
+            opp_c = int(cand_opp_count or 0)
+            dg_c = int(cand_deck_gy_count or 0)
+            if self_c == 0 and opp_c == 0 and dg_c == 0:
+                for act in legal_actions:
+                    tc = int(act.get("target_controller", 255))
+                    if tc in (0, 1):
+                        if tc == me:
+                            self_c += 1
+                        else:
+                            opp_c += 1
+                    aloc = int(act.get("location", 0))
+                    if aloc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED):
+                        dg_c += 1
+            g[76] = 1.0 if (self_c > 0 and opp_c == 0) else 0.0
+            g[77] = 1.0 if (opp_c > 0 and self_c == 0) else 0.0
+            g[78] = 1.0 if (self_c > 0 and opp_c > 0) else 0.0
+            g[79] = 1.0 if dg_c > 0 else 0.0
+
+        for i in range(GLOBAL_DIM_V4):
             g[i] = _round4(float(g[i]))
         return g
 
-    def _encode_entity(self, card: Dict[str, Any], me: int) -> np.ndarray:
-        e = np.zeros((ENTITY_DIM,), dtype=np.float32)
+    def _encode_entity(
+        self,
+        card: Dict[str, Any],
+        me: int,
+        used_hopt_codes: Sequence[Sequence[int]] = ((), ()),
+    ) -> np.ndarray:
+        e = np.zeros((ENTITY_DIM_V2,), dtype=np.float32)
         con = int(card.get("controller", 0)) & 1
         is_me = con == me
         e[0] = 1.0 if is_me else 0.0
@@ -491,7 +597,10 @@ class PythonTensorEncoder:
             e[46] = 1.0 if "GY_FLOATER" in ir.bridge_tags else 0.0
 
         e[47] = _clamp_f(int(card.get("sequence", 0)) / 7.0, 0.0, 1.0)
-        for i in range(ENTITY_DIM):
+        # 48: runtime public HOPT flag (card code publicly activated this turn by card's controller)
+        if code != 0 and len(used_hopt_codes) > con and (code & 0x7FFFFFFF) in used_hopt_codes[con]:
+            e[48] = 1.0
+        for i in range(ENTITY_DIM_V2):
             e[i] = _round4(float(e[i]))
         return e
 
@@ -502,7 +611,7 @@ class PythonTensorEncoder:
         cancelable: bool,
         action: Dict[str, Any],
     ) -> np.ndarray:
-        a = np.zeros((ACTION_DIM,), dtype=np.float32)
+        a = np.zeros((ACTION_DIM_V2,), dtype=np.float32)
         dt_idx = _DECISION_TYPE_GROUP.get(decision_type, 6)
         a[dt_idx] = 1.0
 
@@ -532,15 +641,23 @@ class PythonTensorEncoder:
         card_visible = code != 0
         if card_visible:
             me = int(state.get("perspective_player", 0)) & 1
-            for c in state.get("field_cards", []):
-                if (
-                    (int(c.get("controller", 0)) & 1) != me
-                    and bool(c.get("is_masked", False))
-                    and int(c.get("location", 0)) == act_loc
-                    and int(c.get("sequence", 0)) == act_seq
-                ):
-                    card_visible = False
-                    break
+            tc_raw = int(action.get("target_controller", 255))
+            is_own_action = (tc_raw == me) or (
+                tc_raw == 255
+                and cat in ("activate", "chain", "summon", "spsummon", "mset", "sset", "attack", "reposition")
+            )
+            if not is_own_action:
+                for c in state.get("field_cards", []):
+                    con = int(c.get("controller", 0)) & 1
+                    if (
+                        con != me
+                        and bool(c.get("is_masked", False))
+                        and int(c.get("location", 0)) == act_loc
+                        and int(c.get("sequence", 0)) == act_seq
+                        and (tc_raw == 255 or con == tc_raw)
+                    ):
+                        card_visible = False
+                        break
 
         if card_visible and self.ir_db is not None:
             ir = self.ir_db.find(code)
@@ -583,7 +700,19 @@ class PythonTensorEncoder:
         a[30] = loc_norm
         a[31] = 1.0 if cancelable else 0.0
 
-        for i in range(ACTION_DIM):
+        # 32: runtime public HOPT flag (distinct from static a[29] = ir.has_hopt)
+        me = int(state.get("perspective_player", 0)) & 1
+        used_hopt = state.get("used_hopt_codes", [[], []])
+        if card_visible and code != 0 and len(used_hopt) > me and (code & 0x7FFFFFFF) in used_hopt[me]:
+            a[32] = 1.0
+        # 33..35: candidate target ownership & non-field zone flags
+        tc = int(action.get("target_controller", 255))
+        if tc in (0, 1):
+            a[33] = 1.0 if tc == me else 0.0
+            a[34] = 1.0 if tc != me else 0.0
+        a[35] = 1.0 if act_loc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED) else 0.0
+
+        for i in range(ACTION_DIM_V2):
             a[i] = _round4(float(a[i]))
         return a
 
@@ -654,11 +783,35 @@ class PythonTensorEncoder:
         legal_actions: Sequence[Dict[str, Any]],
         public_history: Sequence[Dict[str, Any]],
         turn_summon_count: int = 0,
+        min_select: int = 0,
+        max_select: int = 0,
+        hint_msg: int = 0,
+        cand_self_count: int = 0,
+        cand_opp_count: int = 0,
+        cand_deck_gy_count: int = 0,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         assert_state_fow_safe(state)
-        g = self._encode_global(state, public_history, turn_summon_count=turn_summon_count)
+        g = self._encode_global(
+            state,
+            public_history,
+            turn_summon_count=turn_summon_count,
+            decision_type=decision_type,
+            cancelable=cancelable,
+            min_select=min_select,
+            max_select=max_select,
+            hint_msg=hint_msg,
+            cand_self_count=cand_self_count,
+            cand_opp_count=cand_opp_count,
+            cand_deck_gy_count=cand_deck_gy_count,
+            legal_actions=legal_actions,
+        )
 
         me = int(state.get("perspective_player", 0)) & 1
+        raw_hopt = state.get("used_hopt_codes", [[], []])
+        used_hopt: Tuple[Set[int], Set[int]] = (
+            set(int(c) & 0x7FFFFFFF for c in (raw_hopt[0] if len(raw_hopt) > 0 else ())),
+            set(int(c) & 0x7FFFFFFF for c in (raw_hopt[1] if len(raw_hopt) > 1 else ())),
+        )
         cards = state.get("field_cards", [])
         ent_rows: List[np.ndarray] = []
 
@@ -667,7 +820,7 @@ class PythonTensorEncoder:
                 if len(ent_rows) >= MAX_ENTITIES:
                     return
                 if pred(c):
-                    ent_rows.append(self._encode_entity(c, me))
+                    ent_rows.append(self._encode_entity(c, me, used_hopt))
 
         _push_matching(lambda c: int(c.get("location", 0)) == LOCATION_MZONE)
         _push_matching(lambda c: int(c.get("location", 0)) == LOCATION_SZONE)
@@ -680,9 +833,9 @@ class PythonTensorEncoder:
         )
         _push_matching(lambda c: int(c.get("location", 0)) == LOCATION_EXTRA and (int(c.get("controller", 0)) & 1) == me)
 
-        e = np.stack(ent_rows, axis=0).astype(np.float32) if ent_rows else np.zeros((0, ENTITY_DIM), dtype=np.float32)
+        e = np.stack(ent_rows, axis=0).astype(np.float32) if ent_rows else np.zeros((0, ENTITY_DIM_V2), dtype=np.float32)
         act_rows = [self._encode_action(state, decision_type, cancelable, act) for act in legal_actions]
-        a = np.stack(act_rows, axis=0).astype(np.float32) if act_rows else np.zeros((0, ACTION_DIM), dtype=np.float32)
+        a = np.stack(act_rows, axis=0).astype(np.float32) if act_rows else np.zeros((0, ACTION_DIM_V2), dtype=np.float32)
 
         hist_tail = public_history[-MAX_HISTORY:] if public_history else []
         hist_rows = [self._encode_history_event(state, ev) for ev in hist_tail]
@@ -829,6 +982,12 @@ def extract_from_yrp3d_bytes(
             legal_actions=legal_actions,
             public_history=board.public_history,
             turn_summon_count=turn_summon_count,
+            min_select=int(dec.get("min_select", 0) or 0),
+            max_select=int(dec.get("max_select", 0) or 0),
+            hint_msg=int(dec.get("hint_msg", 0) or 0),
+            cand_self_count=int(dec.get("cand_self_count", 0) or 0),
+            cand_opp_count=int(dec.get("cand_opp_count", 0) or 0),
+            cand_deck_gy_count=int(dec.get("cand_deck_gy_count", 0) or 0),
         )
         raw_samples.append(
             {
@@ -1405,13 +1564,37 @@ def extract_from_yrp_via_harness(
 
 def _normalize_global_48(raw_g: Any) -> np.ndarray:
     g = np.asarray(raw_g, dtype=np.float32)
-    if g.shape == (GLOBAL_DIM_V2,):
+    if g.shape == (GLOBAL_DIM_V4,):
         return g
-    if g.shape == (32,):
-        out = np.zeros((GLOBAL_DIM_V2,), dtype=np.float32)
-        out[:32] = g
+    if g.shape in ((32,), (GLOBAL_DIM_V2,), (GLOBAL_DIM_V3,)):
+        out = np.zeros((GLOBAL_DIM_V4,), dtype=np.float32)
+        out[: g.shape[0]] = g
         return out
     raise ValueError(f"Unsupported global feature shape: {g.shape}")
+
+
+def _normalize_entities(raw_e: Any) -> np.ndarray:
+    if raw_e is None or len(raw_e) == 0:
+        return np.zeros((0, ENTITY_DIM_V2), dtype=np.float32)
+    e = np.asarray(raw_e, dtype=np.float32)
+    if e.ndim == 2 and e.shape[1] == ENTITY_DIM_V2:
+        return e
+    if e.ndim == 2 and e.shape[1] == ENTITY_DIM:
+        out = np.zeros((e.shape[0], ENTITY_DIM_V2), dtype=np.float32)
+        out[:, :ENTITY_DIM] = e
+        return out
+    raise ValueError(f"Unsupported entities feature shape: {e.shape}")
+
+
+def _normalize_actions(raw_a: Any) -> np.ndarray:
+    a = np.asarray(raw_a, dtype=np.float32)
+    if a.ndim == 2 and a.shape[1] == ACTION_DIM_V2:
+        return a
+    if a.ndim == 2 and a.shape[1] == ACTION_DIM:
+        out = np.zeros((a.shape[0], ACTION_DIM_V2), dtype=np.float32)
+        out[:, :ACTION_DIM] = a
+        return out
+    raise ValueError(f"Unsupported actions feature shape: {a.shape}")
 
 
 def _normalize_history_24(raw_h: Any) -> np.ndarray:
@@ -1452,21 +1635,20 @@ def extract_from_tensor_jsonl(
             if winner_only and z <= 0.0:
                 continue
             g = _normalize_global_48(row["global"])
-            raw_e = row.get("entities", [])
-            e = (
-                np.asarray(raw_e, dtype=np.float32)
-                if len(raw_e) > 0
-                else np.zeros((0, ENTITY_DIM), dtype=np.float32)
-            )
-            a = np.asarray(row["actions"], dtype=np.float32)
+            try:
+                e = _normalize_entities(row.get("entities", []))
+                a = _normalize_actions(row["actions"])
+            except ValueError:
+                skipped_nonfinite += 1
+                continue
             h = _normalize_history_24(row.get("history"))
             aidx = int(row["action_idx"])
             if (
                 a.ndim != 2
                 or a.shape[0] <= 0
-                or a.shape[1] != ACTION_DIM
+                or a.shape[1] != ACTION_DIM_V2
                 or e.ndim != 2
-                or (e.shape[0] > 0 and e.shape[1] != ENTITY_DIM)
+                or (e.shape[0] > 0 and e.shape[1] != ENTITY_DIM_V2)
                 or aidx < 0
                 or aidx >= a.shape[0]
             ):
@@ -1482,17 +1664,22 @@ def extract_from_tensor_jsonl(
                 skipped_nonfinite += 1
                 continue
             mid = override_match_id if override_match_id is not None else int(row.get("match_id", 1))
-            samples.append(
-                {
-                    "match_id": mid & 0xFFFFFFFFFFFFFFFF,
-                    "global": g,
-                    "entities": e,
-                    "actions": a,
-                    "history": h,
-                    "action_idx": aidx,
-                    "z": float(z),
-                }
-            )
+            sample_item: Dict[str, Any] = {
+                "match_id": mid & 0xFFFFFFFFFFFFFFFF,
+                "global": g,
+                "entities": e,
+                "actions": a,
+                "history": h,
+                "action_idx": aidx,
+                "z": float(z),
+            }
+            if "aux_opp_handtrap" in row:
+                sample_item["aux_opp_handtrap"] = float(row.get("aux_opp_handtrap", 0.0))
+                sample_item["aux_opp_ht_valid"] = float(row.get("aux_opp_ht_valid", 1.0))
+            if "aux_resource_delta" in row:
+                sample_item["aux_resource_delta"] = float(row.get("aux_resource_delta", 0.0))
+                sample_item["aux_res_valid"] = float(row.get("aux_res_valid", 1.0))
+            samples.append(sample_item)
 
     diag = {
         "source": str(jsonl_path),
@@ -1521,21 +1708,25 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
     aidx_list: List[int] = []
     z_list: List[float] = []
     mid_list: List[int] = []
+    aux_ht_list: List[float] = []
+    aux_ht_v_list: List[float] = []
+    aux_rd_list: List[float] = []
+    aux_rd_v_list: List[float] = []
 
     for s in samples:
-        g = np.asarray(s["global"], dtype=np.float32)
-        e = np.asarray(s["entities"], dtype=np.float32)
-        a = np.asarray(s["actions"], dtype=np.float32)
+        g = _normalize_global_48(s["global"])
+        e = _normalize_entities(s["entities"])
+        a = _normalize_actions(s["actions"])
         h = np.asarray(s["history"], dtype=np.float32)
         aidx = int(s["action_idx"])
         z = float(s["z"])
         mid = int(s["match_id"]) & 0xFFFFFFFFFFFFFFFF
 
-        if g.shape != (GLOBAL_DIM_V2,):
+        if g.shape != (GLOBAL_DIM_V4,):
             raise ValueError(f"Invalid global shape: {g.shape}")
-        if e.ndim != 2 or e.shape[1] != ENTITY_DIM:
+        if e.ndim != 2 or e.shape[1] != ENTITY_DIM_V2:
             raise ValueError(f"Invalid entities shape: {e.shape}")
-        if a.ndim != 2 or a.shape[0] <= 0 or a.shape[1] != ACTION_DIM:
+        if a.ndim != 2 or a.shape[0] <= 0 or a.shape[1] != ACTION_DIM_V2:
             raise ValueError(f"Invalid actions shape: {a.shape}")
         if h.ndim != 2 or h.shape[1] != HISTORY_DIM:
             raise ValueError(f"Invalid history shape: {h.shape}")
@@ -1563,12 +1754,16 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
         aidx_list.append(aidx)
         z_list.append(z)
         mid_list.append(mid)
+        aux_ht_list.append(float(s.get("aux_opp_handtrap", 0.0)))
+        aux_ht_v_list.append(float(s.get("aux_opp_ht_valid", 0.0)) if "aux_opp_handtrap" in s else 0.0)
+        aux_rd_list.append(float(s.get("aux_resource_delta", 0.0)))
+        aux_rd_v_list.append(float(s.get("aux_res_valid", 0.0)) if "aux_resource_delta" in s else 0.0)
 
     csr: Dict[str, np.ndarray] = {
         "globals": np.stack(g_list, axis=0).astype(np.float32),
         "entities": np.concatenate(e_list, axis=0).astype(np.float32)
         if e_offsets[-1] > 0
-        else np.zeros((0, ENTITY_DIM), dtype=np.float32),
+        else np.zeros((0, ENTITY_DIM_V2), dtype=np.float32),
         "entity_offsets": np.asarray(e_offsets, dtype=np.int64),
         "actions": np.concatenate(a_list, axis=0).astype(np.float32),
         "action_offsets": np.asarray(a_offsets, dtype=np.int64),
@@ -1579,6 +1774,10 @@ def pack_samples_to_csr_npz(samples: Sequence[Dict[str, Any]], out_npz: Path) ->
         "action_idx": np.asarray(aidx_list, dtype=np.int64),
         "z": np.asarray(z_list, dtype=np.float32),
         "match_id": np.asarray(mid_list, dtype=np.uint64),
+        "aux_opp_handtrap": np.asarray(aux_ht_list, dtype=np.float32),
+        "aux_opp_ht_valid": np.asarray(aux_ht_v_list, dtype=np.float32),
+        "aux_resource_delta": np.asarray(aux_rd_list, dtype=np.float32),
+        "aux_res_valid": np.asarray(aux_rd_v_list, dtype=np.float32),
     }
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -2063,9 +2262,9 @@ def verify_csr_with_trainer_loader(shard_path: Path) -> Dict[str, Any]:
     assert len(ds) == n
     batch_items = [ds[i] for i in range(min(n, 8))]
     batch = collate_batch(batch_items)
-    assert tuple(batch["global"].shape) == (len(batch_items), GLOBAL_DIM_V2)
-    assert int(batch["entities"].shape[2]) == ENTITY_DIM
-    assert int(batch["actions"].shape[2]) == ACTION_DIM
+    assert tuple(batch["global"].shape) == (len(batch_items), GLOBAL_DIM_V4)
+    assert int(batch["entities"].shape[2]) == ENTITY_DIM_V2
+    assert int(batch["actions"].shape[2]) == ACTION_DIM_V2
     assert int(batch["history"].shape[2]) == HISTORY_DIM
     assert tuple(batch["target_action"].shape) == (len(batch_items),)
     assert tuple(batch["target_z"].shape) == (len(batch_items),)

@@ -41,6 +41,9 @@ struct FullDuelState {
 
     std::vector<ChainLinkState> current_chain;
     std::vector<std::string> active_locks;
+    // Per-player publicly activated card codes during the current turn (cleared on MSG_NEW_TURN).
+    // Strictly FoW-safe: populated only from public MSG_CHAINING / public effect activations.
+    std::vector<uint32_t> used_hopt_codes[2];
 };
 
 FullDuelState ExportFullState(intptr_t pduel, uint8_t perspective_player);

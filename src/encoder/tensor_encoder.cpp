@@ -119,6 +119,13 @@ nlohmann::json ArrayToJson(const std::array<float, N>& arr) {
     return j;
 }
 
+bool ContainsCode(const std::vector<uint32_t>& codes, uint32_t code) {
+    if (code == 0) {
+        return false;
+    }
+    return std::find(codes.begin(), codes.end(), code) != codes.end();
+}
+
 } // namespace
 
 nlohmann::json TensorObservation::ToJson() const {
@@ -297,6 +304,102 @@ std::array<float, kGlobalFeatDim> TensorEncoder::EncodeGlobal(
     const float lp_sum = static_cast<float>(std::max<int32_t>(1, st.lp[me] + st.lp[opp]));
     g[47] = ClampF(static_cast<float>(st.lp[me] - st.lp[opp]) / lp_sum, -1.0f, 1.0f);
 
+    // 48..63: explicit LIFO chain ownership & public chain-top Card-IR tags (FoW safe: chain links are revealed)
+    if (!st.current_chain.empty()) {
+        const size_t cn = st.current_chain.size();
+        uint32_t self_links = 0;
+        uint32_t opp_links = 0;
+        for (const auto& ch : st.current_chain) {
+            if ((ch.triggering_player & 1U) == me) {
+                ++self_links;
+            } else {
+                ++opp_links;
+            }
+        }
+        const auto& top = st.current_chain.back();
+        const bool top_is_self = ((top.triggering_player & 1U) == me);
+        g[48] = 1.0f;
+        g[49] = top_is_self ? 1.0f : 0.0f;
+        g[50] = top_is_self ? 0.0f : 1.0f;
+        g[51] = ClampF(static_cast<float>(self_links) / static_cast<float>(cn), 0.0f, 1.0f);
+        g[52] = ClampF(static_cast<float>(opp_links) / static_cast<float>(cn), 0.0f, 1.0f);
+        if (cn >= 2) {
+            const auto& prev = st.current_chain[cn - 2];
+            g[54] = ((prev.triggering_player & 1U) != me) ? 1.0f : 0.0f;
+        }
+        if (top.code != 0 && ir_db_) {
+            if (const CardIR* ir = ir_db_->Find(top.code)) {
+                g[55] = (ir->type & TYPE_MONSTER) ? 1.0f : 0.0f;
+                g[56] = (ir->type & TYPE_SPELL) ? 1.0f : 0.0f;
+                g[57] = (ir->type & TYPE_TRAP) ? 1.0f : 0.0f;
+                g[58] = ir->is_handtrap ? 1.0f : 0.0f;
+                g[59] = (ir->HasCategory("NEGATE") || ir->HasCategory("DISABLE") || HasAnyNegateOp(*ir)) ? 1.0f : 0.0f;
+                g[60] = (ir->HasCategory("DESTROY") || ir->HasOpAction("DESTROY")) ? 1.0f : 0.0f;
+                g[61] = (ir->HasOpAction("SEARCH_DECK") || ir->HasOpAction("DRAW")) ? 1.0f : 0.0f;
+            }
+        }
+        const uint16_t tloc = top.triggering_location;
+        g[62] = (tloc & (LOCATION_HAND | LOCATION_GRAVE | LOCATION_REMOVED)) ? 1.0f : 0.0f;
+        g[63] = (tloc & (LOCATION_MZONE | LOCATION_SZONE)) ? 1.0f : 0.0f;
+    }
+    g[53] = (ctx.type == DecisionType::SelectChain) ? 1.0f : 0.0f;
+
+    // 64..79: M13 selection intent semantics, constraints & candidate ownership distribution (FoW-safe)
+    const uint32_t hmsg = ctx.hint_msg;
+    const bool is_select_decision =
+        (ctx.type == DecisionType::SelectCard ||
+         ctx.type == DecisionType::SelectUnselectCard ||
+         ctx.type == DecisionType::SelectTribute ||
+         ctx.type == DecisionType::SelectSum ||
+         ctx.type == DecisionType::SelectEffectYN ||
+         ctx.type == DecisionType::SelectOption ||
+         ctx.type == DecisionType::SelectYesNo ||
+         ctx.type == DecisionType::SortCard ||
+         ctx.type == DecisionType::SelectCounter);
+    if (is_select_decision || hmsg != 0) {
+        // 64..72: core HINTMSG_* semantic categories (ygopro-scripts constant.lua 500..575)
+        g[64] = (hmsg == 502 || hmsg == 521) ? 1.0f : 0.0f;                               // DESTROY / DESREPLACE
+        g[65] = (hmsg == 504 || hmsg == 501) ? 1.0f : 0.0f;                               // TOGRAVE / DISCARD
+        g[66] = (hmsg == 506) ? 1.0f : 0.0f;                                              // ATOHAND
+        g[67] = (hmsg == 509 || hmsg == 508 || hmsg == 527) ? 1.0f : 0.0f;                // SPSUMMON / SUMMON / TOFIELD
+        g[68] = (hmsg == 503) ? 1.0f : 0.0f;                                              // REMOVE (banish)
+        g[69] = (hmsg == 500 || hmsg == 531 || hmsg == 519 ||
+                 ctx.type == DecisionType::SelectTribute) ? 1.0f : 0.0f;                  // RELEASE / TRIBUTE / REMOVEXYZ
+        g[70] = (hmsg == 573) ? 1.0f : 0.0f;                                              // DISABLE / NEGATE
+        g[71] = (hmsg == 505 || hmsg == 507) ? 1.0f : 0.0f;                               // RTOHAND / TODECK
+        g[72] = (hmsg == 551 || hmsg == 550 || hmsg == 555 || hmsg == 556 ||
+                 hmsg == 511 || hmsg == 512 || hmsg == 513 || hmsg == 533 ||
+                 hmsg == 520 || hmsg == 518 || hmsg == 528 || hmsg == 510 ||
+                 ctx.type == DecisionType::SelectEffectYN ||
+                 ctx.type == DecisionType::SelectOption) ? 1.0f : 0.0f;                   // TARGET / EFFECT / OPTION / MATERIAL
+
+        // 73..75: selection constraints
+        g[73] = ClampF(static_cast<float>(ctx.min_select) / 5.0f, 0.0f, 1.0f);
+        g[74] = ClampF(static_cast<float>(ctx.max_select) / 5.0f, 0.0f, 1.0f);
+        g[75] = ctx.cancelable ? 1.0f : 0.0f;
+
+        // 76..79: candidate ownership & zone distribution (pure self / pure opp / mixed / deck+gy+extra+removed)
+        uint32_t self_c = ctx.cand_self_count;
+        uint32_t opp_c = ctx.cand_opp_count;
+        uint32_t dg_c = ctx.cand_deck_gy_count;
+        if (self_c == 0 && opp_c == 0 && dg_c == 0) {
+            for (const auto& act : ctx.legal_actions) {
+                if (act.target_controller <= 1) {
+                    if (act.target_controller == me) ++self_c;
+                    else ++opp_c;
+                }
+                if (act.location == LOCATION_DECK || act.location == LOCATION_GRAVE ||
+                    act.location == LOCATION_EXTRA || act.location == LOCATION_REMOVED) {
+                    ++dg_c;
+                }
+            }
+        }
+        g[76] = (self_c > 0 && opp_c == 0) ? 1.0f : 0.0f;
+        g[77] = (opp_c > 0 && self_c == 0) ? 1.0f : 0.0f;
+        g[78] = (self_c > 0 && opp_c > 0) ? 1.0f : 0.0f;
+        g[79] = (dg_c > 0) ? 1.0f : 0.0f;
+    }
+
     for (float& v : g) {
         v = Sanitize(v);
     }
@@ -305,7 +408,8 @@ std::array<float, kGlobalFeatDim> TensorEncoder::EncodeGlobal(
 
 std::array<float, kEntityFeatDim> TensorEncoder::EncodeEntity(
     const CardInstanceState& card,
-    uint8_t perspective_player) const {
+    uint8_t perspective_player,
+    const std::vector<uint32_t> (&used_hopt_codes)[2]) const {
     std::array<float, kEntityFeatDim> e{};
     const bool is_me = (card.controller == perspective_player);
     e[0] = is_me ? 1.0f : 0.0f;
@@ -379,6 +483,9 @@ std::array<float, kEntityFeatDim> TensorEncoder::EncodeEntity(
     }
 
     e[47] = ClampF(static_cast<float>(card.sequence) / 7.0f, 0.0f, 1.0f);
+    // 48: runtime public HOPT flag (card code publicly activated this turn by card's controller)
+    const uint8_t ctrl = (card.controller <= 1) ? card.controller : 0;
+    e[48] = ContainsCode(used_hopt_codes[ctrl], card.code) ? 1.0f : 0.0f;
     for (float& v : e) {
         v = Sanitize(v);
     }
@@ -411,13 +518,23 @@ std::array<float, kActionFeatDim> TensorEncoder::EncodeAction(
     // 16..29: visible associated Card-IR v2 summary
     bool card_visible = (action.card_code != 0);
     if (card_visible) {
-        // Guard against leaking hidden opponent card code if ever present in an action
-        const uint8_t me = ctx.state.perspective_player;
-        for (const auto& c : ctx.state.field_cards) {
-            if (c.controller != me && c.is_masked &&
-                c.location == action.location && c.sequence == action.sequence) {
-                card_visible = false;
-                break;
+        // Guard against leaking hidden opponent card code if ever present in an action.
+        // Only match masked opponent cards when the action targets that opponent slot
+        // (never falsely mask the perspective player's own hand/field cards sharing loc/seq).
+        const uint8_t me = (ctx.state.perspective_player <= 1) ? ctx.state.perspective_player : 0;
+        const bool is_own_action = (action.target_controller == me) ||
+                                   (action.target_controller == 0xFF &&
+                                    (cat == "activate" || cat == "chain" || cat == "summon" ||
+                                     cat == "spsummon" || cat == "mset" || cat == "sset" ||
+                                     cat == "attack" || cat == "reposition"));
+        if (!is_own_action) {
+            for (const auto& c : ctx.state.field_cards) {
+                if (c.controller != me && c.is_masked &&
+                    c.location == action.location && c.sequence == action.sequence &&
+                    (action.target_controller == 0xFF || c.controller == action.target_controller)) {
+                    card_visible = false;
+                    break;
+                }
             }
         }
     }
@@ -454,6 +571,17 @@ std::array<float, kActionFeatDim> TensorEncoder::EncodeAction(
     }
     a[30] = loc_norm;
     a[31] = ctx.cancelable ? 1.0f : 0.0f;
+
+    // 32: runtime public HOPT flag (distinct from static a[29] = ir->has_hopt)
+    const uint8_t me = (ctx.state.perspective_player <= 1) ? ctx.state.perspective_player : 0;
+    a[32] = (card_visible && ContainsCode(ctx.state.used_hopt_codes[me], action.card_code)) ? 1.0f : 0.0f;
+    // 33..35: candidate target ownership & non-field zone flags (FoW-safe public location metadata)
+    if (action.target_controller <= 1) {
+        a[33] = (action.target_controller == me) ? 1.0f : 0.0f;
+        a[34] = (action.target_controller != me) ? 1.0f : 0.0f;
+    }
+    a[35] = (action.location == LOCATION_DECK || action.location == LOCATION_GRAVE ||
+             action.location == LOCATION_EXTRA || action.location == LOCATION_REMOVED) ? 1.0f : 0.0f;
 
     for (float& v : a) {
         v = Sanitize(v);
@@ -538,7 +666,7 @@ TensorObservation TensorEncoder::Encode(
                 return;
             }
             if (pred(c)) {
-                obs.entity_feats.push_back(EncodeEntity(c, me));
+                obs.entity_feats.push_back(EncodeEntity(c, me, ctx.state.used_hopt_codes));
             }
         }
     };

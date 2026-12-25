@@ -23,6 +23,7 @@ param(
     [string]$InitPt = "data/selfplay/m95_teacher_4m/models/champion.pt",
     [string]$InitOnnx = "data/selfplay/m95_teacher_4m/models/champion.onnx",
     [string]$ArchPreset = "teacher_4m",
+    [double]$AuxLossWeight = 0.15,
     [string]$CollectAgent = "neural_search",
     [int]$SearchBudget = 8,
     [double]$SearchMaxMs = 40.0,
@@ -42,6 +43,8 @@ param(
     [double]$L1HumanDeckRatio = 0.20,
     [int]$L2MaxReplaysPerGame = 2,
     [double]$L2Temp = 0.45,
+    [double]$GateMinGoingSecondWr = 0.30,
+    [double]$GateMinHoldoutWr = 0.32,
     [switch]$Continuous,
     [int]$RestartBackoffSec = 30,
     [switch]$DryRun
@@ -262,6 +265,7 @@ $PyArgs = @(
     "--promote-threshold", "$PromoteThreshold",
     "--gamma", "0.995",
     "--arch-preset", $ArchPreset,
+    "--aux-loss-weight", "$AuxLossWeight",
     "--collect-agent", $CollectAgent,
     "--search-budget", "$SearchBudget",
     "--search-max-ms", "$SearchMaxMs"
@@ -290,9 +294,11 @@ if ($LiveLoop) {
         "--human-awr-beta", "$HumanAwrBeta",
         "--l1-human-deck-ratio", "$L1HumanDeckRatio",
         "--l2-max-replays-per-game", "$L2MaxReplaysPerGame",
-        "--l2-temp", "$L2Temp"
+        "--l2-temp", "$L2Temp",
+        "--gate-min-going-second-wr", "$GateMinGoingSecondWr",
+        "--gate-min-holdout-wr", "$GateMinHoldoutWr"
     )
-    Write-Host "LiveRL   : ON (workers=$Workers, batch=$BatchSize, human_dir=$LiveHumanDir)" -ForegroundColor Cyan
+    Write-Host "LiveRL   : ON (workers=$Workers, batch=$BatchSize, gates=g2>=$GateMinGoingSecondWr/ho>=$GateMinHoldoutWr, human_dir=$LiveHumanDir)" -ForegroundColor Cyan
 }
 if ($AutoResume) {
     $PyArgs += "--resume"

@@ -549,6 +549,30 @@ DuelResult DriveDuelLoop(
     uint32_t turn_summon_count = 0;
     uint16_t cur_phase = 0;
     uint8_t cur_chain_depth = 0;
+    uint32_t pending_select_hint[2] = {0, 0};
+    std::vector<uint32_t> used_hopt_codes[2];
+    auto record_used_hopt = [&](uint8_t ctrl, uint32_t code) {
+        const uint8_t p = static_cast<uint8_t>(ctrl & 1U);
+        const uint32_t clean = code & 0x7FFFFFFFU;
+        if (clean == 0) {
+            return;
+        }
+        auto& vec = used_hopt_codes[p];
+        if (std::find(vec.begin(), vec.end(), clean) == vec.end()) {
+            vec.push_back(clean);
+        }
+    };
+    auto is_select_intent_type = [](DecisionType t) -> bool {
+        return t == DecisionType::SelectCard ||
+               t == DecisionType::SelectUnselectCard ||
+               t == DecisionType::SelectTribute ||
+               t == DecisionType::SelectSum ||
+               t == DecisionType::SelectEffectYN ||
+               t == DecisionType::SelectOption ||
+               t == DecisionType::SelectYesNo ||
+               t == DecisionType::SortCard ||
+               t == DecisionType::SelectCounter;
+    };
     std::vector<uint8_t> chain_actors;
     std::vector<PublicHistoryEvent> public_history;
     public_history.reserve(64);
@@ -597,6 +621,15 @@ DuelResult DriveDuelLoop(
                     const RecordedAction& rec = (*replay_prefix)[replay_idx++];
                     if (replay_cb && *replay_cb) {
                         ctx.state = ExportFullState(pduel, ctx.player);
+                        ctx.state.used_hopt_codes[0] = used_hopt_codes[0];
+                        ctx.state.used_hopt_codes[1] = used_hopt_codes[1];
+                        if (is_select_intent_type(ctx.type)) {
+                            const uint8_t sp = static_cast<uint8_t>(ctx.player & 1U);
+                            if (ctx.hint_msg == 0 && pending_select_hint[sp] != 0) {
+                                ctx.hint_msg = pending_select_hint[sp];
+                            }
+                            pending_select_hint[sp] = 0;
+                        }
                         ctx.turn_summon_count = turn_summon_count;
                         ctx.public_history = &public_history;
                         if (!cfg.fast_rollout_mode) {
@@ -640,6 +673,15 @@ DuelResult DriveDuelLoop(
                 }
 
                 ctx.state = ExportFullState(pduel, ctx.player);
+                ctx.state.used_hopt_codes[0] = used_hopt_codes[0];
+                ctx.state.used_hopt_codes[1] = used_hopt_codes[1];
+                if (is_select_intent_type(ctx.type)) {
+                    const uint8_t sp = static_cast<uint8_t>(ctx.player & 1U);
+                    if (ctx.hint_msg == 0 && pending_select_hint[sp] != 0) {
+                        ctx.hint_msg = pending_select_hint[sp];
+                    }
+                    pending_select_hint[sp] = 0;
+                }
                 ctx.turn_summon_count = turn_summon_count;
                 ctx.public_history = &public_history;
                 if (!cfg.fast_rollout_mode) {
@@ -797,9 +839,15 @@ DuelResult DriveDuelLoop(
                 ended = true;
                 break;
             }
-            case MSG_HINT:
-                r.Skip(6);
+            case MSG_HINT: {
+                const uint8_t htype = r.ReadU8();
+                const uint8_t hp = static_cast<uint8_t>(r.ReadU8() & 1U);
+                const uint32_t hdata = r.ReadU32();
+                if (htype == HINT_SELECTMSG) {
+                    pending_select_hint[hp] = hdata;
+                }
                 break;
+            }
             case MSG_CARD_HINT:
                 r.Skip(9);
                 break;
@@ -811,6 +859,10 @@ DuelResult DriveDuelLoop(
                 ++result.turns;
                 turn_summon_count = 0;
                 last_was_summon = false;
+                used_hopt_codes[0].clear();
+                used_hopt_codes[1].clear();
+                pending_select_hint[0] = 0;
+                pending_select_hint[1] = 0;
                 break;
             case MSG_NEW_PHASE:
                 cur_phase = r.ReadU16();
@@ -911,6 +963,7 @@ DuelResult DriveDuelLoop(
                 const uint8_t chain_count = r.ReadU8();
                 cur_chain_depth = chain_count;
                 chain_actors.push_back(ctrl);
+                record_used_hopt(ctrl, code);
                 push_history(ctrl, 0, code, chain_count);
                 break;
             }
@@ -1096,6 +1149,7 @@ DuelResult DriveDuelLoop(
                 const uint32_t code = r.ReadU32();
                 SkipInfoLoc(r);
                 const uint32_t desc = r.ReadU32();
+                ctx.select_desc = desc;
                 ctx.legal_actions = {
                     {0, "yes", code, desc, 0, 0, 1, {}, false},
                     {1, "no", code, desc, 0, 0, 0, {}, false}
@@ -1124,6 +1178,9 @@ DuelResult DriveDuelLoop(
                 const uint8_t count = r.ReadU8();
                 for (uint8_t i = 0; i < count; ++i) {
                     const uint32_t desc = r.ReadU32();
+                    if (i == 0) {
+                        ctx.select_desc = desc;
+                    }
                     ctx.legal_actions.push_back({i, "option", 0, desc, 0, 0, i, {}, false});
                 }
                 submit_decision(ctx, "count=" + std::to_string(count));
@@ -1139,29 +1196,50 @@ DuelResult DriveDuelLoop(
                 ctx.max_select = r.ReadU8();
                 const uint8_t count = r.ReadU8();
                 std::vector<uint32_t> codes;
+                std::vector<uint8_t> cons, locs, seqs;
                 codes.reserve(count);
+                cons.reserve(count);
+                locs.reserve(count);
+                seqs.reserve(count);
+                uint32_t self_c = 0, opp_c = 0, dg_c = 0;
                 for (uint8_t i = 0; i < count; ++i) {
-                    codes.push_back(r.ReadU32());
-                    r.ReadU32();
+                    const uint32_t raw_code = r.ReadU32();
+                    const uint8_t con = static_cast<uint8_t>(r.ReadU8() & 1U);
+                    const uint8_t loc = r.ReadU8();
+                    const uint8_t seq = r.ReadU8();
+                    const uint8_t pos = r.ReadU8();
+                    const bool hidden = (con != (ctx.player & 1U)) &&
+                                        (loc == LOCATION_HAND || loc == LOCATION_DECK ||
+                                         loc == LOCATION_EXTRA || (pos & POS_FACEDOWN) != 0);
+                    codes.push_back(hidden ? 0U : (raw_code & 0x7FFFFFFFU));
+                    cons.push_back(con);
+                    locs.push_back(loc);
+                    seqs.push_back(seq);
+                    if (con == (ctx.player & 1U)) ++self_c; else ++opp_c;
+                    if (loc == LOCATION_DECK || loc == LOCATION_GRAVE ||
+                        loc == LOCATION_EXTRA || loc == LOCATION_REMOVED) ++dg_c;
                 }
+                ctx.cand_self_count = static_cast<uint8_t>(std::min<uint32_t>(255U, self_c));
+                ctx.cand_opp_count = static_cast<uint8_t>(std::min<uint32_t>(255U, opp_c));
+                ctx.cand_deck_gy_count = static_cast<uint8_t>(std::min<uint32_t>(255U, dg_c));
                 const uint32_t effective_min = std::min<uint32_t>(std::max<uint32_t>(1, ctx.min_select), count);
                 if (count == 0) {
-                    ctx.legal_actions.push_back({0, "cancel", 0, 0, 0, 0, -1, {}, false});
+                    ctx.legal_actions.push_back({0, "cancel", 0, 0, 0, 0, -1, {}, false, 0xFF});
                 } else if (effective_min == 1) {
                     for (uint8_t i = 0; i < count; ++i) {
                         std::vector<uint8_t> resp = {1, i};
-                        ctx.legal_actions.push_back({i, "select_card", codes[i], 0, 0, i, 0, std::move(resp), true});
+                        ctx.legal_actions.push_back({i, "select_card", codes[i], 0, locs[i], seqs[i], 0, std::move(resp), true, cons[i]});
                     }
                 } else {
                     const uint8_t pick = static_cast<uint8_t>(effective_min);
                     std::vector<uint8_t> resp;
                     resp.push_back(pick);
                     for (uint8_t i = 0; i < pick; ++i) resp.push_back(i);
-                    ctx.legal_actions.push_back({0, "select_cards", codes[0], 0, 0, 0, 0, std::move(resp), true});
+                    ctx.legal_actions.push_back({0, "select_cards", codes[0], 0, locs[0], seqs[0], 0, std::move(resp), true, cons[0]});
                 }
                 if (ctx.cancelable && count > 0) {
                     ctx.legal_actions.push_back({static_cast<uint32_t>(ctx.legal_actions.size()),
-                                                 "cancel", 0, 0, 0, 0, -1, {}, false});
+                                                 "cancel", 0, 0, 0, 0, -1, {}, false, 0xFF});
                 }
                 submit_decision(ctx, "min=" + std::to_string(ctx.min_select) +
                                          " max=" + std::to_string(ctx.max_select) +
@@ -1177,14 +1255,28 @@ DuelResult DriveDuelLoop(
                 ctx.min_select = r.ReadU8();
                 ctx.max_select = r.ReadU8();
                 const uint8_t count = r.ReadU8();
-                std::vector<uint8_t> weights;
+                std::vector<uint8_t> weights, cons, locs, seqs;
                 std::vector<uint32_t> codes;
+                uint32_t self_c = 0, opp_c = 0, dg_c = 0;
                 for (uint8_t i = 0; i < count; ++i) {
-                    codes.push_back(r.ReadU32());
-                    r.Skip(3);
+                    const uint32_t raw_code = r.ReadU32();
+                    const uint8_t con = static_cast<uint8_t>(r.ReadU8() & 1U);
+                    const uint8_t loc = r.ReadU8();
+                    const uint8_t seq = r.ReadU8();
                     const uint8_t rp = r.ReadU8();
+                    const bool hidden = (con != (ctx.player & 1U)) && (loc == LOCATION_HAND);
+                    codes.push_back(hidden ? 0U : (raw_code & 0x7FFFFFFFU));
+                    cons.push_back(con);
+                    locs.push_back(loc);
+                    seqs.push_back(seq);
                     weights.push_back(static_cast<uint8_t>(std::max<uint8_t>(1, rp & 0xffU)));
+                    if (con == (ctx.player & 1U)) ++self_c; else ++opp_c;
+                    if (loc == LOCATION_DECK || loc == LOCATION_GRAVE ||
+                        loc == LOCATION_EXTRA || loc == LOCATION_REMOVED) ++dg_c;
                 }
+                ctx.cand_self_count = static_cast<uint8_t>(std::min<uint32_t>(255U, self_c));
+                ctx.cand_opp_count = static_cast<uint8_t>(std::min<uint32_t>(255U, opp_c));
+                ctx.cand_deck_gy_count = static_cast<uint8_t>(std::min<uint32_t>(255U, dg_c));
                 std::vector<uint8_t> picked;
                 uint32_t sum = 0;
                 for (uint8_t i = 0; i < count && sum < ctx.min_select; ++i) {
@@ -1197,9 +1289,13 @@ DuelResult DriveDuelLoop(
                 for (uint8_t idx : picked) resp.push_back(idx);
                 ctx.legal_actions.push_back({0, "select_tribute",
                                              codes.empty() ? 0 : codes[picked[0]],
-                                             0, 0, 0, 0, std::move(resp), true});
+                                             0,
+                                             locs.empty() ? uint8_t(0) : locs[picked[0]],
+                                             seqs.empty() ? uint8_t(0) : seqs[picked[0]],
+                                             0, std::move(resp), true,
+                                             cons.empty() ? uint8_t(0xFF) : cons[picked[0]]});
                 if (ctx.cancelable) {
-                    ctx.legal_actions.push_back({1, "cancel", 0, 0, 0, 0, -1, {}, false});
+                    ctx.legal_actions.push_back({1, "cancel", 0, 0, 0, 0, -1, {}, false, 0xFF});
                 }
                 submit_decision(ctx, "count=" + std::to_string(count));
                 break;
@@ -1293,23 +1389,46 @@ DuelResult DriveDuelLoop(
                 ctx.max_select = r.ReadU8();
                 const uint8_t sel_count = r.ReadU8();
                 std::vector<uint32_t> codes;
+                std::vector<uint8_t> cons, locs, seqs;
+                uint32_t self_c = 0, opp_c = 0, dg_c = 0;
                 for (uint8_t i = 0; i < sel_count; ++i) {
-                    codes.push_back(r.ReadU32());
-                    r.ReadU32();
+                    const uint32_t raw_code = r.ReadU32();
+                    const uint8_t con = static_cast<uint8_t>(r.ReadU8() & 1U);
+                    const uint8_t loc = r.ReadU8();
+                    const uint8_t seq = r.ReadU8();
+                    const uint8_t pos = r.ReadU8();
+                    const bool hidden = (con != (ctx.player & 1U)) &&
+                                        (loc == LOCATION_HAND || loc == LOCATION_DECK ||
+                                         loc == LOCATION_EXTRA || (pos & POS_FACEDOWN) != 0);
+                    codes.push_back(hidden ? 0U : (raw_code & 0x7FFFFFFFU));
+                    cons.push_back(con);
+                    locs.push_back(loc);
+                    seqs.push_back(seq);
+                    if (con == (ctx.player & 1U)) ++self_c; else ++opp_c;
+                    if (loc == LOCATION_DECK || loc == LOCATION_GRAVE ||
+                        loc == LOCATION_EXTRA || loc == LOCATION_REMOVED) ++dg_c;
                 }
                 const uint8_t unsel_count = r.ReadU8();
                 for (uint8_t i = 0; i < unsel_count; ++i) {
-                    codes.push_back(r.ReadU32());
                     r.ReadU32();
+                    const uint8_t con = static_cast<uint8_t>(r.ReadU8() & 1U);
+                    const uint8_t loc = r.ReadU8();
+                    r.Skip(2);
+                    if (con == (ctx.player & 1U)) ++self_c; else ++opp_c;
+                    if (loc == LOCATION_DECK || loc == LOCATION_GRAVE ||
+                        loc == LOCATION_EXTRA || loc == LOCATION_REMOVED) ++dg_c;
                 }
+                ctx.cand_self_count = static_cast<uint8_t>(std::min<uint32_t>(255U, self_c));
+                ctx.cand_opp_count = static_cast<uint8_t>(std::min<uint32_t>(255U, opp_c));
+                ctx.cand_deck_gy_count = static_cast<uint8_t>(std::min<uint32_t>(255U, dg_c));
                 uint32_t id = 0;
                 for (uint8_t i = 0; i < sel_count; ++i) {
                     std::vector<uint8_t> resp = {1, i};
-                    ctx.legal_actions.push_back({id++, "select_card", codes[i], 0, 0, i, 0, std::move(resp), true});
+                    ctx.legal_actions.push_back({id++, "select_card", codes[i], 0, locs[i], seqs[i], 0, std::move(resp), true, cons[i]});
                 }
                 if (finishable || cancelable || ctx.legal_actions.empty()) {
                     ctx.cancelable = true;
-                    ctx.legal_actions.push_back({id++, "finish", 0, 0, 0, 0, -1, {}, false});
+                    ctx.legal_actions.push_back({id++, "finish", 0, 0, 0, 0, -1, {}, false, 0xFF});
                 }
                 submit_decision(ctx, "sel=" + std::to_string(sel_count));
                 break;
@@ -1358,21 +1477,39 @@ DuelResult DriveDuelLoop(
                 const int32_t acc = static_cast<int32_t>(r.ReadU32());
                 const uint8_t min_s = r.ReadU8();
                 const uint8_t max_s = r.ReadU8();
+                ctx.min_select = min_s;
+                ctx.max_select = max_s;
+                uint32_t self_c = 0, opp_c = 0, dg_c = 0;
                 const uint8_t must_count = r.ReadU8();
                 int32_t rem = acc;
                 for (uint8_t i = 0; i < must_count; ++i) {
-                    r.Skip(7);
+                    r.Skip(4);
+                    const uint8_t con = static_cast<uint8_t>(r.ReadU8() & 1U);
+                    const uint8_t loc = r.ReadU8();
+                    r.Skip(1);
+                    if (con == (ctx.player & 1U)) ++self_c; else ++opp_c;
+                    if (loc == LOCATION_DECK || loc == LOCATION_GRAVE ||
+                        loc == LOCATION_EXTRA || loc == LOCATION_REMOVED) ++dg_c;
                     const uint32_t sp = r.ReadU32();
                     rem -= static_cast<int32_t>(sp & 0xffffU);
                 }
                 const uint8_t sel_count = r.ReadU8();
                 std::vector<std::pair<int32_t, int32_t>> params;
                 for (uint8_t i = 0; i < sel_count; ++i) {
-                    r.Skip(7);
+                    r.Skip(4);
+                    const uint8_t con = static_cast<uint8_t>(r.ReadU8() & 1U);
+                    const uint8_t loc = r.ReadU8();
+                    r.Skip(1);
+                    if (con == (ctx.player & 1U)) ++self_c; else ++opp_c;
+                    if (loc == LOCATION_DECK || loc == LOCATION_GRAVE ||
+                        loc == LOCATION_EXTRA || loc == LOCATION_REMOVED) ++dg_c;
                     const uint32_t sp = r.ReadU32();
                     params.push_back({static_cast<int32_t>(sp & 0xffffU),
                                       static_cast<int32_t>((sp >> 16) & 0xffffU)});
                 }
+                ctx.cand_self_count = static_cast<uint8_t>(std::min<uint32_t>(255U, self_c));
+                ctx.cand_opp_count = static_cast<uint8_t>(std::min<uint32_t>(255U, opp_c));
+                ctx.cand_deck_gy_count = static_cast<uint8_t>(std::min<uint32_t>(255U, dg_c));
                 std::vector<uint8_t> chosen;
                 if (select_mode == 0) {
                     SelectSumDFS(params, 0, rem, min_s, max_s, chosen);

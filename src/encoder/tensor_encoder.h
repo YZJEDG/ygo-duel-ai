@@ -12,9 +12,9 @@
 
 namespace ygo_ai {
 
-inline constexpr size_t kGlobalFeatDim = 48;
-inline constexpr size_t kEntityFeatDim = 48;
-inline constexpr size_t kActionFeatDim = 32;
+inline constexpr size_t kGlobalFeatDim = 80;
+inline constexpr size_t kEntityFeatDim = 49;
+inline constexpr size_t kActionFeatDim = 36;
 inline constexpr size_t kHistoryFeatDim = 24;
 inline constexpr size_t kMaxEntities = 96;
 inline constexpr size_t kMaxHistory = 16;
@@ -43,7 +43,8 @@ private:
 
     std::array<float, kEntityFeatDim> EncodeEntity(
         const CardInstanceState& card,
-        uint8_t perspective_player) const;
+        uint8_t perspective_player,
+        const std::vector<uint32_t> (&used_hopt_codes)[2]) const;
 
     std::array<float, kActionFeatDim> EncodeAction(
         const DecisionContext& ctx,

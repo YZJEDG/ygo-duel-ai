@@ -52,11 +52,12 @@ DEFAULT_MAX_AUTO_AI_ROOMS = 4
 def _pick_auto_follow_rooms(
     snapshot: Optional[Dict[str, Any]],
     exclude_rooms: Optional[Sequence[str]] = None,
+    active_counts: Optional[Dict[str, int]] = None,
     max_count: int = DEFAULT_MAX_AUTO_AI_ROOMS,
     now_ts: Optional[float] = None,
     max_age_s: float = 60.0,
 ) -> List[str]:
-    """Return all waiting human rooms needing an AI opponent (prioritizing higher human_count)."""
+    """Return waiting room slots needing AI opponents (fills all empty seats in S#/M#/T#)."""
     if not isinstance(snapshot, dict) or not snapshot.get("ok"):
         return []
     updated_at = float(snapshot.get("updated_at", 0.0) or 0.0)
@@ -67,7 +68,8 @@ def _pick_auto_follow_rooms(
     if not isinstance(rooms, list):
         return []
     excluded = {str(x) for x in (exclude_rooms or ())}
-    cands: List[Tuple[int, str]] = []
+    local_counts = active_counts or {}
+    cands: List[Tuple[int, int, str, int]] = []
     for r in rooms:
         if not isinstance(r, dict):
             continue
@@ -76,12 +78,21 @@ def _pick_auto_follow_rooms(
             continue
         hc = int(r.get("human_count", 0) or 0)
         ac = int(r.get("ai_count", 0) or 0)
-        ms = int(r.get("max_seats", 2) or 2)
+        ms = max(2, int(r.get("max_seats", 2) or 2))
         in_duel = bool(r.get("in_duel", False))
-        if hc > 0 and ac == 0 and (not in_duel) and hc < ms:
-            cands.append((-hc, rk))
+        eff_ac = max(ac, int(local_counts.get(rk, 0) or 0))
+        need = max(0, ms - hc - eff_ac)
+        if hc > 0 and (not in_duel) and need > 0:
+            cands.append((-hc, -need, rk, need))
     cands.sort()
-    return [rk for _, rk in cands[: max(0, int(max_count))]]
+    limit = max(0, int(max_count))
+    picked: List[str] = []
+    for _, _, rk, need in cands:
+        for _ in range(need):
+            if len(picked) >= limit:
+                return picked
+            picked.append(rk)
+    return picked
 
 
 def _pick_auto_follow_room(
@@ -306,6 +317,7 @@ class WebUIState:
         config_path: Path = ygo_tui.DEFAULT_CONFIG_PATH,
         initial_token: str = "",
         auto_start_headless_room: bool = True,
+        train_work_dir: str = "",
     ) -> None:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -333,11 +345,21 @@ class WebUIState:
                         "headless_room_mode",
                         "auto_follow_room",
                         "max_auto_ai_rooms",
+                        "train_work_dir",
                     ):
                         if _k in _raw_cfg:
                             self.cfg[_k] = _raw_cfg[_k]
             except Exception:
                 pass
+        raw_train_dir = str(
+            train_work_dir
+            or os.environ.get("YGO_TRAIN_WORK_DIR", "")
+            or self.cfg.get("train_work_dir", "")
+            or "data/selfplay/m11_local"
+        ).strip()
+        p_train = Path(raw_train_dir)
+        self._train_work_dir: Path = p_train if p_train.is_absolute() else (REPO_ROOT / p_train)
+        self._train_work_dir_rel: str = raw_train_dir.replace("\\", "/")
         self.cfg.setdefault("remote_game_addr", "")
         self.cfg.setdefault("remote_webui_addr", "")
         self.cfg.setdefault("remote_access_token", "")
@@ -385,10 +407,12 @@ class WebUIState:
         self.auto_watch_cooldown_until: float = 0.0
         self._current_bridge_room: str = ""
         self._last_follow_switch_at: float = 0.0
-        # Multi-room concurrent AI pool: room_key -> BridgeSession
+        # Multi-room concurrent AI pool: slot_key (e.g. "T#@1") -> BridgeSession
         self.auto_room_sessions: Dict[str, ygo_tui.BridgeSession] = {}
+        self._auto_room_slot_meta: Dict[str, Dict[str, Any]] = {}
         self._auto_room_spawned_at: Dict[str, float] = {}
         self._auto_room_cooldown_until: Dict[str, float] = {}
+        self._auto_slot_seq: int = 0
 
         self._watch_thread: Optional[threading.Thread] = None
         self._log_locked("WebUI 控制台已初始化")
@@ -431,6 +455,7 @@ class WebUIState:
             self.session = None
             pool_sessions = list(self.auto_room_sessions.values())
             self.auto_room_sessions.clear()
+            self._auto_room_slot_meta.clear()
         for ps in pool_sessions:
             try:
                 ps.stop()
@@ -601,27 +626,68 @@ class WebUIState:
         except Exception:
             return None
 
+    def _primary_room_key_locked(self) -> str:
+        rk = str(self._current_bridge_room or "").strip()
+        if rk:
+            return rk
+        return "S#"
+
+    def _auto_room_active_counts_locked(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        if self.session is not None:
+            prk = self._primary_room_key_locked()
+            counts[prk] = counts.get(prk, 0) + 1
+        for slot_key in self.auto_room_sessions:
+            meta = self._auto_room_slot_meta.get(slot_key) or {}
+            rk = str(meta.get("room_key", "") or "").strip()
+            if rk:
+                counts[rk] = counts.get(rk, 0) + 1
+        return counts
+
+    def _next_ai_name_for_room_locked(self, room_key: str) -> str:
+        base_name = str(self.cfg.get("name", "YGO_AI") or "YGO_AI").strip() or "YGO_AI"
+        used = set()
+        if self.session is not None and self._primary_room_key_locked() == room_key:
+            used.add(base_name)
+        for slot_key in self.auto_room_sessions:
+            meta = self._auto_room_slot_meta.get(slot_key) or {}
+            if str(meta.get("room_key", "") or "").strip() == room_key:
+                used.add(str(meta.get("name", "") or ""))
+        if base_name not in used:
+            return base_name
+        for idx in range(2, 16):
+            cand = f"{base_name}_{idx}"
+            if cand not in used:
+                return cand
+        self._auto_slot_seq += 1
+        return f"{base_name}_{self._auto_slot_seq}"
+
     def _spawn_auto_room_session(self, room_key: str) -> bool:
         with self._lock:
-            if room_key in self.auto_room_sessions or room_key == self._current_bridge_room:
+            limit = max(1, min(8, int(self.cfg.get("max_auto_ai_rooms", DEFAULT_MAX_AUTO_AI_ROOMS) or DEFAULT_MAX_AUTO_AI_ROOMS)))
+            active_n = len(self.auto_room_sessions) + (1 if self.session is not None else 0)
+            if active_n >= limit:
                 return False
+            ai_name = self._next_ai_name_for_room_locked(room_key)
             s_cfg = self._build_session_cfg_locked()
             s_cfg["room_pass"] = str(room_key)
+            s_cfg["name"] = ai_name
             sess = ygo_tui.BridgeSession(s_cfg)
             try:
                 sess.start()
             except Exception as exc:
                 self._auto_room_cooldown_until[room_key] = time.monotonic() + AUTO_FOLLOW_ROOM_SPAWN_COOLDOWN_S
-                self._log_locked(f"[多房AI] 派往房间 {room_key} 失败: {exc}")
+                self._log_locked(f"[多房AI] 派往房间 {room_key} ({ai_name}) 失败: {exc}")
                 sess.cleanup_temp()
                 return False
             now_m = time.monotonic()
-            self.auto_room_sessions[room_key] = sess
-            self._auto_room_spawned_at[room_key] = now_m
-            self._auto_room_cooldown_until[room_key] = now_m + AUTO_FOLLOW_ROOM_SPAWN_COOLDOWN_S
-            limit = max(1, min(8, int(self.cfg.get("max_auto_ai_rooms", DEFAULT_MAX_AUTO_AI_ROOMS) or DEFAULT_MAX_AUTO_AI_ROOMS)))
+            self._auto_slot_seq += 1
+            slot_key = f"{room_key}@{self._auto_slot_seq}"
+            self.auto_room_sessions[slot_key] = sess
+            self._auto_room_slot_meta[slot_key] = {"room_key": str(room_key), "name": ai_name, "spawned_at": now_m}
+            self._auto_room_spawned_at[slot_key] = now_m
             active_n = len(self.auto_room_sessions) + (1 if self.session is not None else 0)
-            self._log_locked(f"[多房AI] 已派 AI 并发进入房间 {room_key}（当前并发 {active_n}/{limit}）")
+            self._log_locked(f"[多房AI] 已派 {ai_name} 自动填入房间 {room_key}（当前并发 {active_n}/{limit}）")
             return True
 
     def _auto_watch_loop(self) -> None:
@@ -666,24 +732,30 @@ class WebUIState:
                             rooms_by_key[str(r["room_key"])] = r
 
                 # Clean up dead or empty-room concurrent AI sessions
-                for rk, ps in list(self.auto_room_sessions.items()):
+                for slot_key, ps in list(self.auto_room_sessions.items()):
+                    meta = self._auto_room_slot_meta.get(slot_key) or {}
+                    rk = str(meta.get("room_key", slot_key.split("@", 1)[0]) or "").strip()
+                    ai_name = str(meta.get("name", "AI") or "AI")
                     if not ps.is_alive():
-                        reap_sessions.append((rk, ps))
-                        del self.auto_room_sessions[rk]
-                        self._auto_room_spawned_at.pop(rk, None)
-                        self._auto_room_cooldown_until[rk] = now + AUTO_FOLLOW_ROOM_SPAWN_COOLDOWN_S
+                        reap_sessions.append((slot_key, ps))
+                        del self.auto_room_sessions[slot_key]
+                        self._auto_room_slot_meta.pop(slot_key, None)
+                        self._auto_room_spawned_at.pop(slot_key, None)
+                        if rk:
+                            self._auto_room_cooldown_until[rk] = now + AUTO_FOLLOW_ROOM_SPAWN_COOLDOWN_S
                         continue
-                    spawned_age = now - float(self._auto_room_spawned_at.get(rk, now))
+                    spawned_age = now - float(self._auto_room_spawned_at.get(slot_key, now))
                     if spawned_age >= 6.0 and snap is not None:
                         rinfo = rooms_by_key.get(rk)
                         pst = ps.read_status() or {}
                         in_duel = bool(pst.get("duel_started", False)) or bool((rinfo or {}).get("in_duel", False))
                         hc = int((rinfo or {}).get("human_count", 0) or 0)
                         if (rinfo is None or hc == 0) and not in_duel:
-                            reap_sessions.append((rk, ps))
-                            del self.auto_room_sessions[rk]
-                            self._auto_room_spawned_at.pop(rk, None)
-                            self._log_locked(f"[多房AI] 房间 {rk} 已无真人等待，回收该 AI 实例")
+                            reap_sessions.append((slot_key, ps))
+                            del self.auto_room_sessions[slot_key]
+                            self._auto_room_slot_meta.pop(slot_key, None)
+                            self._auto_room_spawned_at.pop(slot_key, None)
+                            self._log_locked(f"[多房AI] 房间 {rk} 已无真人等待，回收 {ai_name}")
 
                 if (
                     self.auto_watch
@@ -698,24 +770,31 @@ class WebUIState:
                         ),
                     )
                     if bool(self.cfg.get("auto_follow_room", True)) and snap is not None:
-                        occupied = list(self.auto_room_sessions.keys())
-                        if self.session is not None:
-                            occupied.append(self._current_bridge_room)
-                        for rk, until in self._auto_room_cooldown_until.items():
-                            if now < until:
-                                occupied.append(rk)
+                        cooldown_rooms = [rk for rk, until in self._auto_room_cooldown_until.items() if now < until]
+                        active_counts = self._auto_room_active_counts_locked()
                         slots_left = max(0, limit - len(self.auto_room_sessions) - (1 if self.session is not None else 0))
                         if self.session is None and now >= self.auto_watch_cooldown_until:
-                            # Primary slot takes the first waiting room if idle
-                            primary_pick = _pick_auto_follow_rooms(snap, exclude_rooms=occupied, max_count=1)
+                            # Primary slot takes the first waiting slot if idle
+                            primary_pick = _pick_auto_follow_rooms(
+                                snap,
+                                exclude_rooms=cooldown_rooms,
+                                active_counts=active_counts,
+                                max_count=1,
+                            )
                             if primary_pick:
+                                tgt = primary_pick[0]
                                 should_connect = True
-                                occupied.extend(primary_pick)
+                                active_counts[tgt] = active_counts.get(tgt, 0) + 1
                                 self._last_follow_switch_at = now
-                                spawn_targets.append("__PRIMARY__:" + primary_pick[0])
+                                spawn_targets.append("__PRIMARY__:" + tgt)
                                 slots_left = max(0, slots_left - 1)
                         if slots_left > 0:
-                            extra = _pick_auto_follow_rooms(snap, exclude_rooms=occupied, max_count=slots_left)
+                            extra = _pick_auto_follow_rooms(
+                                snap,
+                                exclude_rooms=cooldown_rooms,
+                                active_counts=active_counts,
+                                max_count=slots_left,
+                            )
                             spawn_targets.extend(extra)
 
                     if not should_connect and self.session is None and now >= self.auto_watch_cooldown_until:
@@ -1173,7 +1252,10 @@ class WebUIState:
                 "auto_watch": self.auto_watch,
                 "auto_watch_paused_by_user": self.auto_watch_paused_by_user,
                 "auto_watch_cooldown_s": round(cooldown_rem, 1),
-                "auto_rooms_active": sorted(self.auto_room_sessions.keys()),
+                "auto_rooms_active": sorted(
+                    str((self._auto_room_slot_meta.get(sk) or {}).get("room_key", sk.split("@", 1)[0]))
+                    for sk in self.auto_room_sessions
+                ),
                 "max_auto_ai_rooms": max(1, min(8, int(self.cfg.get("max_auto_ai_rooms", DEFAULT_MAX_AUTO_AI_ROOMS) or DEFAULT_MAX_AUTO_AI_ROOMS))),
                 "bridge_alive": alive,
                 "bridge_status": status,
@@ -1228,9 +1310,10 @@ class WebUIState:
         replay_1v1_dir = REPO_ROOT / "data" / "replays" / "human" / "1v1"
         replay_tag_dir = REPO_ROOT / "data" / "replays" / "human" / "tag"
         manifest_path = REPO_ROOT / "data" / "replays" / "human_manifest.json"
-        train_state_path = REPO_ROOT / "data" / "selfplay" / "m11_local" / "state.json"
-        train_pid_path = REPO_ROOT / "data" / "selfplay" / "m11_local" / "live_train.pid"
-        champ_onnx_path = REPO_ROOT / "data" / "selfplay" / "m11_local" / "models" / "champion.onnx"
+        work_dir = self._train_work_dir
+        train_state_path = work_dir / "state.json"
+        train_pid_path = work_dir / "live_train.pid"
+        champ_onnx_path = work_dir / "models" / "champion.onnx"
         serve_state_path = REPO_ROOT / "data" / "replays" / "live_serve_state.json"
 
         def _count_replays(d: Path) -> int:
@@ -1295,7 +1378,6 @@ class WebUIState:
                 train_alive = False
 
         # Read-only metrics.csv history (last 40 iterations)
-        work_dir = REPO_ROOT / "data" / "selfplay" / "m11_local"
         metrics_path = work_dir / "metrics.csv"
         history: List[Dict[str, Any]] = []
         best_heur_wr = 0.0
@@ -1422,6 +1504,7 @@ class WebUIState:
 
         return {
             "ok": True,
+            "work_dir": self._train_work_dir_rel,
             "replays_1v1": replays_1v1,
             "replays_tag": replays_tag,
             "human_exported": int(manifest_stats.get("exported", 0) or 0),
@@ -1473,7 +1556,7 @@ class WebUIState:
         if not ps_script.is_file():
             return {"ok": False, "error": f"未找到训练脚本: {ps_script}"}
 
-        work_dir = REPO_ROOT / "data" / "selfplay" / "m11_local"
+        work_dir = self._train_work_dir
         logs_dir = work_dir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         stop_file = work_dir / "STOP"
@@ -1490,6 +1573,7 @@ class WebUIState:
             "-NoProfile",
             "-ExecutionPolicy", "Bypass",
             "-File", str(ps_script),
+            "-WorkDir", self._train_work_dir_rel,
             "-LiveLoop",
             "-Continuous",
         ]
@@ -1527,7 +1611,7 @@ class WebUIState:
 
     def request_stop_live_rl(self) -> Dict[str, Any]:
         """Write STOP sentinel so continuous training exits gracefully after the current cycle."""
-        work_dir = REPO_ROOT / "data" / "selfplay" / "m11_local"
+        work_dir = self._train_work_dir
         work_dir.mkdir(parents=True, exist_ok=True)
         stop_file = work_dir / "STOP"
         stop_file.write_text(f"stop requested at {datetime.datetime.now().isoformat()}\n", encoding="utf-8")
@@ -4574,6 +4658,36 @@ def run_self_test() -> int:
             assert c == 200 and json.loads(raw)["auth_enabled"] is False
             c, raw, _ = _http_req(f"{base}/api/state")
             assert c == 200
+            # 12) Tag 2v2 / Single auto-fill slot picker
+            now_s = time.time()
+            snap_tag = {
+                "ok": True,
+                "updated_at": now_s,
+                "rooms": [
+                    {"room_key": "T#", "mode": "tag", "human_count": 1, "ai_count": 0, "max_seats": 4, "in_duel": False},
+                    {"room_key": "S#", "mode": "single", "human_count": 1, "ai_count": 1, "max_seats": 2, "in_duel": False},
+                ],
+            }
+            assert _pick_auto_follow_rooms(snap_tag, max_count=4, now_ts=now_s) == ["T#", "T#", "T#"]
+            assert _pick_auto_follow_rooms(snap_tag, active_counts={"T#": 1}, max_count=4, now_ts=now_s) == ["T#", "T#"]
+            assert _pick_auto_follow_rooms(snap_tag, active_counts={"T#": 2}, max_count=4, now_ts=now_s) == ["T#"]
+            assert _pick_auto_follow_rooms(snap_tag, active_counts={"T#": 3}, max_count=4, now_ts=now_s) == []
+            assert _pick_auto_follow_rooms(snap_tag, max_count=2, now_ts=now_s) == ["T#", "T#"]
+            snap_tag_2h = {
+                "ok": True,
+                "updated_at": now_s,
+                "rooms": [
+                    {"room_key": "T#abc", "mode": "tag", "human_count": 2, "ai_count": 1, "max_seats": 4, "in_duel": False},
+                    {"room_key": "S#pk", "mode": "single", "human_count": 1, "ai_count": 0, "max_seats": 2, "in_duel": False},
+                ],
+            }
+            assert _pick_auto_follow_rooms(snap_tag_2h, max_count=4, now_ts=now_s) == ["T#abc", "S#pk"]
+            # Distinct AI nickname allocation (all start with YGO_AI for tcp_host yield recognition)
+            state._auto_room_slot_meta["T#@1"] = {"room_key": "T#", "name": "YGO_AI"}
+            state.auto_room_sessions["T#@1"] = None  # type: ignore[assignment]
+            assert state._next_ai_name_for_room_locked("T#") == "YGO_AI_2"
+            state.auto_room_sessions.clear()
+            state._auto_room_slot_meta.clear()
         finally:
             srv.shutdown()
             srv.server_close()
@@ -4590,6 +4704,7 @@ def run_self_test() -> int:
         "replay_review_and_yrp3d": "PASS",
         "whitelist_security_400": "PASS",
         "remote_probe_and_auth_lock": "PASS",
+        "tag_2v2_ai_autofill": "PASS",
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -4599,13 +4714,14 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_WEBUI_PORT)
     parser.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
     parser.add_argument("--token", type=str, default=os.environ.get("YGO_WEBUI_TOKEN", ""), help="Optional remote access password")
+    parser.add_argument("--train-dir", type=str, default=os.environ.get("YGO_TRAIN_WORK_DIR", ""), help="Live RL work directory to monitor (e.g. data/selfplay/m13_arch)")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     if args.self_test:
         return run_self_test()
 
-    state = WebUIState(initial_token=args.token)
+    state = WebUIState(initial_token=args.token, train_work_dir=args.train_dir)
     state.start_background()
     server = ThreadingHTTPServer(("127.0.0.1", int(args.port)), make_handler(state))
     url = f"http://127.0.0.1:{int(server.server_address[1])}/"

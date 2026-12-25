@@ -97,6 +97,7 @@ PLAYERCHANGE_LEAVE = 0x0B
 
 # YGOPro MSG IDs
 MSG_RETRY = 1
+MSG_HINT = 2
 MSG_START = 4
 MSG_WIN = 5
 MSG_UPDATE_DATA = 6
@@ -133,6 +134,9 @@ MSG_ANNOUNCE_RACE = 140
 MSG_ANNOUNCE_ATTRIB = 141
 MSG_ANNOUNCE_CARD = 142
 MSG_ANNOUNCE_NUMBER = 143
+
+# YGOPro HINT types
+HINT_SELECTMSG = 3
 
 # Locations & positions
 LOCATION_DECK = 0x01
@@ -792,6 +796,9 @@ class FoWBoardState:
         # Key: (controller, location, sequence) -> dict
         self.zones: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
         self.public_history: List[Dict[str, Any]] = []
+        # M13: per-player publicly activated card codes this turn (cleared on MSG_NEW_TURN) & pending HINT_SELECTMSG
+        self.used_hopt_codes: List[List[int]] = [[], []]
+        self.pending_select_hint: List[int] = [0, 0]
         self.winner: Optional[int] = None
         self.win_reason: Optional[int] = None
         self.is_observer: bool = False
@@ -951,6 +958,20 @@ class FoWBoardState:
     def remove_card(self, controller: int, location: int, sequence: int) -> None:
         self.zones.pop((controller & 1, location, sequence), None)
 
+    def record_used_hopt(self, controller: int, code: int) -> None:
+        clean = int(code) & 0x7FFFFFFF
+        if clean == 0:
+            return
+        bucket = self.used_hopt_codes[controller & 1]
+        if clean not in bucket:
+            bucket.append(clean)
+
+    def consume_select_hint(self, player: int) -> int:
+        p = player & 1
+        val = int(self.pending_select_hint[p])
+        self.pending_select_hint[p] = 0
+        return val
+
     def push_history(self, actor: int, event_kind: int, card_code: int, chain_depth: int = 0) -> None:
         safe_code = 0 if event_kind == 4 else int(card_code)
         self.public_history.append(
@@ -980,6 +1001,7 @@ class FoWBoardState:
             "field_cards": list(self.zones.values()),
             "current_chain": list(self.current_chain),
             "active_locks": [],
+            "used_hopt_codes": [list(self.used_hopt_codes[0]), list(self.used_hopt_codes[1])],
         }
 
 
@@ -1137,10 +1159,21 @@ def parse_game_msg_decision(
             state.win_reason = r.read_u8()
         return None
 
+    if msg_id == MSG_HINT:
+        if r.remaining() >= 6:
+            htype = r.read_u8()
+            hp = r.read_u8() & 1
+            hdata = r.read_u32()
+            if htype == HINT_SELECTMSG:
+                state.pending_select_hint[hp] = int(hdata)
+        return None
+
     if msg_id == MSG_NEW_TURN:
         if r.remaining() >= 1:
             state.turn_player = r.read_u8() & 1
             state.turn_count += 1
+            state.used_hopt_codes = [[], []]
+            state.pending_select_hint = [0, 0]
         return None
 
     if msg_id == MSG_NEW_PHASE:
@@ -1274,6 +1307,7 @@ def parse_game_msg_decision(
                     "desc": int(desc),
                 }
             )
+            state.record_used_hopt(trig_con, code)
             state.push_history(trig_con, 0, code, chain_depth=chain_cnt)
         return None
 
@@ -1620,17 +1654,29 @@ def parse_game_msg_decision(
     if msg_id in (MSG_SELECT_EFFECTYN, MSG_SELECT_YESNO):
         player = r.read_u8() & 1 if r.remaining() >= 1 else state.perspective_player
         code = 0
-        if msg_id == MSG_SELECT_EFFECTYN and r.remaining() >= 4:
-            code = r.read_u32()
+        desc = 0
+        if msg_id == MSG_SELECT_EFFECTYN:
+            if r.remaining() >= 4:
+                code = r.read_u32() & 0x7FFFFFFF
+            if r.remaining() >= 4:
+                r.skip(4)  # info_loc
+            if r.remaining() >= 4:
+                desc = r.read_u32()
+        else:
+            if r.remaining() >= 4:
+                desc = r.read_u32()
+        hint_msg = state.consume_select_hint(player)
         actions = [
-            {"action_id": 0, "category": "yes", "card_code": int(code), "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": 1},
-            {"action_id": 1, "category": "no", "card_code": int(code), "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": 0},
+            {"action_id": 0, "category": "yes", "card_code": int(code), "desc_id": int(desc), "location": 0, "sequence": 0, "raw_responsei": 1},
+            {"action_id": 1, "category": "no", "card_code": int(code), "desc_id": int(desc), "location": 0, "sequence": 0, "raw_responsei": 0},
         ]
         return {
             "msg_id": msg_id,
             "decision_type": "SelectEffectYN" if msg_id == MSG_SELECT_EFFECTYN else "SelectYesNo",
             "player": player,
             "cancelable": False,
+            "hint_msg": hint_msg,
+            "select_desc": int(desc),
             "legal_actions": actions,
             "raw_responses": [struct.pack("<I", 1), struct.pack("<I", 0)],
         }
@@ -1638,8 +1684,12 @@ def parse_game_msg_decision(
     if msg_id == MSG_SELECT_OPTION:
         player = r.read_u8() & 1 if r.remaining() >= 1 else state.perspective_player
         cnt = max(1, r.read_u8() if r.remaining() >= 1 else 1)
+        descs: List[int] = []
+        for i in range(cnt):
+            descs.append(int(r.read_u32()) if r.remaining() >= 4 else i)
+        hint_msg = state.consume_select_hint(player)
         actions = [
-            {"action_id": i, "category": "option", "card_code": 0, "desc_id": i, "location": 0, "sequence": i, "raw_responsei": i}
+            {"action_id": i, "category": "option", "card_code": 0, "desc_id": descs[i], "location": 0, "sequence": i, "raw_responsei": i}
             for i in range(cnt)
         ]
         return {
@@ -1647,6 +1697,8 @@ def parse_game_msg_decision(
             "decision_type": "SelectOption",
             "player": player,
             "cancelable": False,
+            "hint_msg": hint_msg,
+            "select_desc": descs[0] if descs else 0,
             "legal_actions": actions,
             "raw_responses": [struct.pack("<I", i) for i in range(cnt)],
         }
@@ -1679,28 +1731,42 @@ def parse_game_msg_decision(
         player = r.read_u8() & 1 if r.remaining() >= 1 else state.perspective_player
         cancelable = bool(r.read_u8()) if r.remaining() >= 1 else False
         min_sel = r.read_u8() if r.remaining() >= 1 else 1
-        _max_sel = r.read_u8() if r.remaining() >= 1 else min_sel
+        max_sel = r.read_u8() if r.remaining() >= 1 else min_sel
         cnt = r.read_u8() if r.remaining() >= 1 else 0
+        hint_msg = state.consume_select_hint(player)
         codes: List[int] = []
+        cons: List[int] = []
+        locs: List[int] = []
+        seqs: List[int] = []
+        self_c = opp_c = dg_c = 0
         for _ in range(cnt):
             if r.remaining() < 8:
                 break
             c = r.read_u32()
             con = r.read_u8() & 1
             loc = r.read_u8()
-            _seq = r.read_u8()
+            seq = r.read_u8()
             pos = r.read_u8()
-            codes.append(0 if state._is_hidden(con, loc, pos) else int(c))
+            codes.append(0 if state._is_hidden(con, loc, pos) else (int(c) & 0x7FFFFFFF))
+            cons.append(con)
+            locs.append(loc)
+            seqs.append(seq)
+            if con == player:
+                self_c += 1
+            else:
+                opp_c += 1
+            if loc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED):
+                dg_c += 1
         real_cnt = len(codes)
         eff_min = min(max(1, min_sel), real_cnt) if real_cnt > 0 else 0
         actions = []
         raw_responses = []
         if real_cnt == 0:
-            actions.append({"action_id": 0, "category": "cancel", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": -1})
+            actions.append({"action_id": 0, "category": "cancel", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": -1, "target_controller": 255})
             raw_responses.append(struct.pack("<i", -1))
         elif eff_min == 1:
             for i, c in enumerate(codes):
-                actions.append({"action_id": len(actions), "category": "select_card", "card_code": c, "desc_id": 0, "location": 0, "sequence": i, "raw_responsei": 0})
+                actions.append({"action_id": len(actions), "category": "select_card", "card_code": c, "desc_id": 0, "location": locs[i], "sequence": seqs[i], "raw_responsei": 0, "target_controller": cons[i]})
                 raw_responses.append(bytes([1, i]))
         else:
             seen_resp = set()
@@ -1709,18 +1775,24 @@ def parse_game_msg_decision(
                 if resp in seen_resp:
                     continue
                 seen_resp.add(resp)
-                actions.append({"action_id": len(actions), "category": "select_cards", "card_code": codes[combo[0]], "desc_id": 0, "location": 0, "sequence": combo[0], "raw_responsei": 0})
+                actions.append({"action_id": len(actions), "category": "select_cards", "card_code": codes[combo[0]], "desc_id": 0, "location": locs[combo[0]], "sequence": seqs[combo[0]], "raw_responsei": 0, "target_controller": cons[combo[0]]})
                 raw_responses.append(resp)
                 if len(actions) >= 8:
                     break
         if cancelable and real_cnt > 0:
-            actions.append({"action_id": len(actions), "category": "cancel", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": -1})
+            actions.append({"action_id": len(actions), "category": "cancel", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": -1, "target_controller": 255})
             raw_responses.append(struct.pack("<i", -1))
         return {
             "msg_id": msg_id,
             "decision_type": "SelectCard",
             "player": player,
             "cancelable": cancelable,
+            "min_select": int(min_sel),
+            "max_select": int(max_sel),
+            "hint_msg": hint_msg,
+            "cand_self_count": self_c,
+            "cand_opp_count": opp_c,
+            "cand_deck_gy_count": dg_c,
             "legal_actions": actions,
             "raw_responses": raw_responses,
         }
@@ -1729,20 +1801,34 @@ def parse_game_msg_decision(
         player = r.read_u8() & 1 if r.remaining() >= 1 else state.perspective_player
         cancelable = bool(r.read_u8()) if r.remaining() >= 1 else False
         min_sel = r.read_u8() if r.remaining() >= 1 else 1
-        _max_sel = r.read_u8() if r.remaining() >= 1 else min_sel
+        max_sel = r.read_u8() if r.remaining() >= 1 else min_sel
         cnt = r.read_u8() if r.remaining() >= 1 else 0
+        hint_msg = state.consume_select_hint(player)
         codes = []
+        cons: List[int] = []
+        locs: List[int] = []
+        seqs: List[int] = []
         weights: List[int] = []
+        self_c = opp_c = dg_c = 0
         for _ in range(cnt):
             if r.remaining() < 8:
                 break
             c = r.read_u32()
             con = r.read_u8() & 1
             loc = r.read_u8()
-            _seq = r.read_u8()
+            seq = r.read_u8()
             rp = r.read_u8()
-            codes.append(0 if (con != state.perspective_player and loc == LOCATION_HAND) else int(c))
+            codes.append(0 if (con != state.perspective_player and loc == LOCATION_HAND) else (int(c) & 0x7FFFFFFF))
+            cons.append(con)
+            locs.append(loc)
+            seqs.append(seq)
             weights.append(max(1, rp & 0xFF))
+            if con == player:
+                self_c += 1
+            else:
+                opp_c += 1
+            if loc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED):
+                dg_c += 1
         real_cnt = len(codes)
 
         def _greedy_pick(order: List[int]) -> List[int]:
@@ -1761,21 +1847,29 @@ def parse_game_msg_decision(
         raw_responses = []
         fwd = _greedy_pick(list(range(real_cnt)))
         fwd_resp = bytes([len(fwd)]) + bytes(fwd)
-        actions.append({"action_id": 0, "category": "select_tribute", "card_code": codes[fwd[0]] if fwd else 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": 0})
+        fi = fwd[0] if fwd else -1
+        actions.append({"action_id": 0, "category": "select_tribute", "card_code": codes[fi] if fi >= 0 else 0, "desc_id": 0, "location": locs[fi] if fi >= 0 else 0, "sequence": seqs[fi] if fi >= 0 else 0, "raw_responsei": 0, "target_controller": cons[fi] if fi >= 0 else 255})
         raw_responses.append(fwd_resp)
         rev = _greedy_pick(list(reversed(range(real_cnt))))
         rev_resp = bytes([len(rev)]) + bytes(rev)
         if rev_resp != fwd_resp:
-            actions.append({"action_id": len(actions), "category": "select_tribute", "card_code": codes[rev[0]] if rev else 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": 0})
+            ri = rev[0] if rev else -1
+            actions.append({"action_id": len(actions), "category": "select_tribute", "card_code": codes[ri] if ri >= 0 else 0, "desc_id": 0, "location": locs[ri] if ri >= 0 else 0, "sequence": seqs[ri] if ri >= 0 else 0, "raw_responsei": 0, "target_controller": cons[ri] if ri >= 0 else 255})
             raw_responses.append(rev_resp)
         if cancelable:
-            actions.append({"action_id": len(actions), "category": "cancel", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": -1})
+            actions.append({"action_id": len(actions), "category": "cancel", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": -1, "target_controller": 255})
             raw_responses.append(struct.pack("<i", -1))
         return {
             "msg_id": msg_id,
             "decision_type": "SelectTribute",
             "player": player,
             "cancelable": cancelable,
+            "min_select": int(min_sel),
+            "max_select": int(max_sel),
+            "hint_msg": hint_msg,
+            "cand_self_count": self_c,
+            "cand_opp_count": opp_c,
+            "cand_deck_gy_count": dg_c,
             "legal_actions": actions,
             "raw_responses": raw_responses,
         }
@@ -1786,35 +1880,67 @@ def parse_game_msg_decision(
         player = r.read_u8() & 1
         finishable = bool(r.read_u8())
         cancelable = bool(r.read_u8())
-        _min_sel = r.read_u8()
-        _max_sel = r.read_u8()
+        min_sel = r.read_u8()
+        max_sel = r.read_u8()
         sel_count = r.read_u8()
+        hint_msg = state.consume_select_hint(player)
         sel_codes: List[int] = []
+        sel_cons: List[int] = []
+        sel_locs: List[int] = []
+        sel_seqs: List[int] = []
+        self_c = opp_c = dg_c = 0
         for _ in range(sel_count):
             if r.remaining() < 8:
                 break
             c = r.read_u32()
             con = r.read_u8() & 1
             loc = r.read_u8()
-            _seq = r.read_u8()
+            seq = r.read_u8()
             pos = r.read_u8()
-            sel_codes.append(0 if state._is_hidden(con, loc, pos) else int(c))
+            sel_codes.append(0 if state._is_hidden(con, loc, pos) else (int(c) & 0x7FFFFFFF))
+            sel_cons.append(con)
+            sel_locs.append(loc)
+            sel_seqs.append(seq)
+            if con == player:
+                self_c += 1
+            else:
+                opp_c += 1
+            if loc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED):
+                dg_c += 1
         if r.remaining() >= 1:
             unsel_count = r.read_u8()
-            r.skip(8 * unsel_count)
+            for _ in range(unsel_count):
+                if r.remaining() < 8:
+                    break
+                r.skip(4)
+                con = r.read_u8() & 1
+                loc = r.read_u8()
+                r.skip(2)
+                if con == player:
+                    self_c += 1
+                else:
+                    opp_c += 1
+                if loc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED):
+                    dg_c += 1
         actions = []
         raw_responses = []
         for i, c in enumerate(sel_codes):
-            actions.append({"action_id": len(actions), "category": "select_card", "card_code": c, "desc_id": 0, "location": 0, "sequence": i, "raw_responsei": 0})
+            actions.append({"action_id": len(actions), "category": "select_card", "card_code": c, "desc_id": 0, "location": sel_locs[i], "sequence": sel_seqs[i], "raw_responsei": 0, "target_controller": sel_cons[i]})
             raw_responses.append(bytes([1, i]))
         if finishable or cancelable or not actions:
-            actions.append({"action_id": len(actions), "category": "finish", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": -1})
+            actions.append({"action_id": len(actions), "category": "finish", "card_code": 0, "desc_id": 0, "location": 0, "sequence": 0, "raw_responsei": -1, "target_controller": 255})
             raw_responses.append(struct.pack("<i", -1))
         return {
             "msg_id": msg_id,
             "decision_type": "SelectUnselectCard",
             "player": player,
             "cancelable": finishable or cancelable,
+            "min_select": int(min_sel),
+            "max_select": int(max_sel),
+            "hint_msg": hint_msg,
+            "cand_self_count": self_c,
+            "cand_opp_count": opp_c,
+            "cand_deck_gy_count": dg_c,
             "legal_actions": actions,
             "raw_responses": raw_responses,
         }
@@ -1876,12 +2002,23 @@ def parse_game_msg_decision(
         acc = r.read_u32()
         min_s = r.read_u8()
         max_s = r.read_u8()
+        hint_msg = state.consume_select_hint(player)
+        self_c = opp_c = dg_c = 0
         must_cnt = r.read_u8()
         rem = int(acc)
         for _ in range(must_cnt):
             if r.remaining() < 11:
                 break
-            r.skip(7)
+            r.skip(4)
+            con = r.read_u8() & 1
+            loc = r.read_u8()
+            r.skip(1)
+            if con == player:
+                self_c += 1
+            else:
+                opp_c += 1
+            if loc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED):
+                dg_c += 1
             sp = r.read_u32()
             rem -= int(sp & 0xFFFF)
         sel_cnt = r.read_u8() if r.remaining() >= 1 else 0
@@ -1889,7 +2026,16 @@ def parse_game_msg_decision(
         for _ in range(sel_cnt):
             if r.remaining() < 11:
                 break
-            r.skip(7)
+            r.skip(4)
+            con = r.read_u8() & 1
+            loc = r.read_u8()
+            r.skip(1)
+            if con == player:
+                self_c += 1
+            else:
+                opp_c += 1
+            if loc in (LOCATION_DECK, LOCATION_GRAVE, LOCATION_EXTRA, LOCATION_REMOVED):
+                dg_c += 1
             sp = r.read_u32()
             params.append((int(sp & 0xFFFF), int((sp >> 16) & 0xFFFF)))
         chosen: List[int] = []
@@ -1914,6 +2060,12 @@ def parse_game_msg_decision(
             "decision_type": "SelectSum",
             "player": player,
             "cancelable": False,
+            "min_select": int(min_s),
+            "max_select": int(max_s),
+            "hint_msg": hint_msg,
+            "cand_self_count": self_c,
+            "cand_opp_count": opp_c,
+            "cand_deck_gy_count": dg_c,
             "legal_actions": actions,
             "raw_responses": raw_responses,
         }
@@ -2223,6 +2375,13 @@ class HarnessAdvisor:
             "decision_type": decision.get("decision_type", "IdleCmd"),
             "player": decision.get("player", state.perspective_player),
             "cancelable": bool(decision.get("cancelable", False)),
+            "min_select": int(decision.get("min_select", 0) or 0),
+            "max_select": int(decision.get("max_select", 0) or 0),
+            "hint_msg": int(decision.get("hint_msg", 0) or 0),
+            "select_desc": int(decision.get("select_desc", 0) or 0),
+            "cand_self_count": int(decision.get("cand_self_count", 0) or 0),
+            "cand_opp_count": int(decision.get("cand_opp_count", 0) or 0),
+            "cand_deck_gy_count": int(decision.get("cand_deck_gy_count", 0) or 0),
             "state": state.export_state_json(),
             "legal_actions": actions,
             "public_history": state.public_history,

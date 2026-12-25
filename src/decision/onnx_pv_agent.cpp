@@ -305,8 +305,10 @@ bool OnnxPolicyValueModel::Load(const std::string& model_path, std::string* err_
         const std::string sp = p.string();
         impl_->session = std::make_unique<Ort::Session>(*impl_->env, sp.c_str(), session_opts);
 #endif
-        // Auto-detect ONNX input signature for seamless v1 (32-dim) & v2 (48-dim + history) compatibility
+        // Auto-detect ONNX input signature for seamless v1 (32), v2 (48), v3 (64), and M13 v4 (80/49/36) compatibility
         expected_global_dim_ = 32;
+        expected_entity_dim_ = 48;
+        expected_action_dim_ = 32;
         has_history_input_ = false;
         bool saw_history = false;
         bool saw_history_mask = false;
@@ -319,10 +321,22 @@ bool OnnxPolicyValueModel::Load(const std::string& model_path, std::string* err_
                 const auto ti = impl_->session->GetInputTypeInfo(i);
                 const auto si = ti.GetTensorTypeAndShapeInfo();
                 const auto shape = si.GetShape();
-                if (shape.size() >= 2 && (shape[1] == 32 || shape[1] == 48)) {
+                if (shape.size() >= 2 && shape[1] > 0) {
                     expected_global_dim_ = static_cast<size_t>(shape[1]);
-                } else if (shape.size() >= 2 && shape[1] > 0) {
-                    expected_global_dim_ = static_cast<size_t>(shape[1]);
+                }
+            } else if (in_name == "entities") {
+                const auto ti = impl_->session->GetInputTypeInfo(i);
+                const auto si = ti.GetTensorTypeAndShapeInfo();
+                const auto shape = si.GetShape();
+                if (shape.size() >= 3 && shape[2] > 0) {
+                    expected_entity_dim_ = static_cast<size_t>(shape[2]);
+                }
+            } else if (in_name == "actions") {
+                const auto ti = impl_->session->GetInputTypeInfo(i);
+                const auto si = ti.GetTensorTypeAndShapeInfo();
+                const auto shape = si.GetShape();
+                if (shape.size() >= 3 && shape[2] > 0) {
+                    expected_action_dim_ = static_cast<size_t>(shape[2]);
                 }
             } else if (in_name == "history") {
                 saw_history = true;
@@ -366,38 +380,40 @@ OnnxEvalResult OnnxPolicyValueModel::Evaluate(const TensorObservation& obs) cons
     std::copy_n(obs.global_feats.begin(), g_dim, g_buf.begin());
     std::array<int64_t, 2> g_shape = {1, static_cast<int64_t>(expected_global_dim_)};
 
-    // entities: (1, max(1, N), 48); entity_mask: (1, max(1, N))
+    // entities: (1, max(1, N), expected_entity_dim_); entity_mask: (1, max(1, N))
     const bool has_entities = !obs.entity_feats.empty();
     const size_t ne = has_entities ? obs.entity_feats.size() : 1;
-    std::vector<float> e_buf(ne * kEntityFeatDim, 0.0f);
+    const size_t e_copy_dim = std::min<size_t>(expected_entity_dim_, kEntityFeatDim);
+    std::vector<float> e_buf(ne * expected_entity_dim_, 0.0f);
     // Use uint8_t buffer backed as bool for safe non-vector<bool> contiguous memory
     std::vector<uint8_t> em_buf(ne, 0);
     if (has_entities) {
         for (size_t i = 0; i < obs.entity_feats.size(); ++i) {
-            std::copy(obs.entity_feats[i].begin(), obs.entity_feats[i].end(),
-                      e_buf.begin() + static_cast<std::ptrdiff_t>(i * kEntityFeatDim));
+            std::copy_n(obs.entity_feats[i].begin(), e_copy_dim,
+                        e_buf.begin() + static_cast<std::ptrdiff_t>(i * expected_entity_dim_));
             em_buf[i] = 1;
         }
     }
-    std::array<int64_t, 3> e_shape = {1, static_cast<int64_t>(ne), static_cast<int64_t>(kEntityFeatDim)};
+    std::array<int64_t, 3> e_shape = {1, static_cast<int64_t>(ne), static_cast<int64_t>(expected_entity_dim_)};
     std::array<int64_t, 2> em_shape = {1, static_cast<int64_t>(ne)};
 
-    // actions: (1, max(1, A), 32); action_mask: (1, max(1, A))
+    // actions: (1, max(1, A), expected_action_dim_); action_mask: (1, max(1, A))
     const bool has_actions = !obs.action_feats.empty();
     const size_t na = has_actions ? obs.action_feats.size() : 1;
-    std::vector<float> a_buf(na * kActionFeatDim, 0.0f);
+    const size_t a_copy_dim = std::min<size_t>(expected_action_dim_, kActionFeatDim);
+    std::vector<float> a_buf(na * expected_action_dim_, 0.0f);
     std::vector<uint8_t> am_buf(na, 0);
     if (has_actions) {
         for (size_t i = 0; i < obs.action_feats.size(); ++i) {
-            std::copy(obs.action_feats[i].begin(), obs.action_feats[i].end(),
-                      a_buf.begin() + static_cast<std::ptrdiff_t>(i * kActionFeatDim));
+            std::copy_n(obs.action_feats[i].begin(), a_copy_dim,
+                        a_buf.begin() + static_cast<std::ptrdiff_t>(i * expected_action_dim_));
             am_buf[i] = 1;
         }
     } else {
         // Value-only leaf evaluation: mark single dummy slot valid so logits stay finite
         am_buf[0] = 1;
     }
-    std::array<int64_t, 3> a_shape = {1, static_cast<int64_t>(na), static_cast<int64_t>(kActionFeatDim)};
+    std::array<int64_t, 3> a_shape = {1, static_cast<int64_t>(na), static_cast<int64_t>(expected_action_dim_)};
     std::array<int64_t, 2> am_shape = {1, static_cast<int64_t>(na)};
 
     // history: (1, max(1, H), 24); history_mask: (1, max(1, H)) (only passed if model expects them)

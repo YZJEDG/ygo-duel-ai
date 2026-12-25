@@ -11,6 +11,7 @@
 #include "encoder/semantic_encoder.h"
 #include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
+#include "common.h"
 
 #include <nlohmann/json.hpp>
 
@@ -166,6 +167,18 @@ ygo_ai::FullDuelState ParseFullStateJson(const nlohmann::json& j) {
             st.active_locks.push_back(lk.get<std::string>());
         }
     }
+    if (j.contains("used_hopt_codes") && j["used_hopt_codes"].is_array() && j["used_hopt_codes"].size() >= 2) {
+        for (size_t p = 0; p < 2; ++p) {
+            if (j["used_hopt_codes"][p].is_array()) {
+                for (const auto& cv : j["used_hopt_codes"][p]) {
+                    const uint32_t code = cv.get<uint32_t>() & 0x7FFFFFFFU;
+                    if (code != 0) {
+                        st.used_hopt_codes[p].push_back(code);
+                    }
+                }
+            }
+        }
+    }
     return st;
 }
 
@@ -185,6 +198,7 @@ std::vector<ygo_ai::LegalAction> ParseLegalActionsJson(const nlohmann::json& arr
         act.location = static_cast<uint8_t>(aj.value("location", 0));
         act.sequence = static_cast<uint8_t>(aj.value("sequence", 0));
         act.raw_responsei = aj.value("raw_responsei", 0);
+        act.target_controller = static_cast<uint8_t>(aj.value("target_controller", 255));
         out.push_back(std::move(act));
     }
     return out;
@@ -332,6 +346,13 @@ nlohmann::json EvaluateSingleAdviceJson(
         ctx.state = ParseFullStateJson(req["state"]);
         ctx.player = static_cast<uint8_t>(req.value("player", static_cast<int>(ctx.state.perspective_player)));
         ctx.cancelable = req.value("cancelable", false);
+        ctx.min_select = req.value("min_select", 0U);
+        ctx.max_select = req.value("max_select", 0U);
+        ctx.hint_msg = req.value("hint_msg", 0U);
+        ctx.select_desc = req.value("select_desc", 0U);
+        ctx.cand_self_count = static_cast<uint8_t>(std::min<uint32_t>(255U, req.value("cand_self_count", 0U)));
+        ctx.cand_opp_count = static_cast<uint8_t>(std::min<uint32_t>(255U, req.value("cand_opp_count", 0U)));
+        ctx.cand_deck_gy_count = static_cast<uint8_t>(std::min<uint32_t>(255U, req.value("cand_deck_gy_count", 0U)));
         ctx.turn_summon_count = req.value("turn_summon_count", 0U);
         ctx.legal_actions = ParseLegalActionsJson(req["legal_actions"]);
 
@@ -1129,7 +1150,11 @@ int main(int argc, char* argv[]) {
 
     struct PendingSample {
         uint8_t player = 0;
+        uint32_t turn_count = 0;
         uint32_t action_idx = 0;
+        uint32_t chosen_card_code = 0;
+        bool chosen_is_public_ht = false;
+        float res_score_p0 = 0.0f; // (p0_hand+p0_field - p1_hand-p1_field) + (lp0-lp1)/4000
         nlohmann::json tensor_json;
     };
 
@@ -1175,8 +1200,25 @@ int main(int argc, char* argv[]) {
                     return;
                 }
                 PendingSample ps;
-                ps.player = ctx.player;
+                ps.player = static_cast<uint8_t>(ctx.player & 1U);
+                ps.turn_count = ctx.state.turn_count;
                 ps.action_idx = chosen_idx;
+                const auto& chosen_act = ctx.legal_actions[std::min<size_t>(chosen_idx, ctx.legal_actions.size() - 1)];
+                const bool is_act_cat = (chosen_act.category == "activate" || chosen_act.category == "chain");
+                ps.chosen_card_code = is_act_cat ? (chosen_act.card_code & 0x7FFFFFFFU) : 0U;
+                if (is_act_cat && ps.chosen_card_code != 0 && ir_loaded) {
+                    if (const auto* ir = ir_db.Find(ps.chosen_card_code)) {
+                        ps.chosen_is_public_ht = ir->is_handtrap;
+                    }
+                }
+                int32_t c_p0 = 0, c_p1 = 0;
+                for (const auto& fc : ctx.state.field_cards) {
+                    if (fc.location == LOCATION_HAND || fc.location == LOCATION_MZONE || fc.location == LOCATION_SZONE) {
+                        if ((fc.controller & 1U) == 0) ++c_p0; else ++c_p1;
+                    }
+                }
+                ps.res_score_p0 = static_cast<float>(c_p0 - c_p1) +
+                                  static_cast<float>(ctx.state.lp[0] - ctx.state.lp[1]) / 4000.0f;
                 ps.tensor_json = tensor_encoder.Encode(ctx, ctx.belief).ToJson();
                 match_samples.push_back(std::move(ps));
             };
@@ -1237,12 +1279,45 @@ int main(int argc, char* argv[]) {
                 const auto& s = match_samples[t];
                 const double r_final = (static_cast<int>(s.player) == r.winner) ? 1.0 : -1.0;
                 const double z = r_final * std::pow(gamma, static_cast<double>(total_steps - 1 - t));
+
+                // Post-hoc auxiliary head labels (strictly training-loss targets, NEVER fed as inputs)
+                const uint8_t opp = static_cast<uint8_t>(1U - (s.player & 1U));
+                float aux_opp_ht = 0.0f;
+                const size_t ht_end = std::min(total_steps, t + 9);
+                for (size_t k = t + 1; k < ht_end; ++k) {
+                    if (match_samples[k].turn_count != s.turn_count) {
+                        break;
+                    }
+                    if (match_samples[k].player == opp && match_samples[k].chosen_is_public_ht) {
+                        aux_opp_ht = 1.0f;
+                        break;
+                    }
+                }
+                const float cur_res = (s.player == 0) ? s.res_score_p0 : -s.res_score_p0;
+                size_t fut_idx = total_steps - 1;
+                const uint32_t target_turn = s.turn_count + 2;
+                for (size_t k = t + 1; k < total_steps; ++k) {
+                    if (match_samples[k].turn_count >= target_turn) {
+                        fut_idx = k;
+                        break;
+                    }
+                }
+                const float fut_res = (s.player == 0) ? match_samples[fut_idx].res_score_p0
+                                                      : -match_samples[fut_idx].res_score_p0;
+                const float raw_delta = (fut_res - cur_res) / 10.0f;
+                const float aux_res_delta = std::clamp(raw_delta, -2.0f, 2.0f);
+                const float aux_res_valid = (fut_idx > t) ? 1.0f : 0.0f;
+
                 nlohmann::json row = {
                     {"match_id", match_id},
                     {"player", s.player},
                     {"step", t},
                     {"total_steps", total_steps},
                     {"z", std::round(z * 1000000.0) / 1000000.0},
+                    {"aux_opp_handtrap", aux_opp_ht},
+                    {"aux_opp_ht_valid", 1.0f},
+                    {"aux_resource_delta", std::round(static_cast<double>(aux_res_delta) * 10000.0) / 10000.0},
+                    {"aux_res_valid", aux_res_valid},
                     {"action_idx", s.action_idx},
                     {"global", s.tensor_json["global"]},
                     {"entities", s.tensor_json["entities"]},

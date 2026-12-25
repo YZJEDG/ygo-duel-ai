@@ -52,6 +52,8 @@ struct LegalAction {
     int32_t raw_responsei = 0;
     std::vector<uint8_t> raw_responseb;
     bool is_bytes_response = false;
+    // Candidate target controller (0 or 1) when known from MSG_SELECT_CARD/TRIBUTE/UNSELECT, else 0xFF.
+    uint8_t target_controller = 0xFF;
 };
 
 struct PublicHistoryEvent {
@@ -69,6 +71,12 @@ struct DecisionContext {
     bool cancelable = false;
     uint32_t min_select = 0;
     uint32_t max_select = 0;
+    // Selection intent context from MSG_HINT(HINT_SELECTMSG) & MSG_SELECT_EFFECTYN/OPTION desc
+    uint32_t hint_msg = 0;
+    uint32_t select_desc = 0;
+    uint8_t cand_self_count = 0;
+    uint8_t cand_opp_count = 0;
+    uint8_t cand_deck_gy_count = 0;
     FullDuelState state;
     std::vector<LegalAction> legal_actions;
     const BeliefSnapshot* belief = nullptr;

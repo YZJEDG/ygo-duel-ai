@@ -181,7 +181,8 @@ nlohmann::json ToJson(const FullDuelState& state) {
         {"my_deck_sorted", std::is_sorted(state.my_deck_multiset.begin(), state.my_deck_multiset.end())},
         {"opp_deck_count", state.opp_deck_count},
         {"current_chain", std::move(chain)},
-        {"active_locks", state.active_locks}
+        {"active_locks", state.active_locks},
+        {"used_hopt_codes", {state.used_hopt_codes[0], state.used_hopt_codes[1]}}
     };
 }
 

@@ -236,7 +236,7 @@ void TestTensorEncoderInvariants(const ygo_ai::CardIRDatabase& ir_db) {
     const auto obs_ash = enc.Encode(ctx_ash, &snap);
     const auto obs_vanilla = enc.Encode(ctx_vanilla, &snap);
 
-    Expect(obs_ash.global_feats.size() == ygo_ai::kGlobalFeatDim, "global_feats dim == 48");
+    Expect(obs_ash.global_feats.size() == ygo_ai::kGlobalFeatDim, "global_feats dim == 80");
     Expect(obs_ash.entity_feats.size() == 3, "entity_feats count == 3");
     Expect(obs_ash.action_feats.size() == ctx_ash.legal_actions.size(), "action_feats matches legal_actions");
 
@@ -521,7 +521,9 @@ void TestHistoryAndArchetypeFoW(const ygo_ai::CardIRDatabase& ir_db) {
     const auto obs_a = enc.Encode(ctx_a, &snap);
     const auto obs_b = enc.Encode(ctx_b, &snap);
 
-    Expect(ygo_ai::kGlobalFeatDim == 48, "kGlobalFeatDim == 48");
+    Expect(ygo_ai::kGlobalFeatDim == 80, "kGlobalFeatDim == 80");
+    Expect(ygo_ai::kEntityFeatDim == 49, "kEntityFeatDim == 49");
+    Expect(ygo_ai::kActionFeatDim == 36, "kActionFeatDim == 36");
     Expect(ygo_ai::kHistoryFeatDim == 24, "kHistoryFeatDim == 24");
     Expect(obs_a.history_feats.size() == 1 && obs_b.history_feats.size() == 1, "history size == 1");
     Expect(std::memcmp(obs_a.history_feats[0].data(), obs_b.history_feats[0].data(),
@@ -537,7 +539,116 @@ void TestHistoryAndArchetypeFoW(const ygo_ai::CardIRDatabase& ir_db) {
         Expect(std::isfinite(v), "history feature finite");
     }
     const auto j = obs_a.ToJson();
-    Expect(j.contains("history") && j["global"].size() == 48, "TensorObservation::ToJson has history & 48-dim global");
+    Expect(j.contains("history") && j["global"].size() == 80, "TensorObservation::ToJson has history & 80-dim global");
+
+    // Explicit LIFO chain ownership & chain-top public IR encoding (g[48..63])
+    ygo_ai::DecisionContext chain_ctx;
+    chain_ctx.type = ygo_ai::DecisionType::SelectChain;
+    chain_ctx.player = 0;
+    chain_ctx.state.perspective_player = 0;
+    chain_ctx.state.turn_count = 1;
+    chain_ctx.state.phase = PHASE_MAIN1;
+    chain_ctx.state.lp[0] = 8000;
+    chain_ctx.state.lp[1] = 8000;
+    ygo_ai::ChainLinkState cl1;
+    cl1.chain_index = 1; cl1.triggering_player = 1; cl1.code = 14558127; cl1.triggering_location = LOCATION_HAND;
+    ygo_ai::ChainLinkState cl2;
+    cl2.chain_index = 2; cl2.triggering_player = 0; cl2.code = 24224830; cl2.triggering_location = LOCATION_SZONE;
+    chain_ctx.state.current_chain = {cl1, cl2};
+    const auto obs_self_top = enc.Encode(chain_ctx, &snap);
+    Expect(obs_self_top.global_feats[48] == 1.0f, "chain nonempty");
+    Expect(obs_self_top.global_feats[49] == 1.0f && obs_self_top.global_feats[50] == 0.0f, "chain top is self");
+    Expect(std::fabs(obs_self_top.global_feats[51] - 0.5f) < 1e-5f, "chain self ratio 0.5");
+    Expect(std::fabs(obs_self_top.global_feats[52] - 0.5f) < 1e-5f, "chain opp ratio 0.5");
+    Expect(obs_self_top.global_feats[53] == 1.0f, "is_select_chain == 1");
+    Expect(obs_self_top.global_feats[54] == 1.0f, "chain prev is opp");
+    Expect(obs_self_top.global_feats[63] == 1.0f && obs_self_top.global_feats[62] == 0.0f, "chain top from field");
+
+    chain_ctx.state.current_chain = {cl1};
+    const auto obs_opp_top = enc.Encode(chain_ctx, &snap);
+    Expect(obs_opp_top.global_feats[49] == 0.0f && obs_opp_top.global_feats[50] == 1.0f, "chain top is opp");
+    Expect(obs_opp_top.global_feats[54] == 0.0f, "single link has no prev opp");
+    Expect(obs_opp_top.global_feats[62] == 1.0f && obs_opp_top.global_feats[63] == 0.0f, "chain top from hand");
+
+    // M13: Selection intent encoding (DESTROY vs TOGRAVE, SELECT_EFFECTYN, SELECT_OPTION, ownership)
+    ygo_ai::DecisionContext sel_destroy;
+    sel_destroy.type = ygo_ai::DecisionType::SelectCard;
+    sel_destroy.player = 0;
+    sel_destroy.cancelable = true;
+    sel_destroy.min_select = 1;
+    sel_destroy.max_select = 2;
+    sel_destroy.hint_msg = 502; // HINTMSG_DESTROY
+    sel_destroy.cand_self_count = 1;
+    sel_destroy.cand_opp_count = 1;
+    sel_destroy.cand_deck_gy_count = 0;
+    sel_destroy.state.perspective_player = 0;
+    sel_destroy.state.turn_count = 2;
+    sel_destroy.state.phase = PHASE_MAIN1;
+    ygo_ai::LegalAction sa0; sa0.action_id = 0; sa0.category = "select_card"; sa0.card_code = 14558127; sa0.location = LOCATION_MZONE; sa0.target_controller = 0;
+    ygo_ai::LegalAction sa1; sa1.action_id = 1; sa1.category = "select_card"; sa1.card_code = 24224830; sa1.location = LOCATION_SZONE; sa1.target_controller = 1;
+    sel_destroy.legal_actions = {sa0, sa1};
+    const auto obs_dest = enc.Encode(sel_destroy, &snap);
+    Expect(obs_dest.global_feats[64] == 1.0f && obs_dest.global_feats[65] == 0.0f, "SELECT_CARD HINTMSG_DESTROY slot g[64]");
+    Expect(std::fabs(obs_dest.global_feats[73] - 0.2f) < 1e-5f, "min_select norm 1/5");
+    Expect(std::fabs(obs_dest.global_feats[74] - 0.4f) < 1e-5f, "max_select norm 2/5");
+    Expect(obs_dest.global_feats[75] == 1.0f, "cancelable flag g[75]");
+    Expect(obs_dest.global_feats[76] == 0.0f && obs_dest.global_feats[77] == 0.0f && obs_dest.global_feats[78] == 1.0f,
+           "mixed self/opp candidate ownership g[78]");
+    Expect(obs_dest.action_feats[0][33] == 1.0f && obs_dest.action_feats[0][34] == 0.0f, "action 0 target is self");
+    Expect(obs_dest.action_feats[1][33] == 0.0f && obs_dest.action_feats[1][34] == 1.0f, "action 1 target is opp");
+
+    ygo_ai::DecisionContext sel_gy = sel_destroy;
+    sel_gy.hint_msg = 504; // HINTMSG_TOGRAVE
+    sel_gy.cancelable = false;
+    sel_gy.cand_self_count = 2;
+    sel_gy.cand_opp_count = 0;
+    sel_gy.cand_deck_gy_count = 1;
+    const auto obs_gy = enc.Encode(sel_gy, &snap);
+    Expect(obs_gy.global_feats[64] == 0.0f && obs_gy.global_feats[65] == 1.0f, "SELECT_CARD HINTMSG_TOGRAVE slot g[65]");
+    Expect(obs_gy.global_feats[76] == 1.0f && obs_gy.global_feats[79] == 1.0f, "pure self + deck/gy flags");
+
+    ygo_ai::DecisionContext sel_yn;
+    sel_yn.type = ygo_ai::DecisionType::SelectEffectYN;
+    sel_yn.player = 0;
+    sel_yn.state.perspective_player = 0;
+    sel_yn.legal_actions = {{0, "yes", 14558127, 100, 0, 0, 1, {}, false}, {1, "no", 14558127, 100, 0, 0, 0, {}, false}};
+    const auto obs_yn = enc.Encode(sel_yn, &snap);
+    Expect(obs_yn.global_feats[72] == 1.0f, "SELECT_EFFECTYN sets intent slot g[72]");
+
+    ygo_ai::DecisionContext sel_opt;
+    sel_opt.type = ygo_ai::DecisionType::SelectOption;
+    sel_opt.player = 0;
+    sel_opt.state.perspective_player = 0;
+    sel_opt.legal_actions = {{0, "option", 0, 10, 0, 0, 0, {}, false}, {1, "option", 0, 11, 0, 0, 1, {}, false}};
+    const auto obs_opt = enc.Encode(sel_opt, &snap);
+    Expect(obs_opt.global_feats[72] == 1.0f, "SELECT_OPTION sets intent slot g[72]");
+
+    // M13: Runtime HOPT flag flips 0 -> 1 on activation and resets to 0 on new turn clear, FoW safe
+    ygo_ai::DecisionContext hopt_ctx;
+    hopt_ctx.type = ygo_ai::DecisionType::IdleCmd;
+    hopt_ctx.player = 0;
+    hopt_ctx.state.perspective_player = 0;
+    hopt_ctx.state.turn_count = 1;
+    hopt_ctx.state.phase = PHASE_MAIN1;
+    ygo_ai::CardInstanceState my_ash;
+    my_ash.code = 14558127; my_ash.controller = 0; my_ash.location = LOCATION_HAND; my_ash.sequence = 0; my_ash.position = POS_FACEUP_ATTACK;
+    ygo_ai::CardInstanceState opp_hidden_hopt;
+    opp_hidden_hopt.code = 0; opp_hidden_hopt.controller = 1; opp_hidden_hopt.location = LOCATION_HAND; opp_hidden_hopt.sequence = 0; opp_hidden_hopt.position = POS_FACEDOWN_DEFENSE; opp_hidden_hopt.is_masked = true;
+    hopt_ctx.state.field_cards = {my_ash, opp_hidden_hopt};
+    hopt_ctx.legal_actions = {{0, "activate", 14558127, 0, LOCATION_HAND, 0, 5, {}, false}};
+    const auto obs_h0 = enc.Encode(hopt_ctx, &snap);
+    Expect(obs_h0.entity_feats[0][48] == 0.0f && obs_h0.action_feats[0][32] == 0.0f, "HOPT used initially 0");
+
+    hopt_ctx.state.used_hopt_codes[0] = {14558127};
+    hopt_ctx.state.used_hopt_codes[1] = {14558127};
+    const auto obs_h1 = enc.Encode(hopt_ctx, &snap);
+    Expect(obs_h1.entity_feats[0][48] == 1.0f && obs_h1.action_feats[0][32] == 1.0f, "HOPT used flips to 1 after activation");
+    Expect(obs_h1.entity_feats[1][48] == 0.0f && obs_h1.entity_feats[1][8] == 1.0f, "Hidden opponent card never leaks HOPT flag");
+
+    hopt_ctx.state.used_hopt_codes[0].clear();
+    hopt_ctx.state.used_hopt_codes[1].clear();
+    const auto obs_h2 = enc.Encode(hopt_ctx, &snap);
+    Expect(obs_h2.entity_feats[0][48] == 0.0f && obs_h2.action_feats[0][32] == 0.0f, "HOPT used resets to 0 on new turn");
 }
 
 void TestOnnxDualVersionCompat(const ygo_ai::CardIRDatabase& ir_db) {

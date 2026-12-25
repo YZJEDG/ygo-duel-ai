@@ -71,6 +71,8 @@ public:
     bool Load(const std::string& model_path, std::string* err_msg = nullptr);
     bool IsLoaded() const;
     size_t ExpectedGlobalDim() const { return expected_global_dim_; }
+    size_t ExpectedEntityDim() const { return expected_entity_dim_; }
+    size_t ExpectedActionDim() const { return expected_action_dim_; }
     bool HasHistoryInput() const { return has_history_input_; }
     OnnxEvalResult Evaluate(const TensorObservation& obs) const;
 
@@ -80,6 +82,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     size_t expected_global_dim_ = 32;
+    size_t expected_entity_dim_ = 48;
+    size_t expected_action_dim_ = 32;
     bool has_history_input_ = false;
 };
 
