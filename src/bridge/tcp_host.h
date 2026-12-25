@@ -11,8 +11,12 @@ struct TcpHostConfig {
     std::string bind_addr = "127.0.0.1";
     uint16_t port = 0;
     std::string cdb_path = "assets/cards.cdb";
+    std::vector<std::string> overlay_cdbs;
     std::string script_dir = "third_party/ygopro-scripts";
     std::string extra_script_dir;
+    std::vector<std::string> extra_script_dirs;
+    std::vector<std::string> diy_packs;
+    bool diy_patched = false;
     std::string deck0_path;
     std::string deck1_path;
     std::string p1_agent_kind = "ir_heuristic";
@@ -34,8 +38,12 @@ struct TcpLobbyConfig {
     std::string bind_addr = "127.0.0.1";
     uint16_t port = 7911;
     std::string cdb_path = "assets/cards.cdb";
+    std::vector<std::string> overlay_cdbs;
     std::string script_dir = "third_party/ygopro-scripts";
     std::string extra_script_dir;
+    std::vector<std::string> extra_script_dirs;
+    std::vector<std::string> diy_packs;
+    bool diy_patched = false;
     std::string default_mode = "single"; // single | match | tag (used when join password has no S#/M#/T# prefix)
     bool tag_mode = false;
     std::string room_pass;
@@ -49,6 +57,7 @@ struct TcpLobbyConfig {
     std::string replay_dir = "data/replays/human"; // base dir (1v1/ & tag/); empty disables auto-save
 };
 
+void ClearHostScriptCache();
 int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db);
 int RunTcpLobbyMode(const TcpLobbyConfig& cfg);
 

@@ -121,8 +121,10 @@ struct HostCoreEnv {
     std::mutex io_mutex;
     std::string script_dir;
     std::string extra_script_dir;
+    std::vector<std::string> extra_script_dirs;
     std::atomic<uint32_t> script_errors{0};
     std::string loaded_cdb;
+    std::vector<std::string> loaded_overlay_cdbs;
 };
 
 HostCoreEnv g_host_env;
@@ -181,7 +183,20 @@ uint8_t* HostScriptReader(const char* script_name, int* len) {
         return true;
     };
     std::vector<uint8_t> buf;
-    if (!try_read(g_host_env.extra_script_dir, buf) && !try_read(g_host_env.script_dir, buf)) {
+    bool found = false;
+    for (const auto& dir : g_host_env.extra_script_dirs) {
+        if (try_read(dir, buf)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found && try_read(g_host_env.extra_script_dir, buf)) {
+        found = true;
+    }
+    if (!found && try_read(g_host_env.script_dir, buf)) {
+        found = true;
+    }
+    if (!found) {
         g_host_env.script_cache.emplace(rel, std::vector<uint8_t>{});
         *len = 0;
         return nullptr;
@@ -201,24 +216,17 @@ uint32_t HostMessageHandler(intptr_t pduel, uint32_t msg_type) {
     return 0;
 }
 
-bool EnsureHostEnvLoaded(const std::string& cdb_path, const std::string& script_dir, const std::string& extra_script_dir = "") {
-    if (g_host_env.script_dir != script_dir || g_host_env.extra_script_dir != extra_script_dir) {
-        g_host_env.script_cache.clear();
-        g_host_env.script_dir = script_dir;
-        g_host_env.extra_script_dir = extra_script_dir;
-    }
-    if (g_host_env.loaded_cdb == cdb_path && !g_host_env.cards.empty()) {
-        return true;
-    }
+bool LoadSingleHostCdbReadonly(const std::string& path, std::unordered_map<uint32_t, card_data>& out_cards) {
     sqlite3* db = nullptr;
-    if (sqlite3_open_v2(cdb_path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return false;
     }
-    g_host_env.cards.clear();
     const char* sql = "SELECT id, ot, alias, setcode, type, atk, def, level, race, attribute FROM datas;";
     sqlite3_stmt* stmt = nullptr;
+    bool ok = false;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        ok = true;
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             card_data cd;
             cd.code = static_cast<uint32_t>(sqlite3_column_int64(stmt, 0));
@@ -238,12 +246,51 @@ bool EnsureHostEnvLoaded(const std::string& cdb_path, const std::string& script_
                 cd.link_marker = static_cast<uint32_t>(cd.defense);
                 cd.defense = 0;
             }
-            g_host_env.cards[cd.code] = cd;
+            out_cards[cd.code] = cd;
         }
         sqlite3_finalize(stmt);
     }
     sqlite3_close(db);
+    return ok;
+}
+
+bool EnsureHostEnvLoaded(
+    const std::string& cdb_path,
+    const std::string& script_dir,
+    const std::string& extra_script_dir = "",
+    const std::vector<std::string>& overlay_cdbs = {},
+    const std::vector<std::string>& extra_script_dirs = {}) {
+    if (g_host_env.script_dir != script_dir ||
+        g_host_env.extra_script_dir != extra_script_dir ||
+        g_host_env.extra_script_dirs != extra_script_dirs) {
+        std::lock_guard<std::mutex> lock(g_host_env.script_mutex);
+        g_host_env.script_cache.clear();
+        g_host_env.script_dir = script_dir;
+        g_host_env.extra_script_dir = extra_script_dir;
+        g_host_env.extra_script_dirs = extra_script_dirs;
+    }
+    if (g_host_env.loaded_cdb == cdb_path &&
+        g_host_env.loaded_overlay_cdbs == overlay_cdbs &&
+        !g_host_env.cards.empty()) {
+        return true;
+    }
+    std::unordered_map<uint32_t, card_data> next_cards;
+    if (!LoadSingleHostCdbReadonly(cdb_path, next_cards)) {
+        return false;
+    }
+    for (const auto& ov : overlay_cdbs) {
+        if (ov.empty()) continue;
+        if (!LoadSingleHostCdbReadonly(ov, next_cards)) {
+            return false;
+        }
+    }
+    g_host_env.cards = std::move(next_cards);
     g_host_env.loaded_cdb = cdb_path;
+    g_host_env.loaded_overlay_cdbs = overlay_cdbs;
+    {
+        std::lock_guard<std::mutex> lock(g_host_env.script_mutex);
+        g_host_env.script_cache.clear();
+    }
     return !g_host_env.cards.empty();
 }
 
@@ -746,9 +793,14 @@ std::unique_ptr<IDecisionAgent> CreateHostAgent(
 
 } // namespace
 
+void ClearHostScriptCache() {
+    std::lock_guard<std::mutex> lock(g_host_env.script_mutex);
+    g_host_env.script_cache.clear();
+}
+
 int RunTcpHostMode(const TcpHostConfig& cfg, const CardIRDatabase* ir_db) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (!EnsureHostEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir)) {
+    if (!EnsureHostEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir, cfg.overlay_cdbs, cfg.extra_script_dirs)) {
         std::cout << nlohmann::json({{"ok", false}, {"error", "Failed to load CDB: " + cfg.cdb_path}}).dump() << "\n";
         return 1;
     }
@@ -2476,7 +2528,7 @@ struct LobbyRoom {
 } // namespace
 
 int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
-    if (!EnsureHostEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir)) {
+    if (!EnsureHostEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir, cfg.overlay_cdbs, cfg.extra_script_dirs)) {
         EmitLobbyJson({{"ok", false}, {"error", "Failed to load cards.cdb: " + cfg.cdb_path}});
         return 1;
     }
@@ -3445,6 +3497,20 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                         if (saved_ok) {
                             saved_path_str = target_path.generic_string();
                             saved_replays.push_back(saved_path_str);
+                            if (!cfg.diy_packs.empty() || cfg.diy_patched) {
+                                nlohmann::json meta = {
+                                    {"schema_version", 1},
+                                    {"replay_file", target_path.filename().string()},
+                                    {"diy_packs", cfg.diy_packs},
+                                    {"diy_patched", cfg.diy_patched || !cfg.diy_packs.empty()},
+                                    {"created_at", FormatReplayTimestamp()}
+                                };
+                                const std::string meta_str = meta.dump(2) + "\n";
+                                const std::vector<uint8_t> meta_bytes(meta_str.begin(), meta_str.end());
+                                const std::filesystem::path meta_path(target_path.string() + ".meta.json");
+                                std::string meta_err;
+                                (void)AtomicWriteReplayFile(meta_path, meta_bytes, rseq, &meta_err);
+                            }
                         }
                     }
                     nlohmann::json ev = {
@@ -3462,6 +3528,10 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                         {"saved", saved_ok},
                         {"path", saved_path_str}
                     };
+                    if (!cfg.diy_packs.empty() || cfg.diy_patched) {
+                        ev["diy_packs"] = cfg.diy_packs;
+                        ev["diy_patched"] = cfg.diy_patched || !cfg.diy_packs.empty();
+                    }
                     if (!save_err.empty()) ev["error"] = save_err;
                     EmitLobbyJson(ev);
                 }

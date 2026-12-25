@@ -60,11 +60,17 @@ struct CardIR {
 class CardIRDatabase {
 public:
     bool LoadFromFile(const std::string& json_path, std::string* err_msg = nullptr);
+    bool LoadOverlayFile(const std::string& json_path, std::string* err_msg = nullptr);
+    bool ApplyOverrideJson(const std::string& json_path, std::string* err_msg = nullptr);
+    void ClearOverlay();
     const CardIR* Find(uint32_t code) const;
+    const CardIR* FindBase(uint32_t code) const;
     size_t Size() const { return cards_.size(); }
+    size_t OverlaySize() const { return overlay_cards_.size(); }
 
 private:
     std::unordered_map<uint32_t, CardIR> cards_;
+    std::unordered_map<uint32_t, CardIR> overlay_cards_;
 };
 
 } // namespace ygo_ai

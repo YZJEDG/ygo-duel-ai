@@ -15,6 +15,7 @@
 #include "common.h"
 
 #include <nlohmann/json.hpp>
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1048,6 +1049,229 @@ static uint64_t MixSeed64(uint64_t base, uint64_t stream_idx) {
     return x ^ (x >> 31);
 }
 
+struct DiyPackResolution {
+    std::vector<std::string> pack_names;
+    std::vector<std::string> overlay_cdbs;
+    std::vector<std::string> extra_script_dirs;
+    std::vector<std::string> ir_delta_files;
+    std::vector<std::string> ir_override_files;
+    bool diy_patched = false;
+};
+
+static std::vector<std::string> SplitCsv(const std::string& raw) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char ch : raw) {
+        if (ch == ',') {
+            if (!cur.empty()) {
+                out.push_back(cur);
+                cur.clear();
+            }
+        } else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            cur.push_back(ch);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+static bool ResolveDiyPacks(
+    const std::string& diy_root,
+    const std::string& diy_packs_arg,
+    DiyPackResolution& out,
+    std::string* err_out) {
+    out = DiyPackResolution{};
+    if (diy_packs_arg.empty()) return true;
+    const std::filesystem::path verified_dir = std::filesystem::path(diy_root) / "verified";
+    if (!std::filesystem::exists(verified_dir) || !std::filesystem::is_directory(verified_dir)) {
+        if (err_out) *err_out = "DIY verified directory not found: " + verified_dir.string();
+        return false;
+    }
+    std::vector<std::string> requested;
+    if (diy_packs_arg == "all") {
+        for (const auto& ent : std::filesystem::directory_iterator(verified_dir)) {
+            if (!ent.is_directory()) continue;
+            if (std::filesystem::exists(ent.path() / "cards.cdb")) {
+                requested.push_back(ent.path().filename().string());
+            }
+        }
+        std::sort(requested.begin(), requested.end());
+    } else {
+        requested = SplitCsv(diy_packs_arg);
+    }
+    for (const auto& name : requested) {
+        if (name.find("..") != std::string::npos || name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
+            if (err_out) *err_out = "Invalid DIY pack name: " + name;
+            return false;
+        }
+        const std::filesystem::path pack_dir = verified_dir / name;
+        const std::filesystem::path cdb = pack_dir / "cards.cdb";
+        if (!std::filesystem::is_directory(pack_dir) || !std::filesystem::exists(cdb)) {
+            if (err_out) *err_out = "Verified DIY pack missing or incomplete: " + pack_dir.string();
+            return false;
+        }
+        out.pack_names.push_back(name);
+        out.overlay_cdbs.push_back(cdb.generic_string());
+        const std::filesystem::path scr = pack_dir / "script";
+        if (std::filesystem::is_directory(scr)) {
+            out.extra_script_dirs.push_back(scr.generic_string());
+        }
+        const std::filesystem::path ir_delta = pack_dir / "ir_delta.json";
+        if (std::filesystem::exists(ir_delta)) {
+            out.ir_delta_files.push_back(ir_delta.generic_string());
+        }
+        const std::filesystem::path ir_ovr = pack_dir / "ir_override.json";
+        if (std::filesystem::exists(ir_ovr)) {
+            out.ir_override_files.push_back(ir_ovr.generic_string());
+        }
+        const std::filesystem::path meta_p = pack_dir / "pack_meta.json";
+        if (std::filesystem::exists(meta_p)) {
+            try {
+                std::ifstream mifs(meta_p);
+                nlohmann::json mj;
+                mifs >> mj;
+                if (mj.is_object() && mj.value("allow_official_override", false)) {
+                    out.diy_patched = true;
+                }
+            } catch (...) {
+            }
+        }
+    }
+    return true;
+}
+
+static bool ApplyDiyIrOverlays(ygo_ai::CardIRDatabase& ir_db, const DiyPackResolution& diy, std::string* err_out) {
+    for (const auto& df : diy.ir_delta_files) {
+        if (!ir_db.LoadOverlayFile(df, err_out)) return false;
+    }
+    for (const auto& ov : diy.ir_override_files) {
+        if (!ir_db.ApplyOverrideJson(ov, err_out)) return false;
+    }
+    return true;
+}
+
+static int RunVerifyDiyPackMode(
+    const std::string& staging_dir_str,
+    const std::string& base_cdb,
+    const std::string& ir_path) {
+    const std::filesystem::path staging_dir(staging_dir_str);
+    const std::filesystem::path overlay_cdb = staging_dir / "cards.cdb";
+    const std::filesystem::path overlay_scr = staging_dir / "script";
+    if (!std::filesystem::is_directory(staging_dir) || !std::filesystem::exists(overlay_cdb)) {
+        std::cout << nlohmann::json({
+            {"ok", false},
+            {"staging_dir", staging_dir.generic_string()},
+            {"error", "staging_dir or cards.cdb missing"}
+        }).dump() << "\n";
+        return 1;
+    }
+
+    std::vector<uint32_t> pack_card_ids;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(overlay_cdb.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        std::cout << nlohmann::json({
+            {"ok", false},
+            {"staging_dir", staging_dir.generic_string()},
+            {"error", "Failed to open staging cards.cdb read-only"}
+        }).dump() << "\n";
+        return 1;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id FROM datas ORDER BY id ASC;", -1, &stmt, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            pack_card_ids.push_back(static_cast<uint32_t>(sqlite3_column_int64(stmt, 0)));
+        }
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+
+    if (pack_card_ids.empty()) {
+        std::cout << nlohmann::json({
+            {"ok", false},
+            {"staging_dir", staging_dir.generic_string()},
+            {"pack_card_ids", pack_card_ids},
+            {"error", "No cards found in staging cards.cdb"}
+        }).dump() << "\n";
+        return 1;
+    }
+
+    ygo_ai::CardIRDatabase ir_db;
+    if (std::filesystem::exists(ir_path)) {
+        std::string ir_err;
+        (void)ir_db.LoadFromFile(ir_path, &ir_err);
+    }
+    const std::filesystem::path ir_delta = staging_dir / "ir_delta.json";
+    if (std::filesystem::exists(ir_delta)) {
+        std::string ov_err;
+        if (!ir_db.LoadOverlayFile(ir_delta.string(), &ov_err)) {
+            std::cout << nlohmann::json({{"ok", false}, {"error", "ir_delta load failed: " + ov_err}}).dump() << "\n";
+            return 1;
+        }
+    }
+    const std::filesystem::path ir_ovr = staging_dir / "ir_override.json";
+    if (std::filesystem::exists(ir_ovr)) {
+        std::string ov_err;
+        if (!ir_db.ApplyOverrideJson(ir_ovr.string(), &ov_err)) {
+            std::cout << nlohmann::json({{"ok", false}, {"error", "ir_override failed: " + ov_err}}).dump() << "\n";
+            return 1;
+        }
+    }
+
+    std::vector<std::string> test_decks;
+    const std::filesystem::path decks_dir = staging_dir / "decks";
+    if (std::filesystem::is_directory(decks_dir)) {
+        for (const auto& ent : std::filesystem::directory_iterator(decks_dir)) {
+            if (ent.is_regular_file() && ent.path().extension() == ".ydk") {
+                test_decks.push_back(ent.path().generic_string());
+            }
+        }
+        std::sort(test_decks.begin(), test_decks.end());
+    }
+    const std::string deck0_opt = test_decks.size() >= 1 ? test_decks[0] : "";
+    const std::string deck1_opt = test_decks.size() >= 2 ? test_decks[1] : "";
+
+    const ygo_ai::DiyVerifyReport rep = ygo_ai::VerifyDiyPackCore(
+        base_cdb,
+        overlay_cdb.generic_string(),
+        "third_party/ygopro-scripts",
+        std::filesystem::is_directory(overlay_scr) ? overlay_scr.generic_string() : "",
+        pack_card_ids,
+        deck0_opt,
+        deck1_opt,
+        &ir_db);
+
+    nlohmann::json out = {
+        {"ok", rep.ok},
+        {"staging_dir", staging_dir.generic_string()},
+        {"pack_card_ids", pack_card_ids},
+        {"l2", {
+            {"ok", rep.l2_ok},
+            {"checked_cards", rep.l2_checked_cards},
+            {"errors", rep.l2_errors}
+        }},
+        {"l3", {
+            {"ok", rep.l3_ok},
+            {"steps", rep.l3_steps},
+            {"turns", rep.l3_turns},
+            {"elapsed_ms", rep.l3_elapsed_ms},
+            {"script_errors", rep.l3_script_errors},
+            {"errors", rep.l3_errors}
+        }},
+        {"l5", {
+            {"ok", rep.l5_ok},
+            {"games_played", rep.l5_games_played},
+            {"decisions_checked", rep.l5_decisions_checked},
+            {"nonfinite_count", rep.l5_nonfinite_count},
+            {"oob_action_count", rep.l5_oob_action_count},
+            {"script_errors", rep.l5_script_errors},
+            {"errors", rep.l5_errors}
+        }}
+    };
+    std::cout << out.dump() << "\n";
+    return rep.ok ? 0 : 1;
+}
+
 int main(int argc, char* argv[]) {
     int matches = 10;
     uint64_t base_seed = 20261223ULL;
@@ -1058,6 +1282,10 @@ int main(int argc, char* argv[]) {
     std::string ir_path = "data/card_ir/cards_ir.json";
     std::string cdb_path = "assets/cards.cdb";
     std::string extra_script_dir;
+    std::string diy_packs_arg;
+    std::string diy_root = "data/diy";
+    bool allow_diy_training = false;
+    std::string verify_diy_pack_dir;
     std::string p0_kind = "random";
     std::string p1_kind = "random";
     uint32_t rollout_k = 4;
@@ -1132,6 +1360,14 @@ int main(int argc, char* argv[]) {
             cdb_path = argv[++i];
         } else if (arg == "--extra-script-dir" && i + 1 < argc) {
             extra_script_dir = argv[++i];
+        } else if (arg == "--diy-packs" && i + 1 < argc) {
+            diy_packs_arg = argv[++i];
+        } else if (arg == "--diy-root" && i + 1 < argc) {
+            diy_root = argv[++i];
+        } else if (arg == "--allow-diy-training") {
+            allow_diy_training = true;
+        } else if (arg == "--verify-diy-pack" && i + 1 < argc) {
+            verify_diy_pack_dir = argv[++i];
         } else if (arg == "--p0-agent" && i + 1 < argc) {
             p0_kind = argv[++i];
         } else if (arg == "--p1-agent" && i + 1 < argc) {
@@ -1249,13 +1485,35 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (!verify_diy_pack_dir.empty()) {
+        return RunVerifyDiyPackMode(verify_diy_pack_dir, cdb_path, ir_path);
+    }
+
+    if (!diy_packs_arg.empty() && !allow_diy_training && (!dump_dataset_path.empty() || stdio_tensor)) {
+        std::cerr << "[ygo-duel-ai] Refusing training/dataset dump with --diy-packs unless --allow-diy-training is explicitly set.\n";
+        return 2;
+    }
+
+    DiyPackResolution diy_res;
+    if (!diy_packs_arg.empty()) {
+        std::string diy_err;
+        if (!ResolveDiyPacks(diy_root, diy_packs_arg, diy_res, &diy_err)) {
+            std::cerr << "[ygo-duel-ai] DIY pack resolution failed: " << diy_err << "\n";
+            return 1;
+        }
+    }
+
     if (!advise_json_path.empty() || advise_stdio || !analyze_yrp_json_path.empty() || tcp_host_port > 0 || tcp_lobby_port > 0) {
         if (tcp_lobby_port > 0) {
             ygo_ai::TcpLobbyConfig lcfg;
             lcfg.bind_addr = tcp_host_bind;
             lcfg.port = static_cast<uint16_t>(tcp_lobby_port);
             lcfg.cdb_path = cdb_path;
+            lcfg.overlay_cdbs = diy_res.overlay_cdbs;
             lcfg.extra_script_dir = extra_script_dir;
+            lcfg.extra_script_dirs = diy_res.extra_script_dirs;
+            lcfg.diy_packs = diy_res.pack_names;
+            lcfg.diy_patched = diy_res.diy_patched;
             lcfg.default_mode = lobby_mode;
             lcfg.tag_mode = (lobby_mode == "tag" || lobby_mode == "2v2");
             lcfg.room_pass = lobby_pass;
@@ -1270,8 +1528,19 @@ int main(int argc, char* argv[]) {
             std::string ir_err;
             ir_ok_cmd = ir_db_cmd.LoadFromFile(ir_path, &ir_err);
         }
+        if (ir_ok_cmd && !diy_res.pack_names.empty()) {
+            std::string ov_err;
+            if (!ApplyDiyIrOverlays(ir_db_cmd, diy_res, &ov_err)) {
+                std::cerr << "[ygo-duel-ai] DIY IR overlay error: " << ov_err << "\n";
+                return 1;
+            }
+        }
         const std::string eff_model = !p0_onnx_model_path.empty() ? p0_onnx_model_path : onnx_model_path;
         if (advise_stdio) {
+            if (!diy_res.overlay_cdbs.empty() || !diy_res.extra_script_dirs.empty()) {
+                (void)ygo_ai::ReloadCoreEnvironment(
+                    cdb_path, diy_res.overlay_cdbs, "third_party/ygopro-scripts", diy_res.extra_script_dirs, extra_script_dir);
+            }
             return RunAdviseStdioMode(
                 eff_model,
                 p0_kind,
@@ -1291,7 +1560,11 @@ int main(int argc, char* argv[]) {
             hcfg.bind_addr = tcp_host_bind;
             hcfg.port = static_cast<uint16_t>(tcp_host_port);
             hcfg.cdb_path = cdb_path;
+            hcfg.overlay_cdbs = diy_res.overlay_cdbs;
             hcfg.extra_script_dir = extra_script_dir;
+            hcfg.extra_script_dirs = diy_res.extra_script_dirs;
+            hcfg.diy_packs = diy_res.pack_names;
+            hcfg.diy_patched = diy_res.diy_patched;
             hcfg.deck0_path = deck0;
             hcfg.deck1_path = deck1;
             hcfg.p1_agent_kind = (p1_kind == "random" || p1_kind == "onnx_pv" || p1_kind == "ir_heuristic")
@@ -1399,6 +1672,12 @@ int main(int argc, char* argv[]) {
         ir_load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(ir_t1 - ir_t0).count();
         if (!ir_loaded) {
             std::cerr << "[ygo-duel-ai] IR load warning: " << err << "\n";
+        } else if (!diy_res.pack_names.empty()) {
+            std::string ov_err;
+            if (!ApplyDiyIrOverlays(ir_db, diy_res, &ov_err)) {
+                std::cerr << "[ygo-duel-ai] DIY IR overlay error: " << ov_err << "\n";
+                return 1;
+            }
         }
     }
 
@@ -1488,8 +1767,10 @@ int main(int argc, char* argv[]) {
                        int side_swaps_b) -> int {
         ygo_ai::DuelConfig cfg;
         cfg.cdb_path = cdb_path;
+        cfg.overlay_cdbs = diy_res.overlay_cdbs;
         cfg.script_dir = "third_party/ygopro-scripts";
         cfg.extra_script_dir = extra_script_dir;
+        cfg.extra_script_dirs = diy_res.extra_script_dirs;
         cfg.deck0_path = swapped ? deck1 : deck0;
         cfg.deck1_path = swapped ? deck0 : deck1;
         cfg.max_turns = max_turns;

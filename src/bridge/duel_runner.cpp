@@ -42,8 +42,12 @@ struct CoreEnv {
     std::unordered_map<std::string, std::vector<uint8_t>> script_cache;
     std::string script_dir;
     std::string extra_script_dir;
+    std::vector<std::string> extra_script_dirs;
     uint32_t script_errors = 0;
     std::string loaded_cdb;
+    std::vector<std::string> loaded_overlay_cdbs;
+    bool capture_errors = false;
+    std::vector<std::string> captured_errors;
 };
 
 CoreEnv g_env;
@@ -101,7 +105,20 @@ uint8_t* ScriptReaderCallback(const char* script_name, int* len) {
         return true;
     };
     std::vector<uint8_t> buf;
-    if (!try_read(g_env.extra_script_dir, buf) && !try_read(g_env.script_dir, buf)) {
+    bool found = false;
+    for (const auto& dir : g_env.extra_script_dirs) {
+        if (try_read(dir, buf)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found && try_read(g_env.extra_script_dir, buf)) {
+        found = true;
+    }
+    if (!found && try_read(g_env.script_dir, buf)) {
+        found = true;
+    }
+    if (!found) {
         g_env.script_cache.emplace(rel, std::vector<uint8_t>{});
         *len = 0;
         return nullptr;
@@ -116,30 +133,26 @@ uint32_t MessageHandlerCallback(intptr_t pduel, uint32_t msg_type) {
     char msg_buf[1024]{};
     get_log_message(pduel, msg_buf);
     ++g_env.script_errors;
+    if (g_env.capture_errors) {
+        g_env.captured_errors.emplace_back(msg_buf);
+    }
     std::cerr << "[ocgcore error] " << msg_buf << "\n";
     return 0;
 }
 
-bool EnsureEnvLoaded(const std::string& cdb_path, const std::string& script_dir, const std::string& extra_script_dir = "") {
-    if (g_env.script_dir != script_dir || g_env.extra_script_dir != extra_script_dir) {
-        g_env.script_cache.clear();
-        g_env.script_dir = script_dir;
-        g_env.extra_script_dir = extra_script_dir;
-    }
-    if (g_env.loaded_cdb == cdb_path && !g_env.cards.empty()) {
-        return true;
-    }
+bool LoadSingleCdbReadonly(const std::string& path, std::unordered_map<uint32_t, card_data>& out_cards) {
     sqlite3* db = nullptr;
-    if (sqlite3_open_v2(cdb_path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         if (db) {
             sqlite3_close(db);
         }
         return false;
     }
-    g_env.cards.clear();
     const char* sql = "SELECT id, ot, alias, setcode, type, atk, def, level, race, attribute FROM datas;";
     sqlite3_stmt* stmt = nullptr;
+    bool ok = false;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        ok = true;
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             card_data cd;
             cd.code = static_cast<uint32_t>(sqlite3_column_int64(stmt, 0));
@@ -159,12 +172,47 @@ bool EnsureEnvLoaded(const std::string& cdb_path, const std::string& script_dir,
                 cd.link_marker = static_cast<uint32_t>(cd.defense);
                 cd.defense = 0;
             }
-            g_env.cards[cd.code] = cd;
+            out_cards[cd.code] = cd;
         }
         sqlite3_finalize(stmt);
     }
     sqlite3_close(db);
+    return ok;
+}
+
+bool EnsureEnvLoaded(
+    const std::string& cdb_path,
+    const std::string& script_dir,
+    const std::string& extra_script_dir = "",
+    const std::vector<std::string>& overlay_cdbs = {},
+    const std::vector<std::string>& extra_script_dirs = {}) {
+    if (g_env.script_dir != script_dir ||
+        g_env.extra_script_dir != extra_script_dir ||
+        g_env.extra_script_dirs != extra_script_dirs) {
+        g_env.script_cache.clear();
+        g_env.script_dir = script_dir;
+        g_env.extra_script_dir = extra_script_dir;
+        g_env.extra_script_dirs = extra_script_dirs;
+    }
+    if (g_env.loaded_cdb == cdb_path &&
+        g_env.loaded_overlay_cdbs == overlay_cdbs &&
+        !g_env.cards.empty()) {
+        return true;
+    }
+    std::unordered_map<uint32_t, card_data> next_cards;
+    if (!LoadSingleCdbReadonly(cdb_path, next_cards)) {
+        return false;
+    }
+    for (const auto& ov : overlay_cdbs) {
+        if (ov.empty()) continue;
+        if (!LoadSingleCdbReadonly(ov, next_cards)) {
+            return false;
+        }
+    }
+    g_env.cards = std::move(next_cards);
     g_env.loaded_cdb = cdb_path;
+    g_env.loaded_overlay_cdbs = overlay_cdbs;
+    g_env.script_cache.clear();
     return !g_env.cards.empty();
 }
 
@@ -462,7 +510,7 @@ intptr_t CreateAndStartDuel(
     std::vector<uint32_t>* out_main1 = nullptr,
     std::vector<uint32_t>* out_extra0 = nullptr,
     std::vector<uint32_t>* out_extra1 = nullptr) {
-    if (!EnsureEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir)) {
+    if (!EnsureEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir, cfg.overlay_cdbs, cfg.extra_script_dirs)) {
         return 0;
     }
     set_card_reader(CardReaderCallback);
@@ -2127,8 +2175,270 @@ std::vector<LegalAction> BuildSelectPlaceActions(
     return actions;
 }
 
+void ClearScriptCache() {
+    g_env.script_cache.clear();
+}
+
+bool ReloadCoreEnvironment(
+    const std::string& cdb_path,
+    const std::vector<std::string>& overlay_cdbs,
+    const std::string& script_dir,
+    const std::vector<std::string>& extra_script_dirs,
+    const std::string& extra_script_dir) {
+    g_env.loaded_cdb.clear();
+    g_env.loaded_overlay_cdbs.clear();
+    g_env.script_cache.clear();
+    return EnsureEnvLoaded(cdb_path, script_dir, extra_script_dir, overlay_cdbs, extra_script_dirs);
+}
+
+bool LookupLoadedCardStats(uint32_t code, uint32_t* out_type, int32_t* out_atk, int32_t* out_def) {
+    auto it = g_env.cards.find(code);
+    if (it == g_env.cards.end()) {
+        return false;
+    }
+    if (out_type) *out_type = it->second.type;
+    if (out_atk) *out_atk = it->second.attack;
+    if (out_def) *out_def = it->second.defense;
+    return true;
+}
+
+DiyVerifyReport VerifyDiyPackCore(
+    const std::string& base_cdb,
+    const std::string& overlay_cdb,
+    const std::string& base_script_dir,
+    const std::string& overlay_script_dir,
+    const std::vector<uint32_t>& pack_card_ids,
+    const std::string& deck0_path,
+    const std::string& deck1_path,
+    const CardIRDatabase* ir_db) {
+    DiyVerifyReport rep;
+    const std::vector<std::string> ov_cdbs = overlay_cdb.empty() ? std::vector<std::string>{} : std::vector<std::string>{overlay_cdb};
+    const std::vector<std::string> ov_scripts = overlay_script_dir.empty() ? std::vector<std::string>{} : std::vector<std::string>{overlay_script_dir};
+    if (!ReloadCoreEnvironment(base_cdb, ov_cdbs, base_script_dir, ov_scripts, "")) {
+        rep.l2_errors.push_back("Failed to load base/overlay CDB into core environment");
+        return rep;
+    }
+    set_card_reader(CardReaderCallback);
+    set_script_reader(ScriptReaderCallback);
+    set_message_handler(MessageHandlerCallback);
+
+    // L2: Load every card in the pack via ocgcore new_card() to trigger Lua syntax + initial_effect(c).
+    g_env.capture_errors = true;
+    g_env.captured_errors.clear();
+    const uint32_t l2_err_before = g_env.script_errors;
+    uint32_t seed_seq[SEED_COUNT]{};
+    uint64_t sm = 0xD17C4ADULL;
+    for (int i = 0; i < SEED_COUNT; i += 2) {
+        const uint64_t w = SplitMix64(sm);
+        seed_seq[i] = static_cast<uint32_t>(w & 0xFFFFFFFFULL);
+        if (i + 1 < SEED_COUNT) seed_seq[i + 1] = static_cast<uint32_t>((w >> 32) & 0xFFFFFFFFULL);
+    }
+    intptr_t pd = create_duel_v2(seed_seq);
+    if (pd == 0) {
+        rep.l2_errors.push_back("create_duel_v2 returned 0 during L2 check");
+        g_env.capture_errors = false;
+        return rep;
+    }
+    uint8_t deck_seq = 0;
+    uint8_t extra_seq = 0;
+    constexpr uint32_t kExtraMask = TYPE_FUSION | TYPE_SYNCHRO | TYPE_XYZ | TYPE_LINK;
+    for (uint32_t code : pack_card_ids) {
+        auto it = g_env.cards.find(code);
+        if (it == g_env.cards.end()) {
+            rep.l2_errors.push_back("Pack card missing from overlay CDB: " + std::to_string(code));
+            continue;
+        }
+        const uint32_t ctype = it->second.type;
+        ++rep.l2_checked_cards;
+        if (ctype & TYPE_TOKEN) {
+            continue;
+        }
+        if (ctype & kExtraMask) {
+            new_card(pd, code, 0, 0, LOCATION_EXTRA, extra_seq++, POS_FACEDOWN_DEFENSE);
+        } else {
+            new_card(pd, code, 0, 0, LOCATION_DECK, deck_seq++, POS_FACEDOWN_DEFENSE);
+        }
+    }
+    end_duel(pd);
+    if (g_env.script_errors > l2_err_before) {
+        rep.l2_errors.insert(rep.l2_errors.end(), g_env.captured_errors.begin(), g_env.captured_errors.end());
+    }
+    rep.l2_ok = rep.l2_errors.empty();
+    g_env.captured_errors.clear();
+    g_env.capture_errors = false;
+
+    if (!rep.l2_ok) {
+        return rep;
+    }
+
+    // Build safe fallback vanilla dummy deck (40 cards) and pack-inclusive test deck.
+    std::vector<uint32_t> vanilla_pool;
+    for (const auto& kv : g_env.cards) {
+        const uint32_t c = kv.first;
+        const auto& cd = kv.second;
+        if (c >= 99000000U) continue;
+        if ((cd.type & TYPE_MONSTER) && (cd.type & TYPE_NORMAL) &&
+            !(cd.type & TYPE_PENDULUM) && !(cd.type & kExtraMask) && !(cd.type & TYPE_TOKEN)) {
+            if (cd.level >= 1 && cd.level <= 4 && cd.attack >= 1000 && cd.attack <= 2000) {
+                vanilla_pool.push_back(c);
+                if (vanilla_pool.size() >= 15) break;
+            }
+        }
+    }
+    std::sort(vanilla_pool.begin(), vanilla_pool.end());
+    if (vanilla_pool.empty()) {
+        vanilla_pool.push_back(89631139U);
+    }
+
+    DeckData dummy_deck;
+    size_t vi = 0;
+    while (dummy_deck.main.size() < 40) {
+        dummy_deck.main.push_back(vanilla_pool[vi % vanilla_pool.size()]);
+        ++vi;
+    }
+
+    DeckData pack_deck;
+    for (uint32_t code : pack_card_ids) {
+        auto it = g_env.cards.find(code);
+        if (it == g_env.cards.end()) continue;
+        const uint32_t ctype = it->second.type;
+        if (ctype & TYPE_TOKEN) continue;
+        if (ctype & kExtraMask) {
+            if (pack_deck.extra.size() < 15) pack_deck.extra.push_back(code);
+        } else {
+            for (int k = 0; k < 3 && pack_deck.main.size() < 40; ++k) {
+                pack_deck.main.push_back(code);
+            }
+        }
+    }
+    vi = 0;
+    while (pack_deck.main.size() < 40) {
+        pack_deck.main.push_back(vanilla_pool[vi % vanilla_pool.size()]);
+        ++vi;
+    }
+
+    // L3: Lifecycle smoke (<=200 steps, <=3s).
+    {
+        DuelConfig l3_cfg;
+        l3_cfg.cdb_path = base_cdb;
+        l3_cfg.overlay_cdbs = ov_cdbs;
+        l3_cfg.script_dir = base_script_dir;
+        l3_cfg.extra_script_dirs = ov_scripts;
+        l3_cfg.use_deck0_override = true;
+        l3_cfg.deck0_override = pack_deck;
+        l3_cfg.use_deck1_override = true;
+        l3_cfg.deck1_override = dummy_deck;
+        l3_cfg.seed = 20261803ULL;
+        l3_cfg.max_turns = 20;
+        l3_cfg.max_decisions = 199;
+        l3_cfg.record_actions = false;
+        RandomHeuristicAgent p0(18031U);
+        RandomHeuristicAgent p1(18032U);
+        g_env.capture_errors = true;
+        g_env.captured_errors.clear();
+        const auto t0 = std::chrono::steady_clock::now();
+        const DuelResult dr = DuelRunner(l3_cfg).RunMatch(p0, p1, ir_db);
+        const auto t1 = std::chrono::steady_clock::now();
+        g_env.capture_errors = false;
+        rep.l3_elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        rep.l3_steps = dr.decisions;
+        rep.l3_turns = dr.turns;
+        rep.l3_script_errors = dr.script_errors;
+        if (dr.script_errors > 0) {
+            rep.l3_errors.insert(rep.l3_errors.end(), g_env.captured_errors.begin(), g_env.captured_errors.end());
+            if (rep.l3_errors.empty()) rep.l3_errors.push_back("L3 ocgcore script_errors=" + std::to_string(dr.script_errors));
+        }
+        if (dr.decisions > 200) {
+            rep.l3_errors.push_back("L3 exceeded max steps 200: " + std::to_string(dr.decisions));
+        }
+        if (rep.l3_elapsed_ms > 3000.0) {
+            rep.l3_errors.push_back("L3 exceeded timeout 3000ms: " + std::to_string(rep.l3_elapsed_ms));
+        }
+        g_env.captured_errors.clear();
+        rep.l3_ok = rep.l3_errors.empty();
+    }
+
+    // L5: 2 headless matches with TensorEncoder finite check & action bounds check.
+    if (rep.l3_ok) {
+        DeckData d0 = pack_deck;
+        DeckData d1 = dummy_deck;
+        if (!deck0_path.empty()) {
+            const DeckData loaded0 = LoadYdkDeck(deck0_path);
+            if (!loaded0.main.empty()) d0 = loaded0;
+        }
+        if (!deck1_path.empty()) {
+            const DeckData loaded1 = LoadYdkDeck(deck1_path);
+            if (!loaded1.main.empty()) d1 = loaded1;
+        }
+        const TensorEncoder enc(ir_db);
+        auto check_finite_arr = [&](const auto& v) {
+            for (float x : v) {
+                if (!std::isfinite(x)) ++rep.l5_nonfinite_count;
+            }
+        };
+        for (int g = 0; g < 2; ++g) {
+            DuelConfig l5_cfg;
+            l5_cfg.cdb_path = base_cdb;
+            l5_cfg.overlay_cdbs = ov_cdbs;
+            l5_cfg.script_dir = base_script_dir;
+            l5_cfg.extra_script_dirs = ov_scripts;
+            l5_cfg.use_deck0_override = true;
+            l5_cfg.deck0_override = (g == 0) ? d0 : d1;
+            l5_cfg.use_deck1_override = true;
+            l5_cfg.deck1_override = (g == 0) ? d1 : d0;
+            l5_cfg.seed = 20261850ULL + static_cast<uint64_t>(g);
+            l5_cfg.max_turns = 30;
+            l5_cfg.max_decisions = 250;
+            l5_cfg.on_decision = [&](const DecisionContext& ctx, uint32_t chosen_idx) {
+                ++rep.l5_decisions_checked;
+                if (ctx.legal_actions.empty() || chosen_idx >= ctx.legal_actions.size()) {
+                    ++rep.l5_oob_action_count;
+                }
+                const auto obs = enc.Encode(ctx, nullptr);
+                check_finite_arr(obs.global_feats);
+                for (const auto& ef : obs.entity_feats) check_finite_arr(ef);
+                for (const auto& af : obs.action_feats) check_finite_arr(af);
+                for (const auto& hf : obs.history_feats) check_finite_arr(hf);
+            };
+            RandomHeuristicAgent p0(18500U + static_cast<uint32_t>(g) * 2U);
+            RandomHeuristicAgent p1(18501U + static_cast<uint32_t>(g) * 2U);
+            g_env.capture_errors = true;
+            g_env.captured_errors.clear();
+            const DuelResult dr = DuelRunner(l5_cfg).RunMatch(p0, p1, ir_db);
+            g_env.capture_errors = false;
+            ++rep.l5_games_played;
+            rep.l5_script_errors += dr.script_errors;
+            if (dr.script_errors > 0) {
+                rep.l5_errors.insert(rep.l5_errors.end(), g_env.captured_errors.begin(), g_env.captured_errors.end());
+            }
+            g_env.captured_errors.clear();
+        }
+        if (rep.l5_nonfinite_count > 0) {
+            rep.l5_errors.push_back("L5 non-finite tensor entries: " + std::to_string(rep.l5_nonfinite_count));
+        }
+        if (rep.l5_oob_action_count > 0) {
+            rep.l5_errors.push_back("L5 out-of-bounds action indices: " + std::to_string(rep.l5_oob_action_count));
+        }
+        if (rep.l5_script_errors > 0 && rep.l5_errors.empty()) {
+            rep.l5_errors.push_back("L5 script_errors=" + std::to_string(rep.l5_script_errors));
+        }
+        if (rep.l5_decisions_checked == 0) {
+            rep.l5_errors.push_back("L5 checked 0 decisions");
+        }
+        rep.l5_ok = rep.l5_errors.empty();
+    }
+
+    rep.ok = rep.l2_ok && rep.l3_ok && rep.l5_ok;
+    return rep;
+}
+
 bool IsExtraDeckCard(const std::string& cdb_path, uint32_t code) {
-    if (!EnsureEnvLoaded(cdb_path, g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir, g_env.extra_script_dir)) {
+    if (!EnsureEnvLoaded(
+            cdb_path,
+            g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir,
+            g_env.extra_script_dir,
+            g_env.loaded_overlay_cdbs,
+            g_env.extra_script_dirs)) {
         return false;
     }
     auto it = g_env.cards.find(code);
@@ -2150,7 +2460,12 @@ int ApplySideDeckSwap(
     if (out_deck.side.empty() || max_swaps <= 0) {
         return 0;
     }
-    EnsureEnvLoaded(cdb_path, g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir, g_env.extra_script_dir);
+    EnsureEnvLoaded(
+        cdb_path,
+        g_env.script_dir.empty() ? "third_party/ygopro-scripts" : g_env.script_dir,
+        g_env.extra_script_dir,
+        g_env.loaded_overlay_cdbs,
+        g_env.extra_script_dirs);
 
     auto swap_zone = [&](std::vector<uint32_t>& zone, bool is_extra, int budget) -> int {
         int swaps = 0;
@@ -2962,7 +3277,7 @@ ShadowLookaheadResult EvaluateShadowLookahead(
         if (!evaluator || !evaluator->IsLoaded()) {
             return finish("no_evaluator");
         }
-        if (!EnsureEnvLoaded(spec.cdb_path, spec.script_dir, spec.extra_script_dir)) {
+        if (!EnsureEnvLoaded(spec.cdb_path, spec.script_dir, spec.extra_script_dir, spec.overlay_cdbs, spec.extra_script_dirs)) {
             return finish("cdb_load_failed");
         }
         set_card_reader(CardReaderCallback);
@@ -3072,8 +3387,10 @@ ShadowLookaheadResult EvaluateShadowLookahead(
 
         DuelConfig sim_cfg;
         sim_cfg.cdb_path = spec.cdb_path;
+        sim_cfg.overlay_cdbs = spec.overlay_cdbs;
         sim_cfg.script_dir = spec.script_dir;
         sim_cfg.extra_script_dir = spec.extra_script_dir;
+        sim_cfg.extra_script_dirs = spec.extra_script_dirs;
         sim_cfg.record_actions = false;
         sim_cfg.fast_rollout_mode = true;
         sim_cfg.eval_belief = false;

@@ -37,6 +37,7 @@ SCRIPT_DIR = REPO_ROOT / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import diy_sandbox  # noqa: E402
 import expansion_sync  # noqa: E402
 import ygo_tui  # noqa: E402
 
@@ -318,6 +319,10 @@ class WebUIState:
         initial_token: str = "",
         auto_start_headless_room: bool = True,
         train_work_dir: str = "",
+        diy_root: Optional[Path] = None,
+        diy_harness_path: Optional[Path] = None,
+        diy_official_cdb: Optional[Path] = None,
+        diy_ir_path: Optional[Path] = None,
     ) -> None:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -327,6 +332,13 @@ class WebUIState:
         self._expansion_cache_dir = Path(expansion_cache_dir)
         self._config_path = Path(config_path)
         self._auto_start_headless_room = bool(auto_start_headless_room)
+        self._diy_root: Path = Path(diy_root) if diy_root is not None else diy_sandbox.DEFAULT_DIY_ROOT
+        self._diy_harness_path: Path = Path(diy_harness_path) if diy_harness_path is not None else diy_sandbox.DEFAULT_HARNESS
+        self._diy_official_cdb: Path = Path(diy_official_cdb) if diy_official_cdb is not None else diy_sandbox.DEFAULT_OFFICIAL_CDB
+        self._diy_ir_path: Path = Path(diy_ir_path) if diy_ir_path is not None else diy_sandbox.DEFAULT_OFFICIAL_IR
+        self.active_diy_packs: List[str] = []
+        self.diy_overlay_cards_count: int = 0
+        self.last_diy_reload_at: str = ""
         self._room_proc: Optional[subprocess.Popen[bytes]] = None
         self._room_mode_active: str = "single"
         self._room_port_active: int = 7911
@@ -1169,6 +1181,84 @@ class WebUIState:
             "expansions": exp_state,
             "total_card_names": len(card_names),
             "elapsed_ms": elapsed_ms,
+        }
+
+    def get_diy_packs_snapshot(self) -> Dict[str, Any]:
+        snap = diy_sandbox.list_diy_packs(self._diy_root)
+        with self._lock:
+            active_packs = list(self.active_diy_packs)
+            ov_count = int(self.diy_overlay_cards_count)
+            last_reload = self.last_diy_reload_at
+        return {
+            "ok": True,
+            **snap,
+            "active_diy_packs": active_packs,
+            "overlay_cards_count": ov_count,
+            "last_reload_at": last_reload,
+        }
+
+    def verify_diy_pack_api(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        raw_pack = str(body.get("pack", "") or "").strip()
+        try:
+            clean_name = diy_sandbox.validate_pack_name(raw_pack)
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        timeout_s = float(body.get("timeout_s", 15.0) or 15.0)
+        timeout_s = max(1.0, min(60.0, timeout_s))
+        rep = diy_sandbox.verify_diy_pack(
+            pack_name=clean_name,
+            diy_root=self._diy_root,
+            harness_path=self._diy_harness_path,
+            official_cdb=self._diy_official_cdb,
+            ir_path=self._diy_ir_path,
+            timeout_s=timeout_s,
+        )
+        if rep.get("status") == "missing_staging":
+            return 404, rep
+        self.log(f"DIY 沙盒验收 {clean_name}: status={rep.get('status')} ok={rep.get('ok')}")
+        return 200, rep
+
+    def reload_diy_packs_api(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        t0 = time.perf_counter()
+        raw_packs = body.get("packs", "all")
+        if isinstance(raw_packs, list):
+            packs_arg = ",".join(str(x).strip() for x in raw_packs if str(x).strip())
+        else:
+            packs_arg = str(raw_packs or "all").strip()
+        try:
+            ov = diy_sandbox.resolve_verified_diy_overlay(packs_arg, self._diy_root)
+        except Exception as exc:
+            return 400, {"ok": False, "error": str(exc)}
+
+        with self._lock:
+            exp_state = dict(getattr(self, "expansion_state", {}) or {})
+        active_cdb = self._resolve_active_cdb_path(exp_state)
+        base_names, base_aliases = ygo_tui.load_card_db(active_cdb)
+        merged_names = dict(base_names)
+        ov_count = 0
+        for ov_cdb in ov.get("overlay_cdbs") or []:
+            ov_names, _ = ygo_tui.load_card_db(Path(ov_cdb))
+            merged_names.update(ov_names)
+            ov_count += len(ov_names)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        with self._lock:
+            self.card_names = merged_names
+            self.card_aliases = base_aliases
+            self.active_diy_packs = list(ov.get("pack_names") or [])
+            self.diy_overlay_cards_count = ov_count
+            self.last_diy_reload_at = now_iso
+            self._log_locked(
+                f"DIY 卡包已热重载 ({elapsed_ms:.0f}ms): packs={self.active_diy_packs}, overlay_cards={ov_count}"
+            )
+        return 200, {
+            "ok": True,
+            "active_diy_packs": list(ov.get("pack_names") or []),
+            "diy_patched": bool(ov.get("diy_patched", False)),
+            "overlay_cards_count": ov_count,
+            "total_card_names": len(merged_names),
+            "elapsed_ms": elapsed_ms,
+            "last_reload_at": now_iso,
         }
 
     def send_bridge_command(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
@@ -3360,6 +3450,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </table>
       </div>
     </div>
+
+    <div class="card" style="margin-top:14px">
+      <div class="row" style="margin-bottom:10px">
+        <h3 style="margin:0">DIY 卡包沙盒管理（三区隔离 · 内存只读叠加）</h3>
+        <span class="spacer"></span>
+        <span id="diy-zone-badges" class="row"></span>
+        <button type="button" id="btn-diy-refresh" class="small tonal">刷新</button>
+        <button type="button" id="btn-diy-reload" class="small primary">热重载已验证包</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">
+        官方底库 <code>assets/cards.cdb</code> 与基础 Card-IR 全程只读；撞号默认拒绝，仅白名单 <code>allow_official_override</code> 放行。
+      </div>
+      <div id="diy-packs-list"><div class="muted">点击刷新查看三区状态...</div></div>
+    </div>
   </div>
 
   <!-- Replays Tab -->
@@ -3691,7 +3795,7 @@ document.querySelectorAll('.tab').forEach(btn => {
     document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
     document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + btn.dataset.tab));
     updateTabIndicator();
-    if (btn.dataset.tab === 'decks' && !allDecks.length) loadAssets();
+    if (btn.dataset.tab === 'decks') { if (!allDecks.length) loadAssets(); loadDiyPacks(); }
     if (btn.dataset.tab === 'replays') loadReplays();
     if (btn.dataset.tab === 'annotations') loadAnnotations();
     if (btn.dataset.tab === 'remote') loadRemoteStatus();
@@ -4248,6 +4352,73 @@ $('btn-reload-exp').onclick = async () => {
   }
 };
 
+async function loadDiyPacks() {
+  const el = $('diy-packs-list');
+  const badges = $('diy-zone-badges');
+  if (!el) return;
+  const { data } = await api('/api/diy/packs');
+  if (!data || !data.ok) {
+    el.innerHTML = `<div class="muted">加载失败：${esc((data && data.error) || 'unknown')}</div>`;
+    return;
+  }
+  const st = data.staging || [], vf = data.verified || [], qr = data.quarantine || [];
+  if (badges) {
+    badges.innerHTML =
+      `<span class="badge warn">待验 ${st.length}</span>` +
+      `<span class="badge ok">已验证 ${vf.length}</span>` +
+      `<span class="badge err">隔离 ${qr.length}</span>` +
+      `<span class="badge info">已挂载 ${(data.active_diy_packs || []).length}</span>`;
+  }
+  const rows = [];
+  for (const [zone, label, cls, list] of [
+    ['staging', 'staging', 'warn', st],
+    ['verified', 'verified', 'ok', vf],
+    ['quarantine', 'quarantine', 'err', qr],
+  ]) {
+    for (const item of list) {
+      const man = item.manifest || {};
+      const rep = item.report || {};
+      const sha = man.sha256 ? man.sha256.slice(0, 10) : '-';
+      const cards = (rep.card_ids || man.card_ids || []).length;
+      const ovr = ((item.meta || {}).allow_official_override) ? '<span class="badge warn">覆写白名单</span>' : '';
+      const act = zone === 'staging'
+        ? `<button type="button" class="small primary" onclick="verifyDiyPack('${esc(item.pack)}')">L1–L5 验收</button>`
+        : `<span class="muted tabular" style="font-size:12px">${esc(sha)}</span>`;
+      rows.push(`<tr><td><span class="badge ${cls}">${label}</span></td><td><strong>${esc(item.pack)}</strong> ${ovr}</td><td class="tabular">${cards || '-'}</td><td>${act}</td></tr>`);
+    }
+  }
+  el.innerHTML = rows.length
+    ? `<div style="overflow-x:auto"><table><thead><tr><th>状态区</th><th>卡包名</th><th>卡数</th><th>操作 / SHA</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+    : `<div class="muted">data/diy/ 三区暂无卡包。</div>`;
+}
+
+async function verifyDiyPack(packName) {
+  toast(`正在执行沙盒验收: ${packName}...`);
+  const { data } = await api('/api/diy/verify', 'POST', { pack: packName });
+  if (data && data.ok) {
+    toast(`验收通过并迁入 verified/: ${packName}`);
+  } else {
+    toast(`验收未通过已移入 quarantine/: ${packName}`, true);
+  }
+  loadDiyPacks();
+}
+
+if ($('btn-diy-refresh')) $('btn-diy-refresh').onclick = () => loadDiyPacks();
+if ($('btn-diy-reload')) {
+  $('btn-diy-reload').onclick = async () => {
+    const btn = $('btn-diy-reload');
+    btn.disabled = true;
+    const { data } = await api('/api/diy/reload', 'POST', { packs: 'all' });
+    btn.disabled = false;
+    if (data && data.ok) {
+      toast(`已热重载 ${(data.active_diy_packs || []).length} 个 DIY 包（叠加卡名 ${data.overlay_cards_count || 0}）`);
+      loadDiyPacks();
+    } else {
+      toast((data && data.error) || '热重载失败', true);
+    }
+  };
+}
+
 async function sendLobbyCmd(payload) {
   const { data } = await api('/api/bridge/command', 'POST', payload);
   toast(data.ok ? `指令已发送: ${payload.cmd}` : (data.error || '指令失败'), !data.ok);
@@ -4790,6 +4961,10 @@ def make_handler(state: WebUIState):
                 if not self._require_auth():
                     return
                 self._send_json(200, state.get_live_rl_status())
+            elif path == "/api/diy/packs":
+                if not self._require_auth():
+                    return
+                self._send_json(200, state.get_diy_packs_snapshot())
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -4877,6 +5052,12 @@ def make_handler(state: WebUIState):
             elif path == "/api/live-rl/stop":
                 res = state.request_stop_live_rl()
                 self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/diy/verify":
+                code, res = state.verify_diy_pack_api(body)
+                self._send_json(code, res)
+            elif path == "/api/diy/reload":
+                code, res = state.reload_diy_packs_api(body)
+                self._send_json(code, res)
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -5103,13 +5284,14 @@ def main() -> int:
     parser.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
     parser.add_argument("--token", type=str, default=os.environ.get("YGO_WEBUI_TOKEN", ""), help="Optional remote access password")
     parser.add_argument("--train-dir", type=str, default=os.environ.get("YGO_TRAIN_WORK_DIR", ""), help="Live RL work directory to monitor (e.g. data/selfplay/m13_arch)")
+    parser.add_argument("--diy-root", type=str, default=str(diy_sandbox.DEFAULT_DIY_ROOT), help="M18: DIY workspace root directory")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     if args.self_test:
         return run_self_test()
 
-    state = WebUIState(initial_token=args.token, train_work_dir=args.train_dir)
+    state = WebUIState(initial_token=args.token, train_work_dir=args.train_dir, diy_root=Path(args.diy_root))
     state.start_background()
     server = ThreadingHTTPServer(("127.0.0.1", int(args.port)), make_handler(state))
     url = f"http://127.0.0.1:{int(server.server_address[1])}/"

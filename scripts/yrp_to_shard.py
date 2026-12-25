@@ -2056,11 +2056,53 @@ def _load_manifest(manifest_path: Path) -> Dict[str, Any]:
     return {"version": 1, "updated_at": "", "replays": {}, "stats": {}}
 
 
+def _check_diy_sidecar(replay_path: Path) -> Tuple[bool, Dict[str, Any]]:
+    """Return (is_diy, meta_dict) if a sibling .meta.json marks the replay as DIY/patched."""
+    candidates = [
+        replay_path.with_name(replay_path.name + ".meta.json"),
+        replay_path.with_suffix(".meta.json"),
+    ]
+    for mp in candidates:
+        if not mp.is_file():
+            continue
+        try:
+            doc = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(doc, dict):
+            diy_packs = doc.get("diy_packs")
+            diy_patched = bool(doc.get("diy_patched", False))
+            if diy_patched or (isinstance(diy_packs, list) and len(diy_packs) > 0) or (
+                isinstance(diy_packs, str) and bool(diy_packs.strip())
+            ):
+                return True, {"sidecar": mp.name, "diy_packs": diy_packs or [], "diy_patched": diy_patched}
+    return False, {}
+
+
+def _find_non_official_deck_cards(parsed: Dict[str, Any], valid_card_ids: Set[int]) -> List[int]:
+    if not valid_card_ids:
+        return []
+    unknown: Set[int] = set()
+    for deck in parsed.get("decks", []) or []:
+        if not isinstance(deck, dict):
+            continue
+        for zone in ("main", "extra", "side"):
+            for cid in deck.get(zone, []) or []:
+                try:
+                    cid_i = int(cid) & 0x7FFFFFFF
+                except Exception:
+                    continue
+                if cid_i > 0 and cid_i not in valid_card_ids:
+                    unknown.add(cid_i)
+    return sorted(unknown)
+
+
 def _recompute_manifest_stats(manifest: Dict[str, Any]) -> Dict[str, Any]:
     replays = manifest.get("replays", {})
     exported = 0
     skipped_short = 0
     skipped_tag = 0
+    skipped_diy = 0
     skipped_other = 0
     total_samples = 0
     l2_total = 0
@@ -2080,6 +2122,8 @@ def _recompute_manifest_stats(manifest: Dict[str, Any]) -> Dict[str, Any]:
             skipped_short += 1
         elif st == "skipped_tag":
             skipped_tag += 1
+        elif st == "skipped_diy":
+            skipped_diy += 1
         else:
             skipped_other += 1
     stats = {
@@ -2087,6 +2131,7 @@ def _recompute_manifest_stats(manifest: Dict[str, Any]) -> Dict[str, Any]:
         "exported": exported,
         "skipped_short": skipped_short,
         "skipped_tag": skipped_tag,
+        "skipped_diy": skipped_diy,
         "skipped_other": skipped_other,
         "total_human_samples": total_samples,
         "unique_decks": len(uniq_decks),
@@ -2127,6 +2172,7 @@ def run_incremental_scan(
             "newly_exported": 0,
             "newly_skipped_short": 0,
             "newly_skipped_tag": 0,
+            "newly_skipped_diy": 0,
             "newly_skipped_other": 0,
             "stats": stats,
         }
@@ -2144,6 +2190,7 @@ def run_incremental_scan(
     newly_exported = 0
     newly_skipped_short = 0
     newly_skipped_tag = 0
+    newly_skipped_diy = 0
     newly_skipped_other = 0
     dirty = False
     now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -2174,6 +2221,16 @@ def run_incremental_scan(
             "gamma": gamma,
             "updated_at": now_iso,
         }
+        is_diy_sidecar, diy_meta = _check_diy_sidecar(fp)
+        if is_diy_sidecar:
+            base_rec["status"] = "skipped_diy"
+            base_rec["reason"] = "diy_sidecar_marker"
+            base_rec["diy_meta"] = diy_meta
+            replays_map[sha] = base_rec
+            newly_skipped_diy += 1
+            dirty = True
+            continue
+
         try:
             parsed = parse_yrp_bytes(raw, source_name=fp.name)
         except Exception as exc:
@@ -2196,6 +2253,18 @@ def run_incremental_scan(
             dirty = True
             continue
 
+        if valid_card_ids is None:
+            valid_card_ids = _load_cdb_card_ids(cdb_path)
+        non_official_ids = _find_non_official_deck_cards(parsed, valid_card_ids)
+        if non_official_ids:
+            base_rec["status"] = "skipped_diy"
+            base_rec["reason"] = "non_official_card_ids"
+            base_rec["non_official_ids"] = non_official_ids[:20]
+            replays_map[sha] = base_rec
+            newly_skipped_diy += 1
+            dirty = True
+            continue
+
         num_resp = int(parsed.get("num_responses", 0) or 0)
         if num_resp < min_steps:
             base_rec["status"] = "skipped_short"
@@ -2206,8 +2275,6 @@ def run_incremental_scan(
             dirty = True
             continue
 
-        if valid_card_ids is None:
-            valid_card_ids = _load_cdb_card_ids(cdb_path)
         if encoder is None:
             ir_cache = CardIRCache(ir_path if ir_path.exists() else None)
             encoder = PythonTensorEncoder(ir_cache)
@@ -2311,6 +2378,7 @@ def run_incremental_scan(
         "newly_exported": newly_exported,
         "newly_skipped_short": newly_skipped_short,
         "newly_skipped_tag": newly_skipped_tag,
+        "newly_skipped_diy": newly_skipped_diy,
         "newly_skipped_other": newly_skipped_other,
         "stats": stats,
     }

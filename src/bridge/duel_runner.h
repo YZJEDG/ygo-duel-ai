@@ -25,8 +25,10 @@ struct DeckData {
 
 struct DuelConfig {
     std::string cdb_path;
+    std::vector<std::string> overlay_cdbs;
     std::string script_dir;
     std::string extra_script_dir;
+    std::vector<std::string> extra_script_dirs;
     std::string deck0_path;
     std::string deck1_path;
     bool use_deck0_override = false;
@@ -48,6 +50,42 @@ struct DuelConfig {
 };
 
 DeckData LoadYdkDeck(const std::string& path);
+void ClearScriptCache();
+bool ReloadCoreEnvironment(
+    const std::string& cdb_path,
+    const std::vector<std::string>& overlay_cdbs,
+    const std::string& script_dir,
+    const std::vector<std::string>& extra_script_dirs,
+    const std::string& extra_script_dir = "");
+bool LookupLoadedCardStats(uint32_t code, uint32_t* out_type, int32_t* out_atk, int32_t* out_def);
+struct DiyVerifyReport {
+    bool ok = false;
+    bool l2_ok = false;
+    uint32_t l2_checked_cards = 0;
+    std::vector<std::string> l2_errors;
+    bool l3_ok = false;
+    uint32_t l3_steps = 0;
+    uint32_t l3_turns = 0;
+    double l3_elapsed_ms = 0.0;
+    uint32_t l3_script_errors = 0;
+    std::vector<std::string> l3_errors;
+    bool l5_ok = false;
+    uint32_t l5_games_played = 0;
+    uint32_t l5_decisions_checked = 0;
+    uint32_t l5_nonfinite_count = 0;
+    uint32_t l5_oob_action_count = 0;
+    uint32_t l5_script_errors = 0;
+    std::vector<std::string> l5_errors;
+};
+DiyVerifyReport VerifyDiyPackCore(
+    const std::string& base_cdb,
+    const std::string& overlay_cdb,
+    const std::string& base_script_dir,
+    const std::string& overlay_script_dir,
+    const std::vector<uint32_t>& pack_card_ids,
+    const std::string& deck0_path,
+    const std::string& deck1_path,
+    const CardIRDatabase* ir_db);
 bool IsExtraDeckCard(const std::string& cdb_path, uint32_t code);
 std::vector<LegalAction> BuildSelectPlaceActions(
     uint8_t player,
@@ -173,8 +211,10 @@ struct ShadowSnapshotSpec {
     BeliefSnapshot belief;
     bool has_belief = false;
     std::string cdb_path = "assets/cards.cdb";
+    std::vector<std::string> overlay_cdbs;
     std::string script_dir = "third_party/ygopro-scripts";
     std::string extra_script_dir;
+    std::vector<std::string> extra_script_dirs;
     uint32_t shadow_k = 3;
     double shadow_max_ms = 200.0;
     uint32_t lookahead_steps = 2;

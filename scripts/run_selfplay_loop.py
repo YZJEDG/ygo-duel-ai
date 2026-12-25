@@ -1458,9 +1458,19 @@ def main() -> int:
     parser.add_argument("--l1-human-deck-ratio", type=float, default=0.20, help="Live RL: L1 free self-play fraction using human decks")
     parser.add_argument("--l2-max-replays-per-game", type=int, default=2, help="Live RL: max L2 same-seed counterfactual replays per human game")
     parser.add_argument("--l2-temp", type=float, default=0.45, help="Live RL: exploration temperature for L2 counterfactual replays")
+    parser.add_argument("--diy-packs", type=str, default="", help="M18: optional DIY pack names (blocked unless --allow-diy-training)")
+    parser.add_argument("--allow-diy-training", action="store_true", default=False, help="M18: explicitly permit DIY packs during experimental training")
     parser.add_argument("--python", type=str, default=sys.executable)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+
+    if str(args.diy_packs or "").strip() and not bool(args.allow_diy_training):
+        print(
+            "[ASSERTION FAILED] Refusing self-play training with --diy-packs "
+            f"({args.diy_packs!r}) unless --allow-diy-training is explicitly set.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     if args.games_per_iter < 2 or args.games_per_iter % 2 != 0:
         parser.error("--games-per-iter must be an even integer >= 2.")

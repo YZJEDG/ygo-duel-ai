@@ -571,13 +571,12 @@ def parse_version_int(value: str) -> int:
     return int(value.strip(), 0)
 
 
-def load_card_names(cdb_path: str) -> Dict[int, str]:
-    """Load read-only card code -> localized name mapping from assets/cards.cdb."""
+def _load_single_cdb_names(cdb_path: str, out: Dict[int, str]) -> None:
     if not cdb_path:
-        return {}
+        return
     p = Path(cdb_path)
     if not p.exists():
-        return {}
+        return
     conn: Optional[sqlite3.Connection] = None
     try:
         uri = f"file:{quote(p.resolve().as_posix(), safe=':/')}?mode=ro"
@@ -586,15 +585,26 @@ def load_card_names(cdb_path: str) -> Dict[int, str]:
         except sqlite3.Error:
             conn = sqlite3.connect(str(p), timeout=2.0)
         cur = conn.execute("SELECT id, name FROM texts")
-        return {int(row[0]): str(row[1]) for row in cur.fetchall() if row[0] is not None and row[1] is not None}
+        for row in cur.fetchall():
+            if row[0] is not None and row[1] is not None:
+                out[int(row[0])] = str(row[1])
     except Exception:
-        return {}
+        return
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
+
+
+def load_card_names(cdb_path: str, overlay_cdbs: Optional[Sequence[str]] = None) -> Dict[int, str]:
+    """Load read-only card code -> localized name mapping, with optional ordered DIY CDB overlays."""
+    names: Dict[int, str] = {}
+    _load_single_cdb_names(cdb_path, names)
+    for ov in overlay_cdbs or ():
+        _load_single_cdb_names(str(ov), names)
+    return names
 
 
 def send_frame(sock: socket.socket, proto: int, payload: bytes = b"") -> None:
@@ -2213,6 +2223,8 @@ class HarnessAdvisor:
         cdb_path: str = "",
         extra_script_dir: str = "",
         card_ir: str = "",
+        diy_packs: str = "",
+        diy_root: str = "",
         agent_mode: str = "onnx_pv",
         search_budget: int = 12,
         search_max_ms: float = 60.0,
@@ -2228,6 +2240,8 @@ class HarnessAdvisor:
         self.cdb_path = cdb_path
         self.extra_script_dir = extra_script_dir
         self.card_ir = card_ir
+        self.diy_packs = diy_packs
+        self.diy_root = diy_root
         self.agent_mode = agent_mode if agent_mode in ("onnx_pv", "neural_search") else "onnx_pv"
         self.search_budget = max(0, int(search_budget))
         self.search_max_ms = max(0.0, float(search_max_ms))
@@ -2378,6 +2392,10 @@ class HarnessAdvisor:
             cmd += ["--extra-script-dir", self.extra_script_dir]
         if self.card_ir:
             cmd += ["--card-ir", self.card_ir]
+        if self.diy_packs:
+            cmd += ["--diy-packs", self.diy_packs]
+            if self.diy_root:
+                cmd += ["--diy-root", self.diy_root]
         return cmd
 
     def _start(self) -> bool:
@@ -2750,6 +2768,8 @@ def run_bridge_client(
     control_queue: Optional["queue.Queue[Dict[str, Any]]"] = None,
     extra_script_dir: str = "",
     card_ir: str = "",
+    diy_packs: str = "",
+    diy_root: str = "data/diy",
     battle_guard: bool = True,
     persona: str = "instant",
     agent_mode: Optional[str] = None,
@@ -2790,6 +2810,8 @@ def run_bridge_client(
         cdb_path=eff_cdb if eff_cdb != DEFAULT_CDB_PATH else "",
         extra_script_dir=eff_extra_scripts,
         card_ir=eff_ir,
+        diy_packs=diy_packs,
+        diy_root=diy_root,
         agent_mode=str(persona_cfg["agent_mode"]),
         search_budget=int(persona_cfg["search_budget"]),
         search_max_ms=float(persona_cfg["search_max_ms"]),
@@ -2798,7 +2820,18 @@ def run_bridge_client(
         shadow_max_ms=float(persona_cfg.get("shadow_max_ms", 200.0) or 200.0),
     )
     init_reload = advisor.maybe_reload_model()
-    card_names = load_card_names(eff_cdb)
+    diy_overlay_cdbs: List[str] = []
+    if diy_packs.strip():
+        try:
+            _scripts_dir = str(Path(__file__).resolve().parent)
+            if _scripts_dir not in sys.path:
+                sys.path.insert(0, _scripts_dir)
+            import diy_sandbox  # noqa: E402
+            _ov = diy_sandbox.resolve_verified_diy_overlay(diy_packs, Path(diy_root or "data/diy"))
+            diy_overlay_cdbs = list(_ov.get("overlay_cdbs") or [])
+        except Exception as exc:
+            print(f"[diy] warning: failed to resolve DIY overlay for card names: {exc}", file=sys.stderr)
+    card_names = load_card_names(eff_cdb, diy_overlay_cdbs)
     board = FoWBoardState(0)
     main_codes, extra_codes, side = parse_ydk_split(deck_path)
     main_extra = main_codes + extra_codes
@@ -4334,6 +4367,8 @@ def main() -> int:
     parser.add_argument("--cdb", type=str, default=DEFAULT_CDB_PATH)
     parser.add_argument("--extra-script-dir", type=str, default="", help="Optional extra/DIY Lua script directory")
     parser.add_argument("--card-ir", type=str, default="", help="Optional merged Card-IR JSON path")
+    parser.add_argument("--diy-packs", type=str, default="", help="M18: verified DIY pack names (comma-separated or 'all')")
+    parser.add_argument("--diy-root", type=str, default="data/diy", help="M18: DIY workspace root directory")
     parser.add_argument("--version", type=parse_version_int, default=DEFAULT_CLIENT_VERSION)
     parser.add_argument("--mode", choices=["auto", "copilot"], default="copilot")
     parser.add_argument("--advice-out", type=str, default="")
@@ -4429,6 +4464,8 @@ def main() -> int:
         control_stdin=bool(args.control_stdin),
         extra_script_dir=args.extra_script_dir,
         card_ir=args.card_ir,
+        diy_packs=args.diy_packs,
+        diy_root=args.diy_root,
         battle_guard=bool(args.battle_guard),
         persona=args.persona,
         agent_mode=args.agent_mode,

@@ -8,6 +8,7 @@
 #include "encoder/tensor_encoder.h"
 #include "ir/card_ir.h"
 
+#include <sqlite3.h>
 #include <algorithm>
 #include <set>
 #include <cmath>
@@ -1526,6 +1527,153 @@ void TestM15ShadowLookaheadInvariants(const ygo_ai::CardIRDatabase& ir_db) {
     }
 }
 
+void TestM18DiyOverlayInvariants(const ygo_ai::CardIRDatabase& base_ir_db) {
+    std::cout << "[TEST] m18_diy_overlay_invariants\n";
+    ygo_ai::CardIRDatabase ir_db;
+    std::string err;
+    Expect(ir_db.LoadFromFile("data/card_ir/cards_ir.json", &err), "M18 load base Card-IR");
+    Expect(ir_db.OverlaySize() == 0, "M18 initial overlay size is 0");
+    const auto* orig_ash = base_ir_db.Find(14558127U);
+    Expect(orig_ash != nullptr, "M18 official card 14558127 present in base IR");
+    const size_t base_count = ir_db.Size();
+
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "ygo_m18_unit_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 1. Load overlay delta JSON for original DIY card 99000001
+    const std::filesystem::path delta_path = tmp_dir / "ir_delta.json";
+    {
+        std::ofstream ofs(delta_path);
+        ofs << R"({
+            "99000001": {
+                "code": 99000001,
+                "name": "M18 Test Dragon",
+                "type": 33,
+                "atk": 2500,
+                "def": 2000,
+                "level": 7,
+                "has_script": true,
+                "categories": ["SPECIAL_SUMMON"],
+                "parse_confidence": "v2"
+            }
+        })";
+    }
+    Expect(ir_db.LoadOverlayFile(delta_path.string(), &err), "M18 LoadOverlayFile succeeded");
+    Expect(ir_db.Size() == base_count, "M18 base IR size unchanged after overlay load");
+    Expect(ir_db.OverlaySize() == 1, "M18 overlay size == 1");
+    const auto* diy_card = ir_db.Find(99000001U);
+    Expect(diy_card != nullptr && diy_card->atk == 2500, "M18 Find(99000001) hits overlay");
+    Expect(ir_db.FindBase(99000001U) == nullptr, "M18 FindBase(99000001) remains nullptr");
+
+    // 2. Apply valid ir_override.json (merge + replace)
+    const std::filesystem::path ovr_path = tmp_dir / "ir_override.json";
+    {
+        std::ofstream ofs(ovr_path);
+        ofs << R"({
+            "schema_version": 1,
+            "pack": "m18_unit",
+            "overrides": {
+                "14558127": {
+                    "mode": "merge",
+                    "flags_add": ["can_negate", "has_hopt"],
+                    "flags_remove": [],
+                    "effect_hints": [
+                        {
+                            "trigger_zone": "HAND",
+                            "timing": "QUICK",
+                            "cost": "DISCARD_SELF",
+                            "impact": ["NEGATE_EFFECT"],
+                            "disruption_tier": 3
+                        }
+                    ]
+                },
+                "99000001": {
+                    "mode": "replace",
+                    "flags_add": ["is_handtrap", "can_destroy"]
+                }
+            }
+        })";
+    }
+    Expect(ir_db.ApplyOverrideJson(ovr_path.string(), &err), "M18 ApplyOverrideJson succeeded");
+    const auto* ov_ash = ir_db.Find(14558127U);
+    const auto* base_ash_after = ir_db.FindBase(14558127U);
+    Expect(ov_ash != nullptr && ov_ash->HasCategory("NEGATE") && ov_ash->parse_confidence == "override_v1",
+           "M18 Find(14558127) returns merged override");
+    Expect(base_ash_after != nullptr && base_ash_after->parse_confidence != "override_v1",
+           "M18 base 14558127 untouched");
+    const auto* rep_diy = ir_db.Find(99000001U);
+    Expect(rep_diy != nullptr && rep_diy->is_handtrap && rep_diy->HasCategory("DESTROY") &&
+               !rep_diy->HasCategory("SPECIAL_SUMMON"),
+           "M18 replace mode overwrites categories while preserving identity");
+
+    // 3. Reject invalid override key without mutating overlay
+    const std::filesystem::path bad_ovr = tmp_dir / "bad_override.json";
+    {
+        std::ofstream ofs(bad_ovr);
+        ofs << R"({"schema_version": 1, "overrides": {"99000001": {"bad_key": 123}}})";
+    }
+    err.clear();
+    Expect(!ir_db.ApplyOverrideJson(bad_ovr.string(), &err) && !err.empty(),
+           "M18 invalid override key rejected");
+    Expect(ir_db.OverlaySize() == 2, "M18 overlay unchanged after rejected override");
+
+    // 4. ClearOverlay restores base cleanly
+    ir_db.ClearOverlay();
+    Expect(ir_db.OverlaySize() == 0, "M18 ClearOverlay empties overlay");
+    Expect(ir_db.Find(99000001U) == nullptr, "M18 DIY card absent after ClearOverlay");
+    const auto* restored_ash = ir_db.Find(14558127U);
+    Expect(restored_ash != nullptr && orig_ash != nullptr &&
+               restored_ash->parse_confidence == orig_ash->parse_confidence,
+           "M18 official card restored after ClearOverlay");
+
+    // 5. Multi-readonly CDB overlay (later overrides earlier) & clean restore
+    const std::filesystem::path cdb1 = tmp_dir / "ov1.cdb";
+    const std::filesystem::path cdb2 = tmp_dir / "ov2.cdb";
+    auto write_test_cdb = [](const std::filesystem::path& p, uint32_t id, int atk, int def) {
+        sqlite3* db = nullptr;
+        if (sqlite3_open(p.string().c_str(), &db) != SQLITE_OK) return false;
+        const char* ddl =
+            "CREATE TABLE datas(id INTEGER PRIMARY KEY,ot INT,alias INT,setcode INT,type INT,atk INT,def INT,level INT,race INT,attribute INT,category INT);"
+            "CREATE TABLE texts(id INTEGER PRIMARY KEY,name TEXT,desc TEXT,str1 TEXT,str2 TEXT,str3 TEXT,str4 TEXT,str5 TEXT,str6 TEXT,str7 TEXT,str8 TEXT,str9 TEXT,str10 TEXT,str11 TEXT,str12 TEXT,str13 TEXT,str14 TEXT,str15 TEXT,str16 TEXT);";
+        char* errmsg = nullptr;
+        bool ok = (sqlite3_exec(db, ddl, nullptr, nullptr, &errmsg) == SQLITE_OK);
+        if (errmsg) sqlite3_free(errmsg);
+        if (ok) {
+            std::string ins = "INSERT INTO datas VALUES(" + std::to_string(id) + ",3,0,0,17," +
+                              std::to_string(atk) + "," + std::to_string(def) + ",4,1,1,0);";
+            ok = (sqlite3_exec(db, ins.c_str(), nullptr, nullptr, &errmsg) == SQLITE_OK);
+            if (errmsg) sqlite3_free(errmsg);
+        }
+        sqlite3_close(db);
+        return ok;
+    };
+    Expect(write_test_cdb(cdb1, 99000001U, 1900, 1000), "M18 create ov1.cdb");
+    Expect(write_test_cdb(cdb2, 99000001U, 2500, 2000), "M18 create ov2.cdb");
+
+    Expect(ygo_ai::ReloadCoreEnvironment(
+               "assets/cards.cdb",
+               {cdb1.string(), cdb2.string()},
+               "third_party/ygopro-scripts",
+               {}),
+           "M18 ReloadCoreEnvironment with 2 overlays");
+    uint32_t out_type = 0;
+    int32_t out_atk = -1;
+    int32_t out_def = -1;
+    Expect(ygo_ai::LookupLoadedCardStats(99000001U, &out_type, &out_atk, &out_def) && out_atk == 2500 && out_def == 2000,
+           "M18 later overlay CDB overrides earlier in memory");
+    Expect(ygo_ai::LookupLoadedCardStats(14558127U, &out_type, &out_atk, &out_def),
+           "M18 official card remains accessible during overlay");
+    ygo_ai::ClearScriptCache();
+    Expect(ygo_ai::ReloadCoreEnvironment("assets/cards.cdb", {}, "third_party/ygopro-scripts", {}),
+           "M18 reload base CDB without overlays");
+    Expect(!ygo_ai::LookupLoadedCardStats(99000001U, &out_type, &out_atk, &out_def),
+           "M18 DIY card gone after unloading overlay CDBs");
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1553,6 +1701,7 @@ int main() {
     TestMoveAdviceInvariants(ir_db);
     TestM16PcrAndGumbelInvariants(ir_db);
     TestM15ShadowLookaheadInvariants(ir_db);
+    TestM18DiyOverlayInvariants(ir_db);
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " failure(s).\n";
