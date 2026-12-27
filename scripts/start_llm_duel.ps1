@@ -1,7 +1,7 @@
-param(
+﻿param(
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 7911,
-    [string]$Name = "DeepSeek_AI",
+    [string]$Name = "LLM_AI",
     [string]$RoomPass = "",
     [string]$Deck = "random",
     [string]$Model = "deepseek-flash",
@@ -44,6 +44,39 @@ function Resolve-LocalPath([string]$RelOrAbs) {
     return (Join-Path $RepoRoot $RelOrAbs)
 }
 
+function Read-DotEnvPairs([string]$Path) {
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $map
+    }
+    foreach ($ln in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
+        $t = $ln.Trim()
+        if ([string]::IsNullOrWhiteSpace($t) -or $t.StartsWith("#")) {
+            continue
+        }
+        if ($t -match '^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
+            $k = $matches[1].Trim()
+            $v = $matches[2].Trim()
+            if (($v.StartsWith('"') -and $v.EndsWith('"') -and $v.Length -ge 2) -or
+                ($v.StartsWith("'") -and $v.EndsWith("'") -and $v.Length -ge 2)) {
+                $v = $v.Substring(1, $v.Length - 2)
+            }
+            $map[$k] = $v
+        }
+    }
+    return $map
+}
+
+function Test-PlaceholderApiKey([string]$Val) {
+    if ([string]::IsNullOrWhiteSpace($Val)) {
+        return $true
+    }
+    if ($Val -match '(?i)(your_.*api_key|replace_me|placeholder|<.*>)') {
+        return $true
+    }
+    return $false
+}
+
 function Test-TcpPortOpen([string]$TargetHost, [int]$TargetPort, [int]$TimeoutMs = 1500) {
     $client = New-Object System.Net.Sockets.TcpClient
     try {
@@ -61,43 +94,99 @@ function Test-TcpPortOpen([string]$TargetHost, [int]$TargetPort, [int]$TimeoutMs
     }
 }
 
-Write-Host "=== ygo-duel-ai DeepSeek Harness (DSH) 实机对战启动器 ===" -ForegroundColor Cyan
-Write-Host ("目标大厅 : {0}:{1}  |  AI昵称: {2}  |  模型: {3}  |  思考档位: {4}  |  路由: {5}  |  深度: {6}" -f $HostAddr, $Port, $Name, $Model, $ThinkLevel, $Route, $Depth)
-Write-Host ("卡组策略 : {0}  |  赛后自动换卡组: ON  |  常驻守房: {1}" -f $Deck, $(if ($Once) { "OFF(-Once)" } else { "ON" }))
-Write-Host ("连续会话 : {0}  |  赛后复盘日志: {1}  |  沙盒前瞻: {2} ({3}ms)" -f $(if ($Stateless) { "OFF(-Stateless)" } else { "ON(Stateful)" }), $(if ($NoReflect) { "OFF(-NoReflect)" } else { "ON(默认)" }), $(if ($NoLookahead) { "OFF(-NoLookahead)" } else { "ON" }), $LookaheadMs)
+# 1. Load LLM config: prefer .env.llm, seamlessly fall back to .env.deepseek
+#    Generic aliases: LLM_API_KEY / LLM_BASE_URL / LLM_MODEL -> fallback DEEPSEEK_*
+$EnvLlmFile = Resolve-LocalPath ".env.llm"
+$EnvDsFile = Resolve-LocalPath ".env.deepseek"
+$EnvLlmExample = Resolve-LocalPath ".env.llm.example"
 
-# 1. Check DeepSeek API key / .env.deepseek
-$EnvFile = Resolve-LocalPath ".env.deepseek"
-$EnvExample = Resolve-LocalPath ".env.deepseek.example"
-$HasKey = -not [string]::IsNullOrWhiteSpace($env:DEEPSEEK_API_KEY)
-if (-not $HasKey -and (Test-Path -LiteralPath $EnvFile -PathType Leaf)) {
-    foreach ($ln in (Get-Content -LiteralPath $EnvFile -Encoding UTF8)) {
-        $t = $ln.Trim()
-        if ($t -match '^DEEPSEEK_API_KEY\s*=\s*(.+)$') {
-            $val = $matches[1].Trim().Trim('"').Trim("'")
-            if (-not [string]::IsNullOrWhiteSpace($val) -and $val -notmatch 'your_deepseek_api_key') {
-                $HasKey = $true
+$LoadedEnvSource = ""
+$DotEnv = @{}
+if (Test-Path -LiteralPath $EnvLlmFile -PathType Leaf) {
+    $DotEnv = Read-DotEnvPairs -Path $EnvLlmFile
+    $LoadedEnvSource = ".env.llm"
+} elseif (Test-Path -LiteralPath $EnvDsFile -PathType Leaf) {
+    $DotEnv = Read-DotEnvPairs -Path $EnvDsFile
+    $LoadedEnvSource = ".env.deepseek"
+}
+
+function Get-ConfigValue([string[]]$Names, [string]$Fallback) {
+    foreach ($n in $Names) {
+        $ev = [Environment]::GetEnvironmentVariable($n)
+        if (-not [string]::IsNullOrWhiteSpace($ev)) {
+            return $ev.Trim()
+        }
+    }
+    foreach ($n in $Names) {
+        if ($DotEnv.ContainsKey($n) -and -not [string]::IsNullOrWhiteSpace([string]$DotEnv[$n])) {
+            return ([string]$DotEnv[$n]).Trim()
+        }
+    }
+    return $Fallback
+}
+
+$ResolvedApiKey = ""
+$ApiKeySource = ""
+foreach ($n in @("LLM_API_KEY", "DEEPSEEK_API_KEY")) {
+    $ev = [Environment]::GetEnvironmentVariable($n)
+    if (-not (Test-PlaceholderApiKey -Val $ev)) {
+        $ResolvedApiKey = $ev.Trim()
+        $ApiKeySource = "env:$n"
+        break
+    }
+}
+if ([string]::IsNullOrWhiteSpace($ResolvedApiKey) -and $LoadedEnvSource -ne "") {
+    foreach ($n in @("LLM_API_KEY", "DEEPSEEK_API_KEY")) {
+        if ($DotEnv.ContainsKey($n)) {
+            $fv = [string]$DotEnv[$n]
+            if (-not (Test-PlaceholderApiKey -Val $fv)) {
+                $ResolvedApiKey = $fv.Trim()
+                $ApiKeySource = "${LoadedEnvSource}:$n"
                 break
             }
         }
     }
 }
-if ($HasKey) {
-    Write-Host "[OK] 检测到 DEEPSEEK_API_KEY 已配置（不会在控制台打印明文 Key）。" -ForegroundColor Green
+
+$EffectiveModel = $Model
+if (-not $PSBoundParameters.ContainsKey("Model")) {
+    $EffectiveModel = Get-ConfigValue -Names @("LLM_MODEL", "DEEPSEEK_MODEL") -Fallback $Model
+}
+$EffectiveBaseUrl = $BaseUrl
+if (-not $PSBoundParameters.ContainsKey("BaseUrl")) {
+    $EffectiveBaseUrl = Get-ConfigValue -Names @("LLM_BASE_URL", "DEEPSEEK_BASE_URL") -Fallback $BaseUrl
+}
+
+# Align environment variables expected by downstream scripts/deepseek_harness.py
+if (-not [string]::IsNullOrWhiteSpace($ResolvedApiKey)) {
+    $env:LLM_API_KEY = $ResolvedApiKey
+    $env:DEEPSEEK_API_KEY = $ResolvedApiKey
+}
+if (-not [string]::IsNullOrWhiteSpace($EffectiveBaseUrl)) {
+    $env:LLM_BASE_URL = $EffectiveBaseUrl
+    $env:DEEPSEEK_BASE_URL = $EffectiveBaseUrl
+}
+if (-not [string]::IsNullOrWhiteSpace($EffectiveModel)) {
+    $env:LLM_MODEL = $EffectiveModel
+    $env:DEEPSEEK_MODEL = $EffectiveModel
+}
+
+Write-Host "=== ygo-duel-ai 通用 LLM Harness 实机对战启动器 ===" -ForegroundColor Cyan
+Write-Host ("目标大厅 : {0}:{1}  |  AI昵称: {2}  |  模型: {3}  |  思考档位: {4}  |  路由: {5}  |  深度: {6}" -f $HostAddr, $Port, $Name, $EffectiveModel, $ThinkLevel, $Route, $Depth)
+Write-Host ("接口地址 : {0}" -f $EffectiveBaseUrl) -ForegroundColor Gray
+Write-Host ("卡组策略 : {0}  |  赛后自动换卡组: ON  |  常驻守房: {1}" -f $Deck, $(if ($Once) { "OFF(-Once)" } else { "ON" }))
+Write-Host ("连续会话 : {0}  |  赛后复盘日志: {1}  |  沙盒前瞻: {2} ({3}ms)" -f $(if ($Stateless) { "OFF(-Stateless)" } else { "ON(Stateful)" }), $(if ($NoReflect) { "OFF(-NoReflect)" } else { "ON(默认)" }), $(if ($NoLookahead) { "OFF(-NoLookahead)" } else { "ON" }), $LookaheadMs)
+
+if (-not [string]::IsNullOrWhiteSpace($ResolvedApiKey)) {
+    Write-Host ("[OK] 检测到 LLM API Key 已配置（来源: {0}，不会在控制台打印明文 Key）。" -f $ApiKeySource) -ForegroundColor Green
 } else {
-    if (-not (Test-Path -LiteralPath $EnvExample -PathType Leaf)) {
-        $ExampleContent = @(
-            "# DeepSeek Harness API 配置文件（复制为 .env.deepseek 后填入你的真实 Key）"
-            "# 注意：.env.deepseek 已加入 .gitignore，不会被提交到 Git"
-            "DEEPSEEK_API_KEY=your_deepseek_api_key_here"
-            "DEEPSEEK_BASE_URL=https://api.deepseek.com/v1"
-            "DEEPSEEK_MODEL=deepseek-flash"
-        ) -join "`r`n"
-        [System.IO.File]::WriteAllText($EnvExample, $ExampleContent + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "[WARN] 未检测到有效的 LLM_API_KEY / DEEPSEEK_API_KEY（已检查环境变量、.env.llm、.env.deepseek）！" -ForegroundColor Yellow
+    if (Test-Path -LiteralPath $EnvLlmExample -PathType Leaf) {
+        Write-Host "       请复制 .env.llm.example 为 .env.llm 并填入你的 API Key（或保留已有 .env.deepseek）。" -ForegroundColor Gray
+    } else {
+        Write-Host "       请参考 README_LLM_MCP.md 配置 .env.llm 或 .env.deepseek。" -ForegroundColor Gray
     }
-    Write-Host "[WARN] 未检测到 DEEPSEEK_API_KEY 或有效的 .env.deepseek！" -ForegroundColor Yellow
-    Write-Host "       已准备模板文件: .env.deepseek.example" -ForegroundColor Gray
-    Write-Host "       请复制为 .env.deepseek 并填入你的 DeepSeek API Key，否则将自动降级到本地备用决策。" -ForegroundColor Gray
+    Write-Host "       未配置有效 Key 时将自动降级到本地备用决策。" -ForegroundColor Gray
 }
 
 # 2. Check DIY expansion manifest
@@ -183,12 +272,12 @@ $ArgsList = @(
     "--auto-redeck-after-duel",
     "--host", $HostAddr,
     "--port", "$Port",
-    "--llm-model", $Model,
+    "--llm-model", $EffectiveModel,
     "--think-level", $ThinkLevel,
     "--llm-route", $Route,
     "--llm-depth", $Depth,
     "--llm-lookahead-ms", "$LookaheadMs",
-    "--llm-base-url", $BaseUrl,
+    "--llm-base-url", $EffectiveBaseUrl,
     "--llm-timeout", "$LlmTimeout",
     "--timeout", "$SocketTimeout",
     "--harness", $HarnessRel,
@@ -215,7 +304,7 @@ if ($NoLookahead) {
 $Round = 1
 while ($true) {
     Write-Host ""
-    Write-Host ("=== [DSH 常驻守房] 第 {0} 局准备进房（按 Ctrl+C 停止）===" -f $Round) -ForegroundColor Cyan
+    Write-Host ("=== [LLM 常驻守房] 第 {0} 局准备进房（按 Ctrl+C 停止）===" -f $Round) -ForegroundColor Cyan
     & $PythonExe @ArgsList
     $LastCode = $LASTEXITCODE
     if ($Once) {
