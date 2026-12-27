@@ -15,6 +15,8 @@ class CardIRDatabase;
 class IPolicyValueEvaluator;
 
 using DecisionCallback = std::function<void(const DecisionContext&, uint32_t)>;
+// M19.2 TRAINING-ONLY: invoked strictly AFTER agent.ChooseActionIndex(ctx) returns.
+using PrivilegedDecisionCallback = std::function<void(const DecisionContext&, uint32_t, intptr_t)>;
 using ReplayDecisionCallback = std::function<void(size_t step_idx, const DecisionContext& ctx, const RecordedAction& chosen_rec)>;
 
 struct DeckData {
@@ -47,6 +49,7 @@ struct DuelConfig {
     bool fast_rollout_mode = false;
     bool eval_belief = false;
     DecisionCallback on_decision;
+    PrivilegedDecisionCallback on_decision_priv;
 };
 
 DeckData LoadYdkDeck(const std::string& path);
@@ -227,6 +230,42 @@ struct ShadowSnapshotSpec {
     uint32_t seed = 42;
 };
 
+struct ShadowOutcomeDiff {
+    bool has_outcome_diff = false;
+    int lp_delta_me = 0;
+    int lp_delta_opp = 0;
+    int my_mzone_delta = 0;
+    int opp_mzone_delta = 0;
+    int my_szone_delta = 0;
+    int opp_szone_delta = 0;
+    int my_hand_delta = 0;
+    int my_grave_delta = 0;
+    int opp_grave_delta = 0;
+    std::vector<uint32_t> my_mzone_added;
+    std::vector<uint32_t> opp_mzone_removed;
+    std::string next_decision_type;
+    int next_legal_count = 0;
+    bool opp_chain_window = false;
+    bool has_random_event = false;
+    bool duel_ended = false;
+    int winner = -1;
+};
+
+struct ShadowComboRollout {
+    bool has_combo_rollout = false;
+    int steps_taken = 0;
+    std::string stop_reason;
+    std::vector<uint32_t> final_my_mzone;
+    int final_my_total_atk = 0;
+    int final_my_szone_count = 0;
+    int final_my_hand_count = 0;
+    int final_my_grave_count = 0;
+    int lp_delta_me = 0;
+    int lp_delta_opp = 0;
+    float final_eval_win_prob = 0.5f;
+    std::vector<std::string> step_trace;
+};
+
 struct ShadowLookaheadCandidate {
     uint32_t auth_action_index = 0;
     uint32_t auth_action_id = 0;
@@ -234,6 +273,8 @@ struct ShadowLookaheadCandidate {
     double prior = 0.0;
     double q_value = 0.5;
     uint32_t visits = 0;
+    ShadowOutcomeDiff outcome_diff;
+    ShadowComboRollout combo_rollout;
 };
 
 struct ShadowLookaheadResult {

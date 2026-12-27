@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+build_m20/
 
 # External dependencies (cloned/downloaded separately)
 external/
@@ -37,3 +38,11 @@ __pycache__/
 
 # Task handoff file
 GEMINI_TASK.md
+
+# DeepSeek Harness secrets
+.env.deepseek
+
+# M20 runtime & receipt artifacts
+data/m20_flywheel/
+data/replays/dsh_reflections.jsonl
+*_RECEIPT.md

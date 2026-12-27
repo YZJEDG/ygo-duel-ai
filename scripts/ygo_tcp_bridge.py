@@ -117,11 +117,17 @@ MSG_SELECT_SUM = 23
 MSG_SELECT_DISFIELD = 24
 MSG_SORT_CARD = 25
 MSG_SELECT_UNSELECT_CARD = 26
+MSG_CONFIRM_CARDS = 31
+MSG_SHUFFLE_DECK = 32
+MSG_SHUFFLE_HAND = 33
 MSG_NEW_TURN = 40
 MSG_NEW_PHASE = 41
 MSG_MOVE = 50
 MSG_POS_CHANGE = 53
 MSG_SET = 54
+MSG_SUMMONING = 60
+MSG_SPSUMMONING = 62
+MSG_FLIPSUMMONING = 64
 MSG_CHAINING = 70
 MSG_CHAIN_SOLVED = 73
 MSG_CHAIN_END = 74
@@ -327,7 +333,7 @@ def resolve_persona_config(
         cfg["shadow_max_ms"] = float(shadow_max_ms)
     if bool(cfg.get("shadow_lookahead", False)):
         ms = float(cfg.get("shadow_max_ms", 200.0) or 200.0)
-        cfg["shadow_max_ms"] = min(500.0, max(50.0, ms))
+        cfg["shadow_max_ms"] = min(2000.0, max(50.0, ms))
     else:
         cfg["shadow_max_ms"] = 0.0
     if no_human_delay:
@@ -831,6 +837,14 @@ class FoWBoardState:
         # M13: per-player publicly activated card codes this turn (cleared on MSG_NEW_TURN) & pending HINT_SELECTMSG
         self.used_hopt_codes: List[List[int]] = [[], []]
         self.pending_select_hint: List[int] = [0, 0]
+        # M20 Phase 3A: own-turn summon counter (MSG_SUMMONING=60 / MSG_SPSUMMONING=62 / MSG_FLIPSUMMONING=64)
+        self.my_turn_summon_count: int = 0
+        # M20: FoW-safe opponent known hand cards & chronological public event stream
+        self.opp_known_hand_counts: Dict[int, int] = {}
+        self.opp_known_hand_by_seq: Dict[int, int] = {}
+        self.pending_public_events: List[str] = []
+        self.recent_public_events: List[str] = []
+        self.card_names: Dict[int, str] = {}
         self.winner: Optional[int] = None
         self.win_reason: Optional[int] = None
         self.is_observer: bool = False
@@ -839,6 +853,70 @@ class FoWBoardState:
         self.my_deck_init_codes = sorted(int(c) for c in main_codes if int(c) > 0)
         self.my_deck_multiset = list(self.my_deck_init_codes)
         self.my_extra_init_codes = [int(c) for c in (extra_codes or []) if int(c) > 0]
+
+    def set_card_names(self, card_names: Optional[Dict[int, str]]) -> None:
+        self.card_names = dict(card_names or {})
+
+    def _card_label(self, code: int) -> str:
+        clean = int(code) & 0x7FFFFFFF
+        if clean <= 0:
+            return "未知卡"
+        return self.card_names.get(clean) or f"卡[{clean}]"
+
+    def _actor_label(self, player: int) -> str:
+        return "我方" if (player & 1) == self.perspective_player else "对方"
+
+    def reset_opp_known_hand(self) -> None:
+        self.opp_known_hand_counts.clear()
+        self.opp_known_hand_by_seq.clear()
+
+    def record_opp_known_hand(self, code: int, seq: Optional[int] = None) -> None:
+        clean = int(code) & 0x7FFFFFFF
+        if clean <= 0:
+            return
+        if seq is not None:
+            old_code = self.opp_known_hand_by_seq.get(seq)
+            if old_code == clean:
+                return
+            if old_code is not None:
+                prev_cnt = int(self.opp_known_hand_counts.get(old_code, 0))
+                if prev_cnt <= 1:
+                    self.opp_known_hand_counts.pop(old_code, None)
+                else:
+                    self.opp_known_hand_counts[old_code] = prev_cnt - 1
+            self.opp_known_hand_by_seq[seq] = clean
+        self.opp_known_hand_counts[clean] = int(self.opp_known_hand_counts.get(clean, 0)) + 1
+
+    def consume_opp_known_hand(self, code: int, seq: Optional[int] = None) -> None:
+        clean = int(code) & 0x7FFFFFFF
+        if seq is not None:
+            self.opp_known_hand_by_seq.pop(seq, None)
+        if clean <= 0:
+            return
+        cur = int(self.opp_known_hand_counts.get(clean, 0))
+        if cur <= 1:
+            self.opp_known_hand_counts.pop(clean, None)
+        else:
+            self.opp_known_hand_counts[clean] = cur - 1
+
+    def push_public_event(self, text: str) -> None:
+        msg = str(text or "").strip()
+        if not msg:
+            return
+        self.pending_public_events.append(msg)
+        if len(self.pending_public_events) > 64:
+            self.pending_public_events = self.pending_public_events[-64:]
+        self.recent_public_events.append(msg)
+        if len(self.recent_public_events) > 64:
+            self.recent_public_events = self.recent_public_events[-64:]
+
+    def consume_public_events(self, limit: int = 20) -> List[str]:
+        if limit <= 0 or not self.pending_public_events:
+            return []
+        take = min(int(limit), len(self.pending_public_events))
+        out = self.pending_public_events[:take]
+        self.pending_public_events = self.pending_public_events[take:]
+        return out
 
     def init_deck_for_duel(self) -> None:
         me = self.perspective_player & 1
@@ -1206,6 +1284,12 @@ def parse_game_msg_decision(
         state.zones.clear()
         state.current_chain.clear()
         state.public_history.clear()
+        state.used_hopt_codes = [[], []]
+        state.pending_select_hint = [0, 0]
+        state.my_turn_summon_count = 0
+        state.reset_opp_known_hand()
+        state.pending_public_events.clear()
+        state.recent_public_events.clear()
         state.init_deck_for_duel()
         return None
 
@@ -1230,6 +1314,8 @@ def parse_game_msg_decision(
             state.turn_count += 1
             state.used_hopt_codes = [[], []]
             state.pending_select_hint = [0, 0]
+            state.my_turn_summon_count = 0
+            state.push_public_event(f"T{state.turn_count} {state._actor_label(state.turn_player)}回合开始")
         return None
 
     if msg_id == MSG_NEW_PHASE:
@@ -1242,6 +1328,9 @@ def parse_game_msg_decision(
             p = r.read_u8() & 1
             val = r.read_u32()
             state.lp[p] = max(0, state.lp[p] - int(val))
+            verb = "受到" if msg_id == MSG_DAMAGE else "支付"
+            unit = "点伤害" if msg_id == MSG_DAMAGE else "点LP"
+            state.push_public_event(f"{state._actor_label(p)}{verb}{int(val)}{unit}(LP={state.lp[p]})")
         return None
 
     if msg_id == MSG_RECOVER:
@@ -1249,6 +1338,7 @@ def parse_game_msg_decision(
             p = r.read_u8() & 1
             val = r.read_u32()
             state.lp[p] = state.lp[p] + int(val)
+            state.push_public_event(f"{state._actor_label(p)}回复{int(val)}点LP(LP={state.lp[p]})")
         return None
 
     if msg_id == MSG_LPUPDATE:
@@ -1285,19 +1375,73 @@ def parse_game_msg_decision(
             next_seq += 1
         return None
 
+    if msg_id == MSG_CONFIRM_CARDS:
+        if r.remaining() < 3:
+            return None
+        _player = r.read_u8() & 1
+        _skip_panel = r.read_u8()
+        count = r.read_u8()
+        opp = 1 - state.perspective_player
+        confirmed_labels: List[str] = []
+        confirmed_owner: Optional[int] = None
+        for _ in range(count):
+            if r.remaining() < 7:
+                break
+            code = r.read_u32() & 0x7FFFFFFF
+            con = r.read_u8() & 1
+            loc = r.read_u8()
+            seq = r.read_u8()
+            if code > 0:
+                if confirmed_owner is None:
+                    confirmed_owner = con
+                confirmed_labels.append(state._card_label(code))
+                if con == opp and loc == LOCATION_HAND:
+                    state.record_opp_known_hand(code, seq=seq)
+        if confirmed_labels:
+            actor = state._actor_label(confirmed_owner if confirmed_owner is not None else opp)
+            state.push_public_event(f"{actor}展示/检索 {len(confirmed_labels)}张: {', '.join(confirmed_labels)}")
+        return None
+
+    if msg_id == MSG_SHUFFLE_HAND:
+        if r.remaining() < 2:
+            return None
+        player = r.read_u8() & 1
+        count = r.read_u8()
+        # Strict FoW: discard all hand card codes in shuffle packet; keep opp known count multiset only
+        r.skip(4 * count)
+        if player == (1 - state.perspective_player):
+            state.opp_known_hand_by_seq.clear()
+        return None
+
     if msg_id == MSG_MOVE:
         if r.remaining() >= 16:
             code = r.read_u32()
+            clean_code = int(code) & 0x7FFFFFFF
             p_con = r.read_u8() & 1
             p_loc = r.read_u8()
             p_seq = r.read_u8()
-            _p_pos = r.read_u8()
+            p_pos = r.read_u8()
             n_con = r.read_u8() & 1
             n_loc = r.read_u8()
             n_seq = r.read_u8()
             n_pos = r.read_u8()
             p_is_overlay = (p_loc & LOCATION_OVERLAY) != 0
             n_is_overlay = (n_loc & LOCATION_OVERLAY) != 0
+            opp = 1 - state.perspective_player
+            p_is_public = (
+                p_loc == LOCATION_GRAVE
+                or (
+                    p_loc in (LOCATION_REMOVED, LOCATION_MZONE, LOCATION_SZONE, LOCATION_EXTRA)
+                    and (p_pos & POS_FACEDOWN) == 0
+                )
+            )
+            n_is_public = (
+                n_loc == LOCATION_GRAVE
+                or (
+                    n_loc in (LOCATION_REMOVED, LOCATION_MZONE, LOCATION_SZONE, LOCATION_EXTRA)
+                    and (n_pos & POS_FACEDOWN) == 0
+                )
+            )
             if p_loc == LOCATION_DECK:
                 state.deck_counts[p_con] = max(0, state.deck_counts[p_con] - 1)
                 if p_con == state.perspective_player:
@@ -1319,6 +1463,35 @@ def parse_game_msg_decision(
                     state.push_history(n_con, 2, code)
                 elif n_loc in (LOCATION_MZONE, LOCATION_SZONE) and hidden:
                     state.push_history(n_con, 4, 0)
+
+            # M20: FoW-safe opponent known hand tracking
+            if n_con == opp and n_loc == LOCATION_HAND and p_loc != LOCATION_HAND and p_is_public and clean_code > 0:
+                state.record_opp_known_hand(clean_code, seq=n_seq)
+            elif p_con == opp and p_loc == LOCATION_HAND and n_loc != LOCATION_HAND:
+                if n_is_public and clean_code > 0:
+                    state.consume_opp_known_hand(clean_code, seq=p_seq)
+                else:
+                    # Face-down set / return to deck: clear stale seq slot only, never deduct card counts
+                    state.opp_known_hand_by_seq.pop(p_seq, None)
+
+            # M20: FoW-safe public movement events
+            if not p_is_overlay and not n_is_overlay:
+                if n_loc == LOCATION_HAND and p_loc != LOCATION_HAND and p_is_public and clean_code > 0:
+                    src_zh = {
+                        LOCATION_GRAVE: "墓地",
+                        LOCATION_REMOVED: "除外区",
+                        LOCATION_MZONE: "怪兽区",
+                        LOCATION_SZONE: "魔陷区",
+                        LOCATION_EXTRA: "额外区",
+                    }.get(p_loc, "公开区")
+                    state.push_public_event(f"{state._actor_label(n_con)}从{src_zh}回收 {state._card_label(clean_code)} 至手牌")
+                elif n_loc == LOCATION_GRAVE and p_loc != LOCATION_GRAVE and clean_code > 0:
+                    state.push_public_event(f"{state._actor_label(n_con)}的 {state._card_label(clean_code)} 送墓")
+                elif n_loc == LOCATION_REMOVED and p_loc != LOCATION_REMOVED and (n_pos & POS_FACEDOWN) == 0 and clean_code > 0:
+                    state.push_public_event(f"{state._actor_label(n_con)}的 {state._card_label(clean_code)} 表侧除外")
+                elif n_loc in (LOCATION_MZONE, LOCATION_SZONE) and (n_pos & POS_FACEDOWN) != 0 and p_loc not in (LOCATION_MZONE, LOCATION_SZONE):
+                    zone_zh = "怪兽" if n_loc == LOCATION_MZONE else "魔陷"
+                    state.push_public_event(f"{state._actor_label(n_con)}盖放1张{zone_zh}")
         return None
 
     if msg_id == MSG_POS_CHANGE:
@@ -1342,6 +1515,25 @@ def parse_game_msg_decision(
             pos = r.read_u8()
             state.set_card(con, loc, seq, pos, 0)
             state.push_history(con, 4, 0)
+            zone_zh = "怪兽" if loc == LOCATION_MZONE else "魔陷"
+            state.push_public_event(f"{state._actor_label(con)}盖放1张{zone_zh}")
+        return None
+
+    if msg_id in (MSG_SUMMONING, MSG_SPSUMMONING, MSG_FLIPSUMMONING):
+        if r.remaining() >= 8:
+            code = r.read_u32() & 0x7FFFFFFF
+            info_loc = r.read_u32()
+            con = info_loc & 1
+            pos = (info_loc >> 24) & 0xFF
+            if con == state.perspective_player:
+                state.my_turn_summon_count += 1
+            if (pos & POS_FACEDOWN) == 0 and code > 0:
+                verb = {
+                    MSG_SUMMONING: "通召",
+                    MSG_SPSUMMONING: "特招",
+                    MSG_FLIPSUMMONING: "反转召唤",
+                }[msg_id]
+                state.push_public_event(f"{state._actor_label(con)}{verb} {state._card_label(code)}")
         return None
 
     if msg_id == MSG_CHAINING:
@@ -1365,6 +1557,7 @@ def parse_game_msg_decision(
             )
             state.record_used_hopt(trig_con, code)
             state.push_history(trig_con, 0, code, chain_depth=chain_cnt)
+            state.push_public_event(f"{state._actor_label(trig_con)}发动(C{int(chain_cnt)}) {state._card_label(code)}")
         return None
 
     if msg_id == MSG_CHAIN_SOLVED:
@@ -2298,7 +2491,7 @@ class HarnessAdvisor:
         self.search_max_ms = max(0.0, float(search_max_ms))
         self.shadow_lookahead = bool(shadow_lookahead)
         self.shadow_k = max(1, min(16, int(shadow_k)))
-        self.shadow_max_ms = min(500.0, max(50.0, float(shadow_max_ms or 200.0)))
+        self.shadow_max_ms = min(2000.0, max(50.0, float(shadow_max_ms or 200.0)))
         self.live_serve_dir = Path(live_serve_dir) if live_serve_dir else Path("data/selfplay/m11_local/tmp")
         self.serve_state_path = Path(serve_state_path) if serve_state_path else None
         self._active_model_sig: Optional[Tuple[int, int, str]] = None
@@ -2489,7 +2682,13 @@ class HarnessAdvisor:
         self.latencies_ms.append(dt_ms)
         return data
 
-    def advise(self, state: FoWBoardState, decision: Dict[str, Any]) -> Dict[str, Any]:
+    def advise(
+        self,
+        state: FoWBoardState,
+        decision: Dict[str, Any],
+        shadow_k_override: Optional[int] = None,
+        shadow_max_ms_override: Optional[float] = None,
+    ) -> Dict[str, Any]:
         actions = decision.get("legal_actions", [])
         if not (self.harness_path.exists() and self.model_path.exists() and len(actions) > 0):
             return self._fallback_advice(decision, reason="fallback")
@@ -2513,6 +2712,10 @@ class HarnessAdvisor:
             "public_history": state.public_history,
             "top_k": self.top_k,
         }
+        if shadow_k_override is not None:
+            payload["shadow_k"] = max(1, min(16, int(shadow_k_override)))
+        if shadow_max_ms_override is not None:
+            payload["shadow_max_ms"] = min(2000.0, max(50.0, float(shadow_max_ms_override)))
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             try:
@@ -2752,6 +2955,102 @@ def _write_json_atomic(path: Path, obj: Dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _extract_my_remaining_extra(board: FoWBoardState) -> List[int]:
+    """Strictly FoW-safe: return only our own face-down Extra Deck card codes."""
+    me = board.perspective_player & 1
+    saw_zone = False
+    extra_codes: List[int] = []
+    for c in board.zones.values():
+        if not isinstance(c, dict):
+            continue
+        if (int(c.get("controller", -1)) & 1) != me:
+            continue
+        if int(c.get("location", 0)) != LOCATION_EXTRA:
+            continue
+        saw_zone = True
+        if int(c.get("position", 0)) & POS_FACEDOWN:
+            cid = int(c.get("code", 0) or 0) & 0x7FFFFFFF
+            if cid > 0:
+                extra_codes.append(cid)
+    if not saw_zone:
+        for raw in board.my_extra_init_codes:
+            cid = int(raw) & 0x7FFFFFFF
+            if cid > 0:
+                extra_codes.append(cid)
+    return extra_codes
+
+
+def _build_decision_snapshot(
+    decision_id: str,
+    awaiting_commit: bool,
+    board: FoWBoardState,
+    decision: Optional[Dict[str, Any]],
+    card_names: Dict[int, str],
+    *,
+    last_commit_ack: Optional[Dict[str, Any]] = None,
+    ended_reason: str = "",
+) -> Dict[str, Any]:
+    me = board.perspective_player & 1
+    used_hopt_dedup: List[int] = []
+    seen_hopt: set[int] = set()
+    for raw in board.used_hopt_codes[me]:
+        cid = int(raw) & 0x7FFFFFFF
+        if cid > 0 and cid not in seen_hopt:
+            seen_hopt.add(cid)
+            used_hopt_dedup.append(cid)
+
+    legal_out: List[Dict[str, Any]] = []
+    if awaiting_commit and isinstance(decision, dict):
+        for idx, act in enumerate(decision.get("legal_actions") or []):
+            if not isinstance(act, dict):
+                continue
+            cc = int(act.get("card_code", 0) or 0) & 0x7FFFFFFF
+            cname = str(act.get("card_name") or (card_names.get(cc, "") if cc > 0 else ""))
+            entry: Dict[str, Any] = {
+                "action_index": idx,
+                "action_id": int(act.get("action_id", idx)),
+                "category": str(act.get("category", "")),
+                "card_code": cc,
+                "card_name": cname,
+                "desc_id": int(act.get("desc_id", act.get("desc", 0)) or 0),
+            }
+            for opt_key in ("location", "sequence", "controller", "position"):
+                if opt_key in act:
+                    entry[opt_key] = act[opt_key]
+            if isinstance(act.get("outcome_diff"), dict):
+                entry["outcome_diff"] = act["outcome_diff"]
+            if isinstance(act.get("combo_rollout"), dict):
+                entry["combo_rollout"] = act["combo_rollout"]
+            legal_out.append(entry)
+
+    snap: Dict[str, Any] = {
+        "ts": round(time.time(), 3),
+        "decision_id": decision_id,
+        "awaiting_commit": bool(awaiting_commit),
+        "turn": int(board.turn_count),
+        "phase": int(board.phase),
+        "decision_type": str(decision.get("decision_type", "")) if isinstance(decision, dict) else "",
+        "cancelable": bool(decision.get("cancelable", False)) if isinstance(decision, dict) else False,
+        "hint_msg": int(decision.get("hint_msg", 0) or 0) if isinstance(decision, dict) else 0,
+        "state_json": board.export_state_json(),
+        "opp_known_hand_counts": {
+            str(int(k) & 0x7FFFFFFF): int(v)
+            for k, v in sorted(board.opp_known_hand_counts.items())
+            if (int(k) & 0x7FFFFFFF) > 0 and int(v) > 0
+        },
+        "recent_public_events": list(board.recent_public_events[-32:]),
+        "my_remaining_deck": list(board.my_deck_multiset),
+        "my_remaining_extra": _extract_my_remaining_extra(board),
+        "my_used_hopt": used_hopt_dedup,
+        "legal_actions": legal_out,
+    }
+    if last_commit_ack is not None:
+        snap["last_commit_ack"] = last_commit_ack
+    if ended_reason:
+        snap["ended_reason"] = ended_reason
+    return snap
+
+
 def _extract_error_code(payload: bytes) -> int:
     if len(payload) >= 8:
         return int(struct.unpack_from("<I", payload, 4)[0])
@@ -2794,6 +3093,29 @@ def _decode_utf16_z(buf: bytes) -> str:
     return raw[:nul] if nul >= 0 else raw
 
 
+def _build_chat_payload(text: str) -> bytes:
+    """Encode chat text as null-terminated UTF-16LE (max 255 UTF-16 code units)."""
+    clean = (text or "").replace("\r", " ").replace("\n", " ").strip()
+    if len(clean) > 250:
+        clean = clean[:247] + "..."
+    return clean.encode("utf-16-le", errors="ignore") + b"\x00\x00"
+
+
+def _send_chat_safe(sock: socket.socket, text: str) -> None:
+    try:
+        send_frame(sock, CTOS_CHAT, _build_chat_payload(text))
+    except OSError:
+        pass
+
+
+def _import_deepseek_harness() -> Any:
+    _scripts_dir = str(Path(__file__).resolve().parent)
+    if _scripts_dir not in sys.path:
+        sys.path.insert(0, _scripts_dir)
+    import deepseek_harness  # noqa: E402
+    return deepseek_harness
+
+
 def run_bridge_client(
     host: str,
     port: int,
@@ -2829,8 +3151,24 @@ def run_bridge_client(
     no_human_delay: bool = False,
     shadow_lookahead: Optional[bool] = None,
     shadow_max_ms: Optional[float] = None,
+    backend: str = "nn",
+    llm_model: str = "deepseek-flash",
+    llm_base_url: str = "https://api.deepseek.com/v1",
+    llm_timeout: float = 25.0,
+    deck_pool_dir: str = "",
+    auto_redeck_after_duel: bool = False,
+    llm_fast_filter: bool = True,
+    deck_memory_path: str = "data/dsh_deck_memory.json",
+    think_level: str = "smart",
+    stateless_llm: bool = False,
+    post_duel_reflect: bool = False,
+    llm_shadow_lookahead: bool = True,
+    llm_route: str = "llm",
+    llm_lookahead_ms: float = 600.0,
+    llm_depth: str = "normal",
+    decision_snapshot_file: str = "",
 ) -> Dict[str, Any]:
-    if mode not in ("auto", "copilot"):
+    if mode not in ("auto", "copilot", "mcp_gated"):
         raise ValueError(f"Unsupported mode: {mode}")
 
     # Auto-detect expansion cache when caller uses defaults
@@ -2854,6 +3192,17 @@ def run_bridge_client(
     )
 
     active_mode = mode
+    # Auto-detect expansion cache when caller uses defaults
+    eff_backend_pre = (backend or "nn").strip().lower()
+    eff_llm_lookahead_ms = min(2000.0, max(50.0, float(llm_lookahead_ms or 600.0)))
+    enable_shadow_advisor = bool(persona_cfg.get("shadow_lookahead", False)) or (
+        (eff_backend_pre == "llm" or mode == "mcp_gated") and bool(llm_shadow_lookahead)
+    )
+    adv_search_max_ms = float(persona_cfg["search_max_ms"])
+    adv_shadow_max_ms = float(persona_cfg.get("shadow_max_ms", 200.0) or 200.0)
+    if (eff_backend_pre == "llm" or mode == "mcp_gated") and bool(llm_shadow_lookahead):
+        adv_search_max_ms = max(adv_search_max_ms, eff_llm_lookahead_ms)
+        adv_shadow_max_ms = max(adv_shadow_max_ms, eff_llm_lookahead_ms)
     advisor = HarnessAdvisor(
         harness_path=harness_path,
         model_path=model_path,
@@ -2865,10 +3214,10 @@ def run_bridge_client(
         diy_root=diy_root,
         agent_mode=str(persona_cfg["agent_mode"]),
         search_budget=int(persona_cfg["search_budget"]),
-        search_max_ms=float(persona_cfg["search_max_ms"]),
-        shadow_lookahead=bool(persona_cfg.get("shadow_lookahead", False)),
+        search_max_ms=adv_search_max_ms,
+        shadow_lookahead=enable_shadow_advisor,
         shadow_k=3,
-        shadow_max_ms=float(persona_cfg.get("shadow_max_ms", 200.0) or 200.0),
+        shadow_max_ms=adv_shadow_max_ms,
     )
     init_reload = advisor.maybe_reload_model()
     diy_overlay_cdbs: List[str] = []
@@ -2883,10 +3232,98 @@ def run_bridge_client(
         except Exception as exc:
             print(f"[diy] warning: failed to resolve DIY overlay for card names: {exc}", file=sys.stderr)
     card_names = load_card_names(eff_cdb, diy_overlay_cdbs)
+
+    # Optional DeepSeek Harness (DSH) backend & deck pool setup
+    eff_backend = (backend or "nn").strip().lower()
+    if eff_backend not in ("nn", "llm"):
+        raise ValueError(f"Unsupported backend: {backend}")
+    current_think_level = (think_level or "smart").strip().lower()
+    if current_think_level not in ("off", "low", "smart", "high", "max"):
+        current_think_level = "smart"
+    current_llm_route = (llm_route or "llm").strip().lower()
+    if current_llm_route not in ("llm", "hybrid"):
+        current_llm_route = "llm"
+    current_llm_depth = (llm_depth or "normal").strip().lower()
+    if current_llm_depth not in ("normal", "deep"):
+        current_llm_depth = "normal"
+    deck_spec = (deck_path or "").strip()
+    dsh_mod: Any = None
+    dsh_store: Any = None
+    dsh_client: Any = None
+    dsh_deck_pool: Any = None
+    dsh_memory: Any = None
+    dsh_session: Any = None
+    dsh_deck_memo_store: Any = None
+    dsh_deck_memo_id: str = ""
+    dsh_deck_memo_text: str = ""
+    dsh_key_configured = False
+    dsh_key_source = "none"
+    dsh_pick_reason = ""
+    need_dsh_pool = bool(
+        eff_backend == "llm"
+        or auto_redeck_after_duel
+        or deck_spec.lower() in ("random", "llm")
+    )
+    if need_dsh_pool:
+        dsh_mod = _import_deepseek_harness()
+        dsh_store = dsh_mod.CardTextStore(cdb_path=eff_cdb)
+        dsh_cfg = dsh_mod.load_deepseek_config(
+            model=llm_model or None,
+            base_url=llm_base_url or None,
+            timeout_s=llm_timeout,
+        )
+        dsh_key_configured = bool(dsh_cfg["key_configured"])
+        dsh_key_source = str(dsh_cfg["key_source"])
+        dsh_client = dsh_mod.DeepSeekClient(
+            api_key=str(dsh_cfg["api_key"]),
+            base_url=str(dsh_cfg["base_url"]),
+            model=str(dsh_cfg["model"]),
+            timeout_s=float(dsh_cfg["timeout_s"]),
+            max_retries=1,
+        )
+        pool_arg = [deck_pool_dir] if (deck_pool_dir or "").strip() else None
+        dsh_deck_pool = dsh_mod.DeckPoolManager(dsh_store, pool_dirs=pool_arg)
+        dsh_memory = dsh_mod.DuelActionMemory()
+        if eff_backend == "llm" and not stateless_llm:
+            dsh_session = dsh_mod.StatefulDuelSession()
+        dsh_deck_memo_store = dsh_mod.DeckMemoryStore(memory_path=deck_memory_path or None)
+        if deck_spec.lower() in ("random", "llm"):
+            picked_entry, dsh_pick_reason = dsh_deck_pool.pick(deck_spec, client=dsh_client, avoid_last=False)
+            if picked_entry is not None:
+                deck_path = str(picked_entry["path"])
+                print(
+                    f"[deepseek_harness] selected deck ({deck_spec}): {picked_entry['name']} — {dsh_pick_reason}",
+                    flush=True,
+                )
+            else:
+                deck_path = ""
+                print(
+                    f"[deepseek_harness] WARN: no valid deck found for '{deck_spec}': {dsh_pick_reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
     board = FoWBoardState(0)
     main_codes, extra_codes, side = parse_ydk_split(deck_path)
     main_extra = main_codes + extra_codes
     board.set_deck_codes(main_codes, extra_codes)
+    board.set_card_names(card_names)
+    if dsh_deck_memo_store is not None and dsh_store is not None:
+        dsh_deck_memo_id, dsh_deck_memo_text = dsh_deck_memo_store.match_deck(
+            Path(deck_path).stem if deck_path else "",
+            main_codes=main_codes,
+            extra_codes=extra_codes,
+            card_store=dsh_store,
+        )
+        print(f"[deepseek_harness] active deck memo: {dsh_deck_memo_id}", flush=True)
+    if dsh_session is not None and dsh_store is not None:
+        dsh_session.reset(
+            deck_name=Path(deck_path).stem if deck_path else "",
+            main_codes=main_codes,
+            extra_codes=extra_codes,
+            deck_memo_text=dsh_deck_memo_text,
+            card_store=dsh_store,
+        )
 
     rec_dir_path: Optional[Path] = None
     rec_prefix = ""
@@ -2957,6 +3394,11 @@ def run_bridge_client(
     room_mode = 0
     user_quit = False
     control_events: List[str] = []
+    snapshot_path = Path(decision_snapshot_file) if decision_snapshot_file else None
+    decision_seq = 0
+    current_decision_id = ""
+    awaiting_commit = False
+    pending_decision: Optional[Dict[str, Any]] = None
 
     status: Dict[str, Any] = {
         "mode": active_mode,
@@ -2994,6 +3436,10 @@ def run_bridge_client(
         "shadow_used_count": 0,
         "shadow_fallback_count": 0,
         "last_shadow": {},
+        "llm_route": current_llm_route,
+        "llm_depth": current_llm_depth,
+        "llm_lookahead_ms": eff_llm_lookahead_ms,
+        "hybrid_fast_moves": 0,
         "no_human_delay": bool(no_human_delay),
         "persona_sampled_count": 0,
         "last_think_delay_s": 0.0,
@@ -3019,6 +3465,27 @@ def run_bridge_client(
         "model_serve_path": str(advisor._serve_model_path.as_posix()) if advisor._serve_model_path else "",
         "control_events": control_events,
         "last_advice": None,
+        "backend": eff_backend,
+        "llm_model": dsh_client.model if dsh_client is not None else llm_model,
+        "llm_key_configured": dsh_key_configured,
+        "llm_key_source": dsh_key_source,
+        "llm_calls": 0,
+        "llm_fallbacks": 0,
+        "last_llm_reason": "",
+        "deck_spec": deck_spec,
+        "deck_pick_reason": dsh_pick_reason,
+        "auto_redeck_after_duel": bool(auto_redeck_after_duel),
+        "duels_completed": 0,
+        "deck_pool_count": len(dsh_deck_pool.decks) if dsh_deck_pool is not None else 0,
+        "llm_fast_filter": bool(llm_fast_filter),
+        "deck_memo_id": dsh_deck_memo_id,
+        "think_level": current_think_level,
+        "llm_stateful": bool(dsh_session is not None),
+        "post_duel_reflect": bool(post_duel_reflect),
+        "current_decision_id": current_decision_id,
+        "awaiting_commit": awaiting_commit,
+        "last_commit_ack": None,
+        "decision_snapshot_file": str(snapshot_path) if snapshot_path else "",
     }
     status_path = Path(status_file) if status_file else None
 
@@ -3035,6 +3502,8 @@ def run_bridge_client(
         status["lp"] = list(board.lp)
         status["perspective_player"] = board.perspective_player
         status["turns"] = board.turn_count
+        status["current_decision_id"] = current_decision_id
+        status["awaiting_commit"] = awaiting_commit
         status["lobby_players"] = {str(k): v for k, v in sorted(lobby_players.items())}
         status["seat_ready"] = {str(k): bool(v) for k, v in sorted(seat_ready.items())}
         if advisor.latencies_ms:
@@ -3044,15 +3513,180 @@ def run_bridge_client(
         if status_path:
             _write_json_atomic(status_path, status)
 
+    def _is_active_player() -> bool:
+        return active_mode in ("auto", "mcp_gated") and not status["is_observer"]
+
+    def _write_snapshot(
+        dec_obj: Optional[Dict[str, Any]],
+        *,
+        waiting: bool,
+        ended_reason: str = "",
+    ) -> None:
+        if snapshot_path is None:
+            return
+        snap = _build_decision_snapshot(
+            decision_id=current_decision_id,
+            awaiting_commit=waiting,
+            board=board,
+            decision=dec_obj,
+            card_names=card_names,
+            last_commit_ack=status.get("last_commit_ack"),
+            ended_reason=ended_reason,
+        )
+        _write_json_atomic(snapshot_path, snap)
+
+    def _clear_pending_snapshot(reason: str) -> None:
+        nonlocal awaiting_commit, pending_decision
+        had_pending = awaiting_commit or (pending_decision is not None)
+        last_dec = pending_decision.get("decision") if isinstance(pending_decision, dict) else None
+        awaiting_commit = False
+        pending_decision = None
+        if snapshot_path is not None and (had_pending or current_decision_id):
+            _write_snapshot(last_dec, waiting=False, ended_reason=reason)
+
+    def _merge_shadow_to_legal(dec_obj: Dict[str, Any], adv_obj: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(adv_obj, dict):
+            return
+        diff_map: Dict[int, Dict[str, Any]] = {}
+        combo_map: Dict[int, Dict[str, Any]] = {}
+        for _sc in (adv_obj.get("candidates") or []):
+            if not isinstance(_sc, dict):
+                continue
+            _sc_aid = int(_sc.get("action_id", -999))
+            if isinstance(_sc.get("outcome_diff"), dict):
+                diff_map[_sc_aid] = _sc["outcome_diff"]
+            if isinstance(_sc.get("combo_rollout"), dict):
+                combo_map[_sc_aid] = _sc["combo_rollout"]
+        if diff_map or combo_map:
+            for _act in (dec_obj.get("legal_actions") or []):
+                if not isinstance(_act, dict):
+                    continue
+                _aid = int(_act.get("action_id", -999))
+                if _aid in diff_map:
+                    _act["outcome_diff"] = diff_map[_aid]
+                if _aid in combo_map:
+                    _act["combo_rollout"] = combo_map[_aid]
+
     def _handle_control_cmd(cmd_obj: Dict[str, Any], sock: socket.socket) -> str:
         nonlocal active_mode, deck_path, main_codes, extra_codes, side, main_extra
         nonlocal ready_sent, start_sent, user_quit
+        nonlocal awaiting_commit, pending_decision, last_decision_responses, retry_cursor
         cmd = str(cmd_obj.get("cmd", "")).strip().lower()
         if cmd == "quit":
             user_quit = True
+            _clear_pending_snapshot("quit")
             _note_event("quit requested")
             _emit_status()
             return "quit"
+        if cmd == "commit_action":
+            req_did = str(cmd_obj.get("decision_id", "") or "").strip()
+            req_cmd_id = str(cmd_obj.get("cmd_id", "") or "").strip()
+            raw_idx = cmd_obj.get("action_index", None)
+            raw_aid = cmd_obj.get("action_id", None)
+            reason = str(cmd_obj.get("reason", "") or "").strip()
+            def _make_ack(payload: Dict[str, Any]) -> Dict[str, Any]:
+                if req_cmd_id:
+                    payload["cmd_id"] = req_cmd_id
+                return payload
+            if active_mode != "mcp_gated" or status["is_observer"]:
+                status["last_commit_ack"] = _make_ack({
+                    "ok": False,
+                    "error": "rejected_mode",
+                    "mode": active_mode,
+                    "is_observer": bool(status["is_observer"]),
+                    "decision_id": req_did,
+                    "ts": round(time.time(), 3),
+                })
+                _note_event(f"commit_action rejected: rejected_mode ({active_mode})")
+                _emit_status()
+                return "ok"
+            if not awaiting_commit or not current_decision_id or req_did != current_decision_id or not isinstance(pending_decision, dict):
+                status["last_commit_ack"] = _make_ack({
+                    "ok": False,
+                    "error": "stale_decision_id",
+                    "decision_id": req_did,
+                    "current_decision_id": current_decision_id,
+                    "awaiting_commit": awaiting_commit,
+                    "ts": round(time.time(), 3),
+                })
+                _note_event(f"commit_action rejected: stale_decision_id ({req_did} != {current_decision_id})")
+                _emit_status()
+                return "ok"
+            pend_legal: List[Dict[str, Any]] = pending_decision.get("legal_actions") or []
+            pend_resps: List[bytes] = pending_decision.get("raw_responses") or []
+            resolved_idx = -1
+            if raw_idx is not None:
+                try:
+                    cand_idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    cand_idx = -1
+                if 0 <= cand_idx < len(pend_legal):
+                    resolved_idx = cand_idx
+            if raw_aid is not None:
+                try:
+                    cand_aid = int(raw_aid)
+                except (TypeError, ValueError):
+                    cand_aid = None
+                if cand_aid is None:
+                    resolved_idx = -1
+                else:
+                    match_idx = -1
+                    for i, act in enumerate(pend_legal):
+                        if int(act.get("action_id", -999999)) == cand_aid:
+                            match_idx = i
+                            break
+                    if resolved_idx >= 0:
+                        if match_idx != resolved_idx:
+                            resolved_idx = -1
+                    else:
+                        resolved_idx = match_idx
+            if resolved_idx < 0 or resolved_idx >= len(pend_legal):
+                status["last_commit_ack"] = _make_ack({
+                    "ok": False,
+                    "error": "invalid_index",
+                    "decision_id": req_did,
+                    "action_index": raw_idx,
+                    "action_id": raw_aid,
+                    "num_actions": len(pend_legal),
+                    "ts": round(time.time(), 3),
+                })
+                _note_event(f"commit_action rejected: invalid_index ({raw_idx}/{raw_aid})")
+                _emit_status()
+                return "ok"
+            resolved_aid = int(pend_legal[resolved_idx].get("action_id", resolved_idx))
+            if pend_resps and resolved_idx < len(pend_resps):
+                chosen_resp = pend_resps[resolved_idx]
+                ordered: List[bytes] = []
+                seen_b = set()
+                for idx_i in [resolved_idx] + [j for j in range(len(pend_resps)) if j != resolved_idx]:
+                    rb = pend_resps[idx_i]
+                    if rb not in seen_b:
+                        seen_b.add(rb)
+                        ordered.append(rb)
+            else:
+                chosen_resp = struct.pack("<I", 0)
+                ordered = [chosen_resp]
+            last_decision_responses = ordered
+            retry_cursor = 0
+            send_frame(sock, CTOS_RESPONSE, chosen_resp)
+            _trace("SEND", CTOS_RESPONSE, chosen_resp, extra=f"commit_action:{req_did}:idx={resolved_idx}")
+            status["responses_sent"] += 1
+            ack = _make_ack({
+                "ok": True,
+                "decision_id": req_did,
+                "action_index": resolved_idx,
+                "action_id": resolved_aid,
+                "reason": reason,
+                "ts": round(time.time(), 3),
+            })
+            status["last_commit_ack"] = ack
+            last_dec_obj = pending_decision.get("decision")
+            awaiting_commit = False
+            pending_decision = None
+            _write_snapshot(last_dec_obj, waiting=False, ended_reason="committed")
+            _note_event(f"commit_action ok: {req_did} idx={resolved_idx} id={resolved_aid}")
+            _emit_status()
+            return "ok"
         if cmd == "start_duel":
             if duel_started:
                 _note_event("ignored start_duel: duel already started")
@@ -3090,7 +3724,7 @@ def run_bridge_client(
             main_codes, extra_codes, side = nm, ne, ns
             main_extra = main_codes + extra_codes
             board.set_deck_codes(main_codes, extra_codes)
-            if active_mode == "auto" and not status["is_observer"]:
+            if _is_active_player():
                 if ready_sent:
                     send_frame(sock, CTOS_HS_NOTREADY)
                     _trace("SEND", CTOS_HS_NOTREADY, b"", extra="control:swap_deck")
@@ -3130,6 +3764,7 @@ def run_bridge_client(
                 _trace("SEND", CTOS_HS_TOOBSERVER, b"", extra="control:to_observer")
                 active_mode = "copilot"
                 status["is_observer"] = True
+                _clear_pending_snapshot("switched_to_observer")
                 _note_event("switched to observer (read-only copilot locked)")
                 _emit_status()
                 return "ok"
@@ -3165,6 +3800,145 @@ def run_bridge_client(
             _emit_status()
         return "ok"
 
+    def _apply_deck_entry(
+        sock: socket.socket,
+        new_deck_path: str,
+        reason_label: str,
+        re_ready: bool = True,
+    ) -> bool:
+        nonlocal deck_path, main_codes, extra_codes, side, main_extra
+        nonlocal ready_sent, start_sent, dsh_deck_memo_id, dsh_deck_memo_text
+        p = Path(new_deck_path) if new_deck_path else None
+        if p is None or not p.is_file():
+            return False
+        nm, ne, ns = parse_ydk_split(new_deck_path)
+        if not nm:
+            return False
+        deck_path = new_deck_path
+        main_codes, extra_codes, side = nm, ne, ns
+        main_extra = main_codes + extra_codes
+        board.set_deck_codes(main_codes, extra_codes)
+        status["deck"] = deck_path
+        status["deck_pick_reason"] = reason_label
+        if dsh_deck_memo_store is not None and dsh_store is not None:
+            dsh_deck_memo_id, dsh_deck_memo_text = dsh_deck_memo_store.match_deck(
+                p.stem,
+                main_codes=main_codes,
+                extra_codes=extra_codes,
+                card_store=dsh_store,
+            )
+            status["deck_memo_id"] = dsh_deck_memo_id
+        if re_ready and _is_active_player():
+            if ready_sent:
+                send_frame(sock, CTOS_HS_NOTREADY)
+                ready_sent = False
+                if isinstance(status["seat"], int) and status["seat"] < 2:
+                    seat_ready[status["seat"]] = False
+                start_sent = False
+            send_frame(sock, CTOS_UPDATE_DECK, build_update_deck_payload(main_extra, side))
+            send_frame(sock, CTOS_HS_READY)
+            ready_sent = True
+            if isinstance(status["seat"], int) and status["seat"] < 2:
+                seat_ready[status["seat"]] = True
+        _note_event(f"deck -> {p.name} ({reason_label})")
+        _emit_status()
+        return True
+
+    def _ensure_dsh_pool() -> Any:
+        nonlocal dsh_mod, dsh_store, dsh_deck_pool
+        if dsh_deck_pool is None:
+            dsh_mod = _import_deepseek_harness()
+            dsh_store = dsh_mod.CardTextStore(cdb_path=eff_cdb)
+            pool_arg = [deck_pool_dir] if (deck_pool_dir or "").strip() else None
+            dsh_deck_pool = dsh_mod.DeckPoolManager(dsh_store, pool_dirs=pool_arg)
+            status["deck_pool_count"] = len(dsh_deck_pool.decks)
+        return dsh_deck_pool
+
+    def _handle_chat_message(sock: socket.socket, chat_payload: bytes) -> None:
+        nonlocal current_think_level, current_llm_route, current_llm_depth
+        if duel_started or len(chat_payload) < 4:
+            return
+        sender = int(struct.unpack_from("<H", chat_payload, 0)[0])
+        if sender == 0x10:
+            return
+        if isinstance(status["seat"], int) and sender == status["seat"]:
+            return
+        msg_text = _decode_utf16_z(chat_payload[2:]).strip()
+        msg_low = msg_text.lower()
+        if msg_low.startswith("!depth"):
+            parts = msg_text.split(None, 1)
+            if len(parts) == 1:
+                _send_chat_safe(sock, f"[AI] 当前验线深度：{current_llm_depth}（可选: normal/deep）")
+                return
+            req_depth = parts[1].strip().lower()
+            if req_depth not in ("normal", "deep"):
+                _send_chat_safe(sock, f"[AI] 无效深度档位：{req_depth}（可选: normal/deep）")
+                return
+            current_llm_depth = req_depth
+            status["llm_depth"] = current_llm_depth
+            _note_event(f"chat !depth -> {current_llm_depth}")
+            _emit_status()
+            _send_chat_safe(sock, f"[AI] 已切换验线深度：{current_llm_depth}")
+            print(f"[deepseek_harness] chat depth -> {current_llm_depth}", flush=True)
+            return
+        if msg_low.startswith("!route"):
+            parts = msg_text.split(None, 1)
+            if len(parts) == 1:
+                _send_chat_safe(sock, f"[AI] 当前决策路由：{current_llm_route}（可选: llm/hybrid）")
+                return
+            req_route = parts[1].strip().lower()
+            if req_route not in ("llm", "hybrid"):
+                _send_chat_safe(sock, f"[AI] 无效路由：{req_route}（可选: llm/hybrid）")
+                return
+            current_llm_route = req_route
+            status["llm_route"] = current_llm_route
+            _note_event(f"chat !route -> {current_llm_route}")
+            _emit_status()
+            _send_chat_safe(sock, f"[AI] 已切换决策路由：{current_llm_route}")
+            print(f"[deepseek_harness] chat route -> {current_llm_route}", flush=True)
+            return
+        if msg_low.startswith("!think"):
+            parts = msg_text.split(None, 1)
+            if len(parts) == 1:
+                _send_chat_safe(sock, f"[AI] 当前思考强度：{current_think_level}（可选: off/low/smart/high/max）")
+                return
+            req_lvl = parts[1].strip().lower()
+            if req_lvl not in ("off", "low", "smart", "high", "max"):
+                _send_chat_safe(sock, f"[AI] 无效思考档位：{req_lvl}（可选: off/low/smart/high/max）")
+                return
+            current_think_level = req_lvl
+            status["think_level"] = current_think_level
+            _note_event(f"chat !think -> {current_think_level}")
+            _emit_status()
+            _send_chat_safe(sock, f"[AI] 已切换思考强度：{current_think_level}")
+            print(f"[deepseek_harness] chat think -> {current_think_level}", flush=True)
+            return
+        if not msg_low.startswith("!deck"):
+            return
+        parts = msg_text.split(None, 1)
+        arg = parts[1].strip() if len(parts) > 1 else "list"
+        arg_low = arg.lower()
+        pool = _ensure_dsh_pool()
+        if arg_low == "list":
+            reply = pool.list_summary(limit=15)
+            _note_event(f"chat !deck list -> {len(pool.decks)} decks")
+            _send_chat_safe(sock, reply)
+            return
+        if arg_low in ("random", "rand"):
+            ent, rsn = pool.pick("random", avoid_last=True)
+        elif arg_low == "llm":
+            ent, rsn = pool.pick("llm", client=dsh_client, avoid_last=True)
+        else:
+            ent, rsn = pool.pick(arg, client=dsh_client, avoid_last=False)
+        if ent is None:
+            _send_chat_safe(sock, f"[AI] 换卡组失败：{rsn}")
+            return
+        if _apply_deck_entry(sock, str(ent["path"]), rsn, re_ready=True):
+            _send_chat_safe(sock, f"[AI] 已切换卡组：{ent['name']}（{rsn}）")
+            print(f"[deepseek_harness] chat swap -> {ent['name']} ({rsn})", flush=True)
+        else:
+            _send_chat_safe(sock, f"[AI] 卡组读取失败：{ent['name']}")
+
     try:
         for _conn_attempt in range(2):
             reconnect_with_version = False
@@ -3195,7 +3969,7 @@ def run_bridge_client(
                         if drained_quit:
                             break
                         try:
-                            frame = _recv_frame_poll(sock, poll_s=0.2, read_timeout_s=timeout_s)
+                            frame = _recv_frame_poll(sock, poll_s=(0.05 if awaiting_commit else 0.2), read_timeout_s=timeout_s)
                         except (ConnectionError, EOFError, OSError) as exc:
                             _trace("ERR", 0xFF, b"", extra=repr(exc))
                             break
@@ -3244,7 +4018,7 @@ def run_bridge_client(
                     if proto == STOC_JOIN_GAME:
                         if len(payload) >= 6:
                             room_mode = int(payload[5])
-                        if active_mode == "auto" and not status["is_observer"]:
+                        if _is_active_player():
                             send_frame(sock, CTOS_UPDATE_DECK, build_update_deck_payload(main_extra, side))
                             send_frame(sock, CTOS_HS_READY)
                             ready_sent = True
@@ -3262,11 +4036,12 @@ def run_bridge_client(
                             status["is_host"] = bool(ptype & 0x10)
                             status["seat"] = seat
                             if seat == 0x07:
-                                if not status["is_observer"] and active_mode == "auto":
+                                if not status["is_observer"] and _is_active_player():
                                     _note_event("yielded seat to human -> observer learning mode (read-only)")
                                     status["yielded_to_human"] = True
                                 status["is_observer"] = True
                                 active_mode = "copilot"
+                                _clear_pending_snapshot("became_observer")
                                 ready_sent = False
                                 start_sent = False
                             if ready_sent and seat < 4:
@@ -3290,8 +4065,7 @@ def run_bridge_client(
                                 seat_ready[pos] = False
                                 start_sent = False
                             if (
-                                active_mode == "auto"
-                                and not status["is_observer"]
+                                _is_active_player()
                                 and auto_start
                                 and not duel_started
                                 and not start_sent
@@ -3318,8 +4092,7 @@ def run_bridge_client(
                             board.extra_counts = [e0, e1]
                     elif proto == STOC_TIME_LIMIT:
                         if (
-                            active_mode == "auto"
-                            and not status["is_observer"]
+                            _is_active_player()
                             and payload
                             and (payload[0] & 1) == (board.perspective_player & 1)
                         ):
@@ -3333,29 +4106,78 @@ def run_bridge_client(
                             _emit_status()
                         continue
                     elif proto == STOC_CHAT:
+                        _handle_chat_message(sock, payload)
                         continue
                     elif proto == STOC_DUEL_START:
                         duel_started = True
+                        if dsh_memory is not None:
+                            dsh_memory.reset()
+                        if dsh_session is not None and dsh_store is not None:
+                            dsh_session.reset(
+                                deck_name=Path(deck_path).stem if deck_path else "",
+                                main_codes=main_codes,
+                                extra_codes=extra_codes,
+                                deck_memo_text=dsh_deck_memo_text,
+                                card_store=dsh_store,
+                            )
                         _emit_status()
                     elif proto == STOC_SELECT_HAND:
-                        if active_mode == "auto" and not status["is_observer"]:
+                        if _is_active_player():
                             chosen_hand = choose_hand_result(hand_choice)
                             status["chosen_hand"] = chosen_hand
                             send_frame(sock, CTOS_HAND_RESULT, bytes([chosen_hand]))
                             _emit_status()
                     elif proto == STOC_SELECT_TP:
-                        if active_mode == "auto" and not status["is_observer"]:
+                        if _is_active_player():
                             chosen_tp = choose_turn_order(turn_order, deck_path, main_codes)
                             status["chosen_turn_order"] = chosen_tp
                             send_frame(sock, CTOS_TP_RESULT, bytes([chosen_tp]))
                     elif proto == STOC_CHANGE_SIDE:
-                        if active_mode == "auto" and not status["is_observer"]:
+                        if _is_active_player():
                             send_frame(sock, CTOS_UPDATE_DECK, build_update_deck_payload(main_extra, side))
                             _note_event("BO3 side-decking: re-submitted deck for next game")
                             _emit_status()
                     elif proto == STOC_WAITING_SIDE:
                         continue
                     elif proto == STOC_DUEL_END:
+                        _clear_pending_snapshot("duel_end")
+                        status["duels_completed"] = int(status.get("duels_completed", 0)) + 1
+                        if (
+                            post_duel_reflect
+                            and eff_backend == "llm"
+                            and dsh_mod is not None
+                            and dsh_session is not None
+                            and dsh_client is not None
+                        ):
+                            try:
+                                _deck_stem = Path(deck_path).stem if deck_path else ""
+                                _persp = int(board.perspective_player) & 1
+                                if board.winner in (0, 1):
+                                    _res_str = "win" if int(board.winner) == _persp else "loss"
+                                else:
+                                    _res_str = "draw"
+                                ref_res = dsh_mod.reflect_after_duel(
+                                    session=dsh_session,
+                                    client=dsh_client,
+                                    duel_meta={
+                                        "turns": int(board.turn_count),
+                                        "turn_count": int(board.turn_count),
+                                        "winner": board.winner,
+                                        "result": _res_str,
+                                        "perspective_player": _persp,
+                                        "deck": _deck_stem,
+                                        "deck_name": _deck_stem,
+                                        "deck_key": dsh_deck_memo_id or _deck_stem or "default",
+                                        "deck_memo_id": dsh_deck_memo_id,
+                                        "think_mode": current_think_level,
+                                        "depth_mode": current_llm_depth,
+                                        "lp": list(board.lp),
+                                    },
+                                )
+                                if ref_res is not None:
+                                    _note_event("post-duel reflection saved")
+                            except Exception:
+                                pass
                         hr = advisor.maybe_reload_model()
                         if hr.get("reloaded"):
                             status["model_sha8"] = hr.get("sha8", "")
@@ -3363,6 +4185,31 @@ def run_bridge_client(
                             status["model_last_reload_at"] = advisor.last_reload_at
                             status["model_serve_path"] = hr.get("serve_path", "")
                             _note_event(f"model hot-reloaded: {hr.get('sha8', '')}")
+                        if auto_redeck_after_duel and not user_quit:
+                            duel_started = False
+                            ready_sent = False
+                            start_sent = False
+                            last_decision_responses = []
+                            retry_cursor = 0
+                            seat_ready.clear()
+                            status["auto_start_sent"] = False
+                            status["winner"] = None
+                            board = FoWBoardState(0)
+                            board.set_deck_codes(main_codes, extra_codes)
+                            board.set_card_names(card_names)
+                            pool = _ensure_dsh_pool()
+                            redeck_mode = deck_spec if deck_spec.lower() in ("random", "llm") else "random"
+                            ent, rsn = pool.pick(redeck_mode, client=dsh_client, avoid_last=True)
+                            if ent is not None:
+                                _apply_deck_entry(sock, str(ent["path"]), f"赛后自动:{rsn}", re_ready=True)
+                                _send_chat_safe(sock, f"[AI] 对局结束，已自动换卡组：{ent['name']}（{rsn}）")
+                                print(f"[deepseek_harness] post-duel redeck -> {ent['name']} ({rsn})", flush=True)
+                            elif _is_active_player() and main_extra:
+                                send_frame(sock, CTOS_UPDATE_DECK, build_update_deck_payload(main_extra, side))
+                                send_frame(sock, CTOS_HS_READY)
+                                ready_sent = True
+                            _emit_status()
+                            continue
                         break
                     elif proto == STOC_GAME_MSG:
                         if not payload:
@@ -3388,10 +4235,12 @@ def run_bridge_client(
                         if msg_id == MSG_START and board.is_observer:
                             status["is_observer"] = True
                             active_mode = "copilot"
+                            _clear_pending_snapshot("became_observer")
                         status["turns"] = board.turn_count
                         status["lp"] = list(board.lp)
                         if msg_id == MSG_WIN:
                             status["winner"] = board.winner
+                            _clear_pending_snapshot("duel_win")
                             _emit_status()
                             if room_mode != 1:
                                 break
@@ -3414,11 +4263,93 @@ def run_bridge_client(
                                 _emit_status()
                                 continue
 
-                            advice = advisor.advise(board, decision)
+                            if eff_backend == "llm" and dsh_mod is not None and dsh_store is not None:
+                                sh_adv: Optional[Dict[str, Any]] = None
+                                if (
+                                    llm_shadow_lookahead
+                                    and decision.get("decision_type") in ("IdleCmd", "BattleCmd")
+                                    and len(decision.get("legal_actions", []) or []) >= 2
+                                    and advisor.harness_path.exists()
+                                    and advisor.model_path.exists()
+                                ):
+                                    try:
+                                        sh_k_ovr: Optional[int] = None
+                                        sh_ms_ovr: Optional[float] = None
+                                        if current_llm_depth == "deep" and dsh_mod.is_deep_lookahead_point(board, decision):
+                                            sh_k_ovr = 8
+                                            sh_ms_ovr = 1500.0
+                                        sh_adv = advisor.advise(
+                                            board,
+                                            decision,
+                                            shadow_k_override=sh_k_ovr,
+                                            shadow_max_ms_override=sh_ms_ovr,
+                                        )
+                                        _merge_shadow_to_legal(decision, sh_adv)
+                                    except Exception:
+                                        sh_adv = None
+                                if (
+                                    current_llm_route == "hybrid"
+                                    and sh_adv is None
+                                    and decision.get("decision_type") not in ("IdleCmd", "RockPaperScissors")
+                                    and len(decision.get("legal_actions", []) or []) >= 2
+                                    and advisor.harness_path.exists()
+                                    and advisor.model_path.exists()
+                                ):
+                                    try:
+                                        sh_adv = advisor.advise(board, decision)
+                                    except Exception:
+                                        sh_adv = None
+                                use_hybrid, hybrid_rsn = _should_use_hybrid_m19(
+                                    board, decision, sh_adv, current_llm_route
+                                )
+                                if use_hybrid and isinstance(sh_adv, dict):
+                                    advice = dict(sh_adv)
+                                    advice["hybrid_m19"] = True
+                                    advice["hybrid_reason"] = hybrid_rsn
+                                    status["hybrid_fast_moves"] = int(status.get("hybrid_fast_moves", 0)) + 1
+                                    _note_event(f"hybrid_m19: {hybrid_rsn}")
+                                    print(f"[hybrid_m19] T{board.turn_count} {decision.get('decision_type')} -> {hybrid_rsn}", flush=True)
+                                else:
+                                    advice = dsh_mod.choose_action(
+                                        board=board,
+                                        decision=decision,
+                                        card_store=dsh_store,
+                                        client=dsh_client,
+                                        fallback_advice_fn=lambda: advisor.advise(board, decision),
+                                        memory=dsh_memory,
+                                        deck_memory_text=dsh_deck_memo_text,
+                                        enable_fast_filter=bool(llm_fast_filter),
+                                        think_level=current_think_level,
+                                        session=dsh_session,
+                                        card_names=card_names,
+                                        depth_level=current_llm_depth,
+                                    )
+                                    status["llm_calls"] = int(status.get("llm_calls", 0)) + 1
+                                    if advice.get("llm_fallback"):
+                                        status["llm_fallbacks"] = int(status.get("llm_fallbacks", 0)) + 1
+                                    llm_rsn = str(advice.get("llm_reason") or "")
+                                    if llm_rsn:
+                                        status["last_llm_reason"] = llm_rsn
+                                        _note_event(f"llm: {llm_rsn[:48]}")
+                                    if dsh_memory is not None:
+                                        rec_id_tmp = int(advice.get("recommended_action_id", 0) or 0)
+                                        picked_lbl = f"id={rec_id_tmp}"
+                                        for _act in decision.get("legal_actions", []) or []:
+                                            if int(_act.get("action_id", -999)) == rec_id_tmp:
+                                                picked_lbl = dsh_mod._format_action_label_compact(_act, dsh_store)
+                                                break
+                                        dsh_memory.record_action(board.turn_count, board.phase, picked_lbl, llm_rsn)
+                                        dsh_memory.update_opp_revealed(board, dsh_store)
+                                    print(dsh_mod.format_decision_log(board.turn_count, board.phase, advice, decision, dsh_store), flush=True)
+                            else:
+                                advice = advisor.advise(board, decision)
+                                if advisor.shadow_lookahead and decision.get("decision_type") in ("IdleCmd", "BattleCmd"):
+                                    _merge_shadow_to_legal(decision, advice)
                             _enrich_candidate_names(advice, card_names)
                             legal = decision.get("legal_actions", [])
                             if (
-                                active_mode == "auto"
+                                eff_backend != "llm"
+                                and active_mode == "auto"
                                 and not status["is_observer"]
                                 and decision.get("decision_type") != "RockPaperScissors"
                                 and isinstance(legal, list)
@@ -3474,6 +4405,27 @@ def run_bridge_client(
                                 advice_fp.flush()
                             elif active_mode == "copilot":
                                 print(json.dumps(advice_record, ensure_ascii=False), flush=True)
+
+                            if active_mode == "mcp_gated" and not status["is_observer"]:
+                                decision_seq += 1
+                                current_decision_id = f"d_{decision_seq:06d}"
+                                awaiting_commit = True
+                                pending_decision = {
+                                    "decision_id": current_decision_id,
+                                    "decision": decision,
+                                    "legal_actions": list(legal),
+                                    "raw_responses": list(decision.get("raw_responses", [])),
+                                }
+                                _write_snapshot(decision, waiting=True)
+                                _note_event(f"awaiting commit_action: {current_decision_id} ({decision.get('decision_type')}, {len(legal)} actions)")
+                                _emit_status()
+                                continue
+
+                            if snapshot_path is not None and active_mode == "copilot":
+                                decision_seq += 1
+                                current_decision_id = f"d_{decision_seq:06d}"
+                                _write_snapshot(decision, waiting=False)
+
                             _emit_status()
 
                             if active_mode == "auto" and not status["is_observer"]:
@@ -3537,6 +4489,7 @@ def run_bridge_client(
                 break
     finally:
         status["connected"] = False
+        _clear_pending_snapshot("session_closed")
         if advice_fp:
             advice_fp.close()
         if trace_fp:
@@ -3910,7 +4863,9 @@ def _unit_test_persona_and_delay(harness_path: str, model_path: str) -> Dict[str
     assert resolve_persona_config("normal")["shadow_lookahead"] is False
     ov = resolve_persona_config("casual", agent_mode="neural_search", search_budget=16, search_max_ms=90.0, no_human_delay=True, shadow_lookahead=True, shadow_max_ms=650.0)
     assert ov["agent_mode"] == "neural_search" and ov["search_budget"] == 16 and ov["search_max_ms"] == 90.0 and ov["max_delay_s"] == 0.0
-    assert ov["shadow_lookahead"] is True and ov["shadow_max_ms"] == 500.0
+    assert ov["shadow_lookahead"] is True and ov["shadow_max_ms"] == 650.0
+    ov_cap = resolve_persona_config("casual", shadow_lookahead=True, shadow_max_ms=2500.0)
+    assert ov_cap["shadow_max_ms"] == 2000.0
 
     # 2) HarnessAdvisor command passthrough check (plus live neural_search query if binary+model exist)
     adv_ns = HarnessAdvisor(
@@ -4384,8 +5339,524 @@ def _run_mock_hot_control_and_recording(
     }
 
 
+def _should_use_hybrid_m19(
+    board: FoWBoardState,
+    decision: Dict[str, Any],
+    advice: Optional[Dict[str, Any]],
+    current_llm_route: str,
+) -> Tuple[bool, str]:
+    """Conservative M19 fast-path gate; strictly disabled unless route == 'hybrid'."""
+    if (current_llm_route or "llm").strip().lower() != "hybrid":
+        return False, "route_llm"
+    dec_type = str(decision.get("decision_type") or "")
+    if dec_type in ("IdleCmd", "RockPaperScissors", ""):
+        return False, f"disallowed_window:{dec_type}"
+    for _act in (decision.get("legal_actions") or []):
+        if isinstance(_act, dict) and (int(_act.get("card_code", 0) or 0) & 0x7FFFFFFF) >= 98000000:
+            return False, "diy_card_in_candidates"
+    for _card in (board.zones.values() if isinstance(getattr(board, "zones", None), dict) else ()):
+        if not isinstance(_card, dict):
+            continue
+        if int(_card.get("location", 0) or 0) not in (LOCATION_MZONE, LOCATION_SZONE):
+            continue
+        if bool(_card.get("is_masked", False)):
+            continue
+        if (int(_card.get("code", 0) or 0) & 0x7FFFFFFF) >= 98000000:
+            return False, "diy_card_on_field"
+    if not isinstance(advice, dict) or not advice.get("ok"):
+        return False, "no_valid_m19_advice"
+    if str(advice.get("model_mode") or "").startswith("fallback"):
+        return False, "m19_fallback"
+    cands = advice.get("candidates") or []
+    if not isinstance(cands, list) or len(cands) < 2:
+        return False, "insufficient_candidates"
+    for _sc in cands:
+        if isinstance(_sc, dict) and (int(_sc.get("card_code", 0) or 0) & 0x7FFFFFFF) >= 98000000:
+            return False, "diy_card_in_m19_candidates"
+    ranked = sorted(
+        (c for c in cands if isinstance(c, dict)),
+        key=lambda c: (float(c.get("q_value", 0.0) or 0.0), float(c.get("prior", 0.0) or 0.0)),
+        reverse=True,
+    )
+    if len(ranked) < 2:
+        return False, "insufficient_candidates"
+    p1 = float(ranked[0].get("prior", 0.0) or 0.0)
+    q1 = float(ranked[0].get("q_value", 0.0) or 0.0)
+    q2 = float(ranked[1].get("q_value", 0.0) or 0.0)
+    if p1 < 0.88:
+        return False, f"low_prior:{p1:.3f}"
+    if (q1 - q2) < 0.12:
+        return False, f"small_q_gap:{q1 - q2:.3f}"
+    return True, f"prior={p1:.3f},q_gap={q1 - q2:.3f}"
+
+
+def _unit_test_dsh_route_chat_and_hybrid(harness_path: str, model_path: str) -> Dict[str, Any]:
+    # 1. Pure gate tests
+    clean_board = FoWBoardState(0)
+    clean_board.zones[(0, LOCATION_MZONE, 0)] = {
+        "code": 89631139, "controller": 0, "location": LOCATION_MZONE, "sequence": 0, "position": POS_FACEUP_ATTACK, "is_masked": False,
+    }
+    diy_board = FoWBoardState(0)
+    diy_board.zones[(0, LOCATION_MZONE, 0)] = {
+        "code": 98000107, "controller": 0, "location": LOCATION_MZONE, "sequence": 0, "position": POS_FACEUP_ATTACK, "is_masked": False,
+    }
+    battle_dec = {
+        "decision_type": "BattleCmd",
+        "legal_actions": [
+            {"action_id": 0, "card_code": 89631139, "category": "attack"},
+            {"action_id": 1, "card_code": 0, "category": "to_ep"},
+        ],
+    }
+    idle_dec = dict(battle_dec, decision_type="IdleCmd")
+    diy_dec = {
+        "decision_type": "BattleCmd",
+        "legal_actions": [
+            {"action_id": 0, "card_code": 98000201, "category": "activate"},
+            {"action_id": 1, "card_code": 0, "category": "to_ep"},
+        ],
+    }
+    strong_adv = {
+        "ok": True,
+        "model_mode": "neural_search",
+        "candidates": [
+            {"action_id": 0, "card_code": 89631139, "prior": 0.92, "q_value": 0.80},
+            {"action_id": 1, "card_code": 0, "prior": 0.08, "q_value": 0.60},
+        ],
+    }
+    weak_prior_adv = {
+        "ok": True,
+        "model_mode": "neural_search",
+        "candidates": [
+            {"action_id": 0, "card_code": 89631139, "prior": 0.85, "q_value": 0.80},
+            {"action_id": 1, "card_code": 0, "prior": 0.15, "q_value": 0.60},
+        ],
+    }
+    weak_qgap_adv = {
+        "ok": True,
+        "model_mode": "neural_search",
+        "candidates": [
+            {"action_id": 0, "card_code": 89631139, "prior": 0.92, "q_value": 0.70},
+            {"action_id": 1, "card_code": 0, "prior": 0.08, "q_value": 0.60},
+        ],
+    }
+    assert _should_use_hybrid_m19(clean_board, battle_dec, strong_adv, "llm")[0] is False
+    assert _should_use_hybrid_m19(clean_board, battle_dec, strong_adv, "hybrid")[0] is True
+    assert _should_use_hybrid_m19(clean_board, idle_dec, strong_adv, "hybrid")[0] is False
+    assert _should_use_hybrid_m19(clean_board, diy_dec, strong_adv, "hybrid")[0] is False
+    assert _should_use_hybrid_m19(diy_board, battle_dec, strong_adv, "hybrid")[0] is False
+    assert _should_use_hybrid_m19(clean_board, battle_dec, weak_prior_adv, "hybrid")[0] is False
+    assert _should_use_hybrid_m19(clean_board, battle_dec, weak_qgap_adv, "hybrid")[0] is False
+
+    # 2. Live !route chat toggle & self-echo guard
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+    chats_seen: List[str] = []
+
+    def _srv() -> None:
+        conn, _ = srv.accept()
+        conn.settimeout(5.0)
+        try:
+            recv_frame(conn)
+            recv_frame(conn)
+            send_frame(conn, STOC_JOIN_GAME, b"\x00" * 16)
+            send_frame(conn, STOC_TYPE_CHANGE, bytes([0x00]))
+            recv_frame(conn)
+            recv_frame(conn)
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 1) + "!route".encode("utf-16-le") + b"\x00\x00")
+            p0, b0 = recv_frame(conn)
+            assert p0 == CTOS_CHAT
+            chats_seen.append(_decode_utf16_z(b0))
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 1) + "!route hybrid".encode("utf-16-le") + b"\x00\x00")
+            p1, b1 = recv_frame(conn)
+            assert p1 == CTOS_CHAT
+            chats_seen.append(_decode_utf16_z(b1))
+            # Self echo (!route llm from seat 0) must be ignored
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 0) + "!route llm".encode("utf-16-le") + b"\x00\x00")
+            time.sleep(0.2)
+        finally:
+            conn.close()
+            srv.close()
+
+    t = threading.Thread(target=_srv, daemon=True)
+    t.start()
+    cmd_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+
+    def _stop() -> None:
+        time.sleep(0.8)
+        cmd_q.put({"cmd": "quit"})
+
+    threading.Thread(target=_stop, daemon=True).start()
+    st = run_bridge_client(
+        host="127.0.0.1",
+        port=port,
+        name="DSH_RouteTest",
+        room_pass="",
+        deck_path="assets/decks/fire_king_p0.ydk",
+        mode="auto",
+        harness_path=harness_path,
+        model_path=model_path,
+        timeout_s=5.0,
+        control_queue=cmd_q,
+        backend="llm",
+        llm_route="llm",
+    )
+    t.join(timeout=5.0)
+    assert st["llm_route"] == "hybrid", st
+    assert any("llm" in c for c in chats_seen), chats_seen
+    assert any("hybrid" in c for c in chats_seen), chats_seen
+    return {"route_chat_and_hybrid_gate_ok": True, "final_llm_route": st["llm_route"], "replies": chats_seen}
+
+
+def _unit_test_dsh_think_chat(harness_path: str, model_path: str) -> Dict[str, Any]:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+    chats_seen: List[str] = []
+
+    def _srv() -> None:
+        conn, _ = srv.accept()
+        conn.settimeout(5.0)
+        try:
+            recv_frame(conn)
+            recv_frame(conn)
+            send_frame(conn, STOC_JOIN_GAME, b"\x00" * 16)
+            send_frame(conn, STOC_TYPE_CHANGE, bytes([0x00]))
+            # consume initial CTOS_UPDATE_DECK + CTOS_HS_READY
+            recv_frame(conn)
+            recv_frame(conn)
+            # Human sends !think high
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 1) + "!think high".encode("utf-16-le") + b"\x00\x00")
+            p, body = recv_frame(conn)
+            assert p == CTOS_CHAT
+            chats_seen.append(_decode_utf16_z(body))
+            # Self echo (!think off from seat 0) must be ignored
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 0) + "!think off".encode("utf-16-le") + b"\x00\x00")
+            time.sleep(0.2)
+        finally:
+            conn.close()
+            srv.close()
+
+    t = threading.Thread(target=_srv, daemon=True)
+    t.start()
+    cmd_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+
+    def _stop() -> None:
+        time.sleep(0.8)
+        cmd_q.put({"cmd": "quit"})
+
+    threading.Thread(target=_stop, daemon=True).start()
+    st = run_bridge_client(
+        host="127.0.0.1",
+        port=port,
+        name="DSH_ThinkTest",
+        room_pass="",
+        deck_path="assets/decks/fire_king_p0.ydk",
+        mode="auto",
+        harness_path=harness_path,
+        model_path=model_path,
+        timeout_s=5.0,
+        control_queue=cmd_q,
+        backend="llm",
+        think_level="smart",
+    )
+    t.join(timeout=5.0)
+    assert st["think_level"] == "high", st
+    assert any("high" in c for c in chats_seen), chats_seen
+    return {"think_chat_ok": True, "final_think_level": st["think_level"], "reply": chats_seen[0]}
+
+
+def _unit_test_m20_tracking() -> Dict[str, Any]:
+    st = FoWBoardState(0)
+    st.set_card_names({
+        14558127: "灰流丽",
+        23434538: "增殖的G",
+        89631139: "青眼白龙",
+        10045474: "无限泡影",
+        99999991: "暗抽未知卡",
+    })
+    # Start duel: 40/15 each
+    parse_game_msg_decision(MSG_START, bytes([0, 5]) + struct.pack("<iiHHHH", 8000, 8000, 40, 15, 40, 15), st)
+    assert st.opp_known_hand_counts == {} and st.opp_known_hand_by_seq == {}
+    assert st.consume_public_events() == []
+
+    # Opponent secret draw (is_pub=0) MUST NOT populate opp_known_hand_counts
+    parse_game_msg_decision(MSG_DRAW, bytes([1, 1]) + struct.pack("<I", 99999991), st)
+    assert st.opp_known_hand_counts == {}
+
+    # MSG_CONFIRM_CARDS (31): confirm opponent hand card Ash Blossom at seq=1
+    conf_body = bytes([0, 0, 1]) + struct.pack("<IBBB", 14558127, 1, LOCATION_HAND, 1)
+    parse_game_msg_decision(MSG_CONFIRM_CARDS, conf_body, st)
+    assert st.opp_known_hand_counts == {14558127: 1} and st.opp_known_hand_by_seq == {1: 14558127}
+
+    # MSG_MOVE (50): opponent recovers Maxx "C" from GRAVE to HAND (seq=2)
+    mv_rec = struct.pack("<IBBBBBBBBI", 23434538, 1, LOCATION_GRAVE, 0, POS_FACEUP_ATTACK, 1, LOCATION_HAND, 2, POS_FACEDOWN_DEFENSE, 0)
+    parse_game_msg_decision(MSG_MOVE, mv_rec, st)
+    assert st.opp_known_hand_counts == {14558127: 1, 23434538: 1}
+
+    # MSG_SHUFFLE_HAND (33): clears seq index, preserves multiset counts, NEVER leaks packet codes
+    shuf_body = bytes([1, 3]) + struct.pack("<III", 14558127, 23434538, 99999991)
+    parse_game_msg_decision(MSG_SHUFFLE_HAND, shuf_body, st)
+    assert st.opp_known_hand_by_seq == {}
+    assert st.opp_known_hand_counts == {14558127: 1, 23434538: 1}
+
+    # Face-down set from hand MUST NOT deduct opp_known_hand_counts and MUST NOT leak card code
+    mv_set = struct.pack("<IBBBBBBBBI", 14558127, 1, LOCATION_HAND, 0, POS_FACEDOWN_DEFENSE, 1, LOCATION_SZONE, 0, POS_FACEDOWN_DEFENSE, 0)
+    parse_game_msg_decision(MSG_MOVE, mv_set, st)
+    assert st.opp_known_hand_counts == {14558127: 1, 23434538: 1}
+
+    # Opponent publicly moves Ash Blossom from HAND to GRAVE -> deducts 1
+    mv_play = struct.pack("<IBBBBBBBBI", 14558127, 1, LOCATION_HAND, 0, POS_FACEDOWN_DEFENSE, 1, LOCATION_GRAVE, 0, POS_FACEUP_ATTACK, 0)
+    parse_game_msg_decision(MSG_MOVE, mv_play, st)
+    assert st.opp_known_hand_counts == {23434538: 1}
+
+    # Extra deduction must never go negative
+    st.consume_opp_known_hand(14558127)
+    assert 14558127 not in st.opp_known_hand_counts
+
+    # Events check: contains confirm, recover, face-down set (without leaking card name), send to grave
+    parse_game_msg_decision(MSG_NEW_TURN, bytes([1]), st)
+    parse_game_msg_decision(MSG_SUMMONING, struct.pack("<II", 89631139, 1 | (LOCATION_MZONE << 8) | (0 << 16) | (POS_FACEUP_ATTACK << 24)), st)
+    parse_game_msg_decision(MSG_DAMAGE, bytes([0]) + struct.pack("<I", 1200), st)
+    evs = st.consume_public_events(limit=20)
+    assert any("展示/检索" in e and "灰流丽" in e for e in evs), evs
+    assert any("回收" in e and "增殖的G" in e for e in evs), evs
+    assert any("盖放1张魔陷" in e and "灰流丽" not in e for e in evs), evs
+    assert any("灰流丽" in e and "送墓" in e for e in evs), evs
+    assert any("T1 对方回合开始" in e for e in evs), evs
+    assert any("通召 青眼白龙" in e for e in evs), evs
+    assert any("我方受到1200点伤害" in e for e in evs), evs
+    assert st.consume_public_events() == []
+    return {"m20_tracking_ok": True, "events_verified": len(evs)}
+
+
+def _unit_test_m20_phase3a(harness_path: str, model_path: str) -> Dict[str, Any]:
+    """Phase 3A tests: summon counter, tactical alerts, TurnPlan/prefix-cache, smart escalation, !depth, deep 2-pass."""
+    dsh = _import_deepseek_harness()
+
+    # 1. Verify common.h summon message numbers and my_turn_summon_count accumulation/reset
+    assert MSG_SUMMONING == 60 and MSG_SPSUMMONING == 62 and MSG_FLIPSUMMONING == 64
+    st = FoWBoardState(0)
+    st.set_card_names({89631139: "青眼白龙", 14558127: "灰流丽", 98000107: "灵征龙"})
+    parse_game_msg_decision(MSG_START, bytes([0, 5]) + struct.pack("<iiHHHH", 8000, 3000, 40, 15, 40, 15), st)
+    assert st.my_turn_summon_count == 0
+    parse_game_msg_decision(MSG_NEW_TURN, bytes([0]), st)
+    parse_game_msg_decision(MSG_NEW_PHASE, struct.pack("<H", 0x04), st)
+    st.turn_player = 0
+    # Own summon, sp summon, flip summon -> 3
+    for mid in (MSG_SUMMONING, MSG_SPSUMMONING, MSG_FLIPSUMMONING):
+        parse_game_msg_decision(mid, struct.pack("<II", 89631139, 0 | (LOCATION_MZONE << 8) | (0 << 16) | (POS_FACEUP_ATTACK << 24)), st)
+    # Opponent summon must NOT increment my_turn_summon_count
+    parse_game_msg_decision(MSG_SPSUMMONING, struct.pack("<II", 89631139, 1 | (LOCATION_MZONE << 8) | (0 << 16) | (POS_FACEUP_ATTACK << 24)), st)
+    assert st.my_turn_summon_count == 3, st.my_turn_summon_count
+
+    # 2. Tactical alerts: anti-Nibiru, lethal radar, opp_chain_window eat-handtrap tag
+    st.set_card(0, LOCATION_MZONE, 0, POS_FACEUP_ATTACK, 89631139, attack=3000, defense=2500)
+    st.set_card(1, LOCATION_HAND, 0, POS_FACEDOWN_DEFENSE, 0)
+    dec_idle = {
+        "decision_type": "IdleCmd",
+        "player": 0,
+        "legal_actions": [
+            {
+                "action_id": 0,
+                "category": "activate",
+                "card_code": 98000107,
+                "location": LOCATION_HAND,
+                "sequence": 0,
+                "target_controller": 0,
+                "outcome_diff": {"opp_chain_window": True, "my_hand_delta": -1},
+            },
+            {
+                "action_id": 1,
+                "category": "summon",
+                "card_code": 89631139,
+                "location": LOCATION_HAND,
+                "sequence": 1,
+                "target_controller": 0,
+            },
+            {"action_id": 2, "category": "to_bp", "card_code": 0},
+        ],
+    }
+    store = dsh.CardTextStore()
+    sess = dsh.StatefulDuelSession()
+    sess.reset(deck_name="灵征龙测试", main_codes=[98000107, 89631139], extra_codes=[], deck_memo_text="【测试备忘】固定前缀", card_store=store)
+    frozen_sys = sess.build_system_prompt()
+    _, u1, _, _ = dsh.build_action_prompt_with_meta(st, dec_idle, store, system_prompt_override=frozen_sys)
+    assert "[战术预警] 本回合已召唤 3 次" in u1 and "尼比鲁" in u1, u1
+    assert "[斩杀雷达] 己方场攻总和 3000 >= 对手 LP 3000" in u1, u1
+    assert "[对手有连锁窗口/可能吃坑]" in u1, u1
+
+    # Turn change resets summon counter
+    parse_game_msg_decision(MSG_NEW_TURN, bytes([1]), st)
+    assert st.my_turn_summon_count == 0
+    # Turn 1 back to own main for TurnPlan & deep tests
+    parse_game_msg_decision(MSG_NEW_TURN, bytes([0]), st)
+    parse_game_msg_decision(MSG_NEW_PHASE, struct.pack("<H", 0x04), st)
+    st.turn_player = 0
+
+    # 3. TurnPlan anchoring, cross-turn clearing, truncation <= 140, and byte-identical static system prefix
+    long_plan = "展开目标：" + ("先出苍穹律防陨并保留墓地补点" * 10)
+    calls: List[Dict[str, Any]] = []
+
+    class _MockClient:
+        model = "deepseek-flash"
+        timeout_s = 25.0
+        is_configured = True
+
+        def __init__(self, mode: str = "normal") -> None:
+            self.mode = mode
+
+        def chat_messages_json(self, messages, max_tokens=1024, temperature=0.2, thinking_type="enabled", reasoning_effort="low", timeout_override=25.0):
+            calls.append({"messages": messages, "max_tokens": max_tokens, "effort": reasoning_effort, "timeout": timeout_override})
+            sys_c = str(messages[0]["content"]) if messages else ""
+            if "展开规划师" in sys_c:
+                if self.mode == "pass1_timeout":
+                    raise TimeoutError("mock pass1 timeout")
+                return {
+                    "routes": [
+                        {"name": "稳健防陨线", "starter": "灵征龙起手", "endboard": "苍穹律", "handtrap_plan": "被灰转墓地补点", "rollout_fix": "优先出康"},
+                        {"name": "贪心展开线", "starter": "通召白龙", "endboard": "双怪站场", "handtrap_plan": "怕尼比鲁", "rollout_fix": "慎用"},
+                    ],
+                    "recommended_index": 0,
+                    "summary": "稳健防陨线优于贪心线",
+                }, {"latency_ms": 12.0}
+            return {"action_index": 0, "reason": "按计划展开", "turn_plan": long_plan}, {"latency_ms": 18.0}
+
+        def chat_json(self, sys_p, user_p, **kw):
+            return self.chat_messages_json([{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}], **kw)
+
+    cli_ok = _MockClient(mode="normal")
+    adv1 = dsh.choose_action(st, dec_idle, store, cli_ok, think_level="smart", session=sess, depth_level="normal")
+    assert adv1.get("think_effective") == "high", adv1
+    assert len(sess.current_turn_plan["plan"]) == 140
+    assert calls[-1]["messages"][0]["content"] == frozen_sys
+    assert calls[-1]["max_tokens"] == 2048
+
+    # Next step in same turn must inject [本回合战术板] at top of dynamic user prompt, keeping system byte-identical
+    adv2 = dsh.choose_action(st, dec_idle, store, cli_ok, think_level="smart", session=sess, depth_level="normal")
+    last_user = calls[-1]["messages"][-1]["content"]
+    assert last_user.startswith("[本回合战术板] "), last_user[:80]
+    assert calls[-1]["messages"][0]["content"] == frozen_sys
+    # Advance turn -> TurnPlan cleared
+    st.turn_count += 1
+    assert sess.get_turn_plan_text(st.turn_count) == ""
+    assert sess.current_turn_plan is None
+
+    # 4. smart tier 4-category escalation check
+    assert dsh.resolve_think_profile("smart", dec_idle, board=st)["tag"] == "high"
+    dec_sel = {"decision_type": "SelectCard", "legal_actions": [{"action_id": 0, "category": "select"}, {"action_id": 1, "category": "select"}]}
+    assert dsh.resolve_think_profile("smart", dec_sel, board=st)["tag"] == "high"
+    dec_ch = {"decision_type": "SelectChain", "legal_actions": [{"action_id": 0, "category": "chain", "card_code": 14558127}, {"action_id": 1, "category": "cancel"}]}
+    st.current_chain = [{"code": 89631139, "controller": 1, "location": LOCATION_MZONE}]
+    assert dsh.resolve_think_profile("smart", dec_ch, board=st)["tag"] == "high"
+    st.current_chain = []
+    dec_btl = {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "to_m2"}]}
+    assert dsh.resolve_think_profile("smart", dec_btl, board=st)["tag"] == "high"  # lethal radar active
+    # Non-critical decision stays low (1024)
+    st.lp[1] = 8000
+    dec_low = {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "to_m2"}]}
+    prof_low = dsh.resolve_think_profile("smart", dec_low, board=st)
+    assert prof_low["tag"] == "low" and prof_low["max_tokens"] == 1024, prof_low
+
+    # 5. deep mode 2-pass proposer-critic (isolated Pass 1) + timeout graceful fallback
+    sess_deep = dsh.StatefulDuelSession()
+    sess_deep.reset(deck_name="灵征龙深验", main_codes=[98000107], extra_codes=[], deck_memo_text="【深度】", card_store=store)
+    deep_sys = sess_deep.build_system_prompt()
+    calls.clear()
+    adv_deep = dsh.choose_action(st, dec_idle, store, cli_ok, think_level="smart", session=sess_deep, depth_level="deep")
+    assert adv_deep.get("deep_2pass") is True and adv_deep.get("deep_pass1_ok") is True, adv_deep
+    assert len(calls) == 2, f"expected 2 LLM calls in deep 2-pass, got {len(calls)}"
+    assert "DEEP-2PASS 验线参考" in calls[1]["messages"][-1]["content"]
+    assert "稳健防陨线" in calls[1]["messages"][-1]["content"]
+    assert calls[1]["messages"][0]["content"] == deep_sys
+    # Pass 1 must NOT pollute session history (only 1 turn pair recorded)
+    assert sess_deep.turn_pair_count() == 1
+    assert "[DEEP-2PASS ok" in dsh.format_decision_log(st.turn_count, st.phase, adv_deep, dec_idle, store)
+
+    # Pass 1 timeout falls back cleanly to single-pass decision
+    calls.clear()
+    cli_to = _MockClient(mode="pass1_timeout")
+    adv_to = dsh.choose_action(st, dec_idle, store, cli_to, think_level="smart", session=sess_deep, depth_level="deep")
+    assert adv_to.get("deep_2pass") is True and adv_to.get("deep_pass1_ok") is False, adv_to
+    assert not adv_to.get("llm_fallback", False)
+    assert "[DEEP-2PASS fallback" in dsh.format_decision_log(st.turn_count, st.phase, adv_to, dec_idle, store)
+
+    # 6. !depth normal|deep room chat command switching
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+    depth_replies: List[str] = []
+
+    def _srv_depth() -> None:
+        conn, _ = srv.accept()
+        conn.settimeout(5.0)
+        try:
+            recv_frame(conn)
+            recv_frame(conn)
+            send_frame(conn, STOC_JOIN_GAME, b"\x00" * 16)
+            send_frame(conn, STOC_TYPE_CHANGE, bytes([0x00]))
+            recv_frame(conn)
+            recv_frame(conn)
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 1) + "!depth deep".encode("utf-16-le") + b"\x00\x00")
+            p, body = recv_frame(conn)
+            assert p == CTOS_CHAT
+            depth_replies.append(_decode_utf16_z(body))
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 1) + "!depth".encode("utf-16-le") + b"\x00\x00")
+            p2, body2 = recv_frame(conn)
+            assert p2 == CTOS_CHAT
+            depth_replies.append(_decode_utf16_z(body2))
+            # Self echo must be ignored
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 0) + "!depth normal".encode("utf-16-le") + b"\x00\x00")
+            time.sleep(0.2)
+        finally:
+            conn.close()
+            srv.close()
+
+    t = threading.Thread(target=_srv_depth, daemon=True)
+    t.start()
+    cmd_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+
+    def _stop_d() -> None:
+        time.sleep(0.8)
+        cmd_q.put({"cmd": "quit"})
+
+    threading.Thread(target=_stop_d, daemon=True).start()
+    st_chat = run_bridge_client(
+        host="127.0.0.1",
+        port=port,
+        name="DSH_DepthTest",
+        room_pass="",
+        deck_path="assets/decks/fire_king_p0.ydk",
+        mode="auto",
+        harness_path=harness_path,
+        model_path=model_path,
+        timeout_s=5.0,
+        control_queue=cmd_q,
+        backend="llm",
+        think_level="smart",
+        llm_depth="normal",
+    )
+    t.join(timeout=5.0)
+    assert st_chat["llm_depth"] == "deep", st_chat
+    assert any("deep" in r for r in depth_replies), depth_replies
+
+    return {
+        "phase3a_ok": True,
+        "summon_msgs": {"summoning": MSG_SUMMONING, "spsummoning": MSG_SPSUMMONING, "flipsummoning": MSG_FLIPSUMMONING},
+        "turn_plan_prefix_cache_ok": True,
+        "smart_4class_escalation_ok": True,
+        "deep_2pass_and_timeout_fallback_ok": True,
+        "depth_chat_ok": True,
+        "depth_replies": depth_replies,
+    }
+
+
 def run_self_test(harness_path: str, model_path: str) -> int:
     parser_rep = _unit_test_msg_parsers()
+    m20_rep = _unit_test_m20_tracking()
     battle_guard_rep = _unit_test_battle_guard()
     persona_rep = _unit_test_persona_and_delay(harness_path, model_path)
     with tempfile.TemporaryDirectory(prefix="ygo_tcp_selftest_") as td:
@@ -4412,9 +5883,13 @@ def run_self_test(harness_path: str, model_path: str) -> int:
             "copilot", harness_path, model_path, td_path, observer=True
         )
         hot_rep = _run_mock_hot_control_and_recording(harness_path, model_path, td_path)
+    think_chat_rep = _unit_test_dsh_think_chat(harness_path, model_path)
+    route_chat_rep = _unit_test_dsh_route_chat_and_hybrid(harness_path, model_path)
+    phase3a_rep = _unit_test_m20_phase3a(harness_path, model_path)
     report = {
         "self_test": "PASS",
         "parsers": parser_rep,
+        "m20_tracking": m20_rep,
         "battle_guard": battle_guard_rep,
         "persona": persona_rep,
         "auto": auto_rep,
@@ -4423,6 +5898,9 @@ def run_self_test(harness_path: str, model_path: str) -> int:
         "copilot_observer": obs_rep,
         "vererror_0x1362_lobby_and_retry": reconn_retry_rep,
         "hot_control_and_recording": hot_rep,
+        "dsh_think_chat": think_chat_rep,
+        "dsh_route_chat_and_hybrid": route_chat_rep,
+        "m20_phase3a": phase3a_rep,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
@@ -4443,9 +5921,10 @@ def main() -> int:
     parser.add_argument("--diy-packs", type=str, default="", help="M18: verified DIY pack names (comma-separated or 'all')")
     parser.add_argument("--diy-root", type=str, default="data/diy", help="M18: DIY workspace root directory")
     parser.add_argument("--version", type=parse_version_int, default=DEFAULT_CLIENT_VERSION)
-    parser.add_argument("--mode", choices=["auto", "copilot"], default="copilot")
+    parser.add_argument("--mode", choices=["auto", "copilot", "mcp_gated"], default="copilot")
     parser.add_argument("--advice-out", type=str, default="")
     parser.add_argument("--status-file", type=str, default="")
+    parser.add_argument("--decision-snapshot-file", type=str, default="", help="Optional atomic JSON decision snapshot file for mcp_gated / external agents")
     parser.add_argument("--top-k", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--observer", action="store_true", help="Send CTOS_HS_TOOBSERVER in copilot mode")
@@ -4486,7 +5965,7 @@ def main() -> int:
         "--shadow-max-ms",
         type=float,
         default=None,
-        help="Optional override for M15 shadow lookahead budget in ms (50.0~500.0)",
+        help="Optional override for M15 shadow lookahead budget in ms (50.0~2000.0)",
     )
     parser.add_argument(
         "--no-human-delay",
@@ -4506,6 +5985,83 @@ def main() -> int:
         dest="battle_guard",
         action="store_false",
         help="Disable inference-side BattleCmd anti-suicide guard",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=["nn", "llm"],
+        default="nn",
+        help="Decision backend: nn (default ONNX/MCTS) or llm (DeepSeek Harness)",
+    )
+    parser.add_argument("--llm-model", type=str, default="deepseek-flash", help="DeepSeek model name")
+    parser.add_argument(
+        "--think-level",
+        choices=["off", "low", "smart", "high", "max"],
+        default="smart",
+        help="DeepSeek V4.1-Flash thinking intensity (default: smart)",
+    )
+    parser.add_argument("--llm-base-url", type=str, default="https://api.deepseek.com/v1", help="DeepSeek API base URL")
+    parser.add_argument("--llm-timeout", type=float, default=25.0, help="DeepSeek API timeout seconds")
+    parser.add_argument("--deck-pool-dir", type=str, default="", help="Deck pool dirs separated by ';'")
+    parser.add_argument(
+        "--auto-redeck-after-duel",
+        action="store_true",
+        default=False,
+        help="Stay in room and auto swap deck after each duel ends",
+    )
+    parser.add_argument(
+        "--no-llm-fast-filter",
+        action="store_true",
+        default=False,
+        help="Disable DSH v2 low-value prompt fast filter (SelectPosition / pass_chain)",
+    )
+    parser.add_argument(
+        "--deck-memory",
+        type=str,
+        default="data/dsh_deck_memory.json",
+        help="Path to DSH v2 deck strategy memo JSON",
+    )
+    parser.add_argument(
+        "--stateless-llm",
+        action="store_true",
+        default=False,
+        help="Disable M20 StatefulDuelSession (revert to stateless single-turn LLM prompts)",
+    )
+    parser.add_argument(
+        "--post-duel-reflect",
+        action="store_true",
+        default=False,
+        help="Run 1 lightweight post-duel reflection appended to data/replays/dsh_reflections.jsonl",
+    )
+    parser.add_argument(
+        "--llm-shadow-lookahead",
+        dest="llm_shadow_lookahead",
+        action="store_true",
+        default=True,
+        help="Enable M20 1-ply ocgcore outcome_diff lookahead on macro IdleCmd/BattleCmd in LLM mode (default: on)",
+    )
+    parser.add_argument(
+        "--no-llm-shadow-lookahead",
+        dest="llm_shadow_lookahead",
+        action="store_false",
+        help="Disable M20 1-ply ocgcore outcome_diff lookahead in LLM mode",
+    )
+    parser.add_argument(
+        "--llm-route",
+        choices=["llm", "hybrid"],
+        default="llm",
+        help="Decision routing in LLM mode: llm (default, always DeepSeek) or hybrid (conservative M19 fast path)",
+    )
+    parser.add_argument(
+        "--llm-lookahead-ms",
+        type=float,
+        default=600.0,
+        help="Local harness search/shadow budget in ms for M20 combo rollout in LLM mode (default: 600.0)",
+    )
+    parser.add_argument(
+        "--llm-depth",
+        choices=["normal", "deep"],
+        default="normal",
+        help="LLM decision verification depth: normal (default) or deep (widened shadow + 2-pass main-phase forks)",
     )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -4547,6 +6103,22 @@ def main() -> int:
         no_human_delay=bool(args.no_human_delay),
         shadow_lookahead=args.shadow_lookahead,
         shadow_max_ms=args.shadow_max_ms,
+        backend=args.backend,
+        llm_model=args.llm_model,
+        llm_base_url=args.llm_base_url,
+        llm_timeout=args.llm_timeout,
+        deck_pool_dir=args.deck_pool_dir,
+        auto_redeck_after_duel=bool(args.auto_redeck_after_duel),
+        llm_fast_filter=not bool(args.no_llm_fast_filter),
+        deck_memory_path=args.deck_memory,
+        think_level=args.think_level,
+        stateless_llm=bool(args.stateless_llm),
+        post_duel_reflect=bool(args.post_duel_reflect),
+        llm_shadow_lookahead=bool(args.llm_shadow_lookahead),
+        llm_route=str(args.llm_route),
+        llm_lookahead_ms=float(args.llm_lookahead_ms),
+        llm_depth=str(args.llm_depth),
+        decision_snapshot_file=args.decision_snapshot_file,
     )
     print(json.dumps(st, ensure_ascii=False, indent=2))
     return 0

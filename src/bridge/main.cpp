@@ -18,6 +18,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -443,7 +444,7 @@ nlohmann::json EvaluateSingleAdviceJson(
     const bool req_shadow = req.value("shadow_lookahead", false);
     const bool want_shadow = shadow_lookahead_enabled || req_shadow;
     const uint32_t eff_shadow_k = std::clamp<uint32_t>(req.value("shadow_k", shadow_k), 1U, 16U);
-    const double eff_shadow_max_ms = std::clamp(req.value("shadow_max_ms", shadow_max_ms), 50.0, 500.0);
+    const double eff_shadow_max_ms = std::clamp(req.value("shadow_max_ms", shadow_max_ms), 50.0, 2000.0);
     const std::string eff_root_mode = req.value("root_search_mode", root_search_mode);
     const bool is_macro_window =
         (ctx.type == ygo_ai::DecisionType::IdleCmd || ctx.type == ygo_ai::DecisionType::BattleCmd);
@@ -453,6 +454,8 @@ nlohmann::json EvaluateSingleAdviceJson(
     uint32_t shadow_intersect_count = 0U;
     double shadow_ms = 0.0;
     std::string shadow_fallback_reason;
+    std::unordered_map<uint32_t, ygo_ai::ShadowOutcomeDiff> outcome_diffs_by_action_id;
+    std::unordered_map<uint32_t, ygo_ai::ShadowComboRollout> combo_rollouts_by_action_id;
 
     if (want_shadow) {
         if (!is_macro_window) {
@@ -537,6 +540,12 @@ nlohmann::json EvaluateSingleAdviceJson(
                         item.prior = sc.prior;
                         item.q_value = sc.q_value;
                         item.visits = sc.visits;
+                        if (sc.outcome_diff.has_outcome_diff) {
+                            outcome_diffs_by_action_id[act.action_id] = sc.outcome_diff;
+                        }
+                        if (sc.combo_rollout.has_combo_rollout) {
+                            combo_rollouts_by_action_id[act.action_id] = sc.combo_rollout;
+                        }
                         merged.push_back(std::move(item));
                     }
                     if (!merged.empty()) {
@@ -558,7 +567,7 @@ nlohmann::json EvaluateSingleAdviceJson(
 
     nlohmann::json cands = nlohmann::json::array();
     for (const auto& it : advice.top_candidates) {
-        cands.push_back({
+        nlohmann::json entry = {
             {"action_id", it.action_id},
             {"category", it.category},
             {"card_code", it.card_code},
@@ -569,7 +578,49 @@ nlohmann::json EvaluateSingleAdviceJson(
             {"prior", std::round(it.prior * 1000000.0) / 1000000.0},
             {"q_value", std::round(it.q_value * 1000000.0) / 1000000.0},
             {"visits", it.visits}
-        });
+        };
+        auto od_it = outcome_diffs_by_action_id.find(it.action_id);
+        if (od_it != outcome_diffs_by_action_id.end() && od_it->second.has_outcome_diff) {
+            const auto& od = od_it->second;
+            entry["outcome_diff"] = {
+                {"lp_delta_me", od.lp_delta_me},
+                {"lp_delta_opp", od.lp_delta_opp},
+                {"my_mzone_delta", od.my_mzone_delta},
+                {"opp_mzone_delta", od.opp_mzone_delta},
+                {"my_szone_delta", od.my_szone_delta},
+                {"opp_szone_delta", od.opp_szone_delta},
+                {"my_hand_delta", od.my_hand_delta},
+                {"my_grave_delta", od.my_grave_delta},
+                {"opp_grave_delta", od.opp_grave_delta},
+                {"my_mzone_added", od.my_mzone_added},
+                {"opp_mzone_removed", od.opp_mzone_removed},
+                {"next_decision_type", od.next_decision_type},
+                {"next_legal_count", od.next_legal_count},
+                {"opp_chain_window", od.opp_chain_window},
+                {"has_random_event", od.has_random_event},
+                {"duel_ended", od.duel_ended},
+                {"winner", od.winner}
+            };
+        }
+        auto cr_it = combo_rollouts_by_action_id.find(it.action_id);
+        if (cr_it != combo_rollouts_by_action_id.end() && cr_it->second.has_combo_rollout) {
+            const auto& cr = cr_it->second;
+            entry["combo_rollout"] = {
+                {"has_combo_rollout", true},
+                {"steps_taken", cr.steps_taken},
+                {"stop_reason", cr.stop_reason},
+                {"final_my_mzone", cr.final_my_mzone},
+                {"final_my_total_atk", cr.final_my_total_atk},
+                {"final_my_szone_count", cr.final_my_szone_count},
+                {"final_my_hand_count", cr.final_my_hand_count},
+                {"final_my_grave_count", cr.final_my_grave_count},
+                {"lp_delta_me", cr.lp_delta_me},
+                {"lp_delta_opp", cr.lp_delta_opp},
+                {"final_eval_win_prob", std::round(static_cast<double>(cr.final_eval_win_prob) * 1000000.0) / 1000000.0},
+                {"step_trace", cr.step_trace}
+            };
+        }
+        cands.push_back(std::move(entry));
     }
 
     const uint32_t rec_id =
@@ -1320,6 +1371,7 @@ int main(int argc, char* argv[]) {
     bool shadow_lookahead = false;
     uint32_t shadow_k = 3;
     double shadow_max_ms = 200.0;
+    bool shadow_max_ms_explicit = false;
     std::string analyze_yrp_json_path;
     uint32_t top_k = 3;
     double blunder_threshold = -0.15;
@@ -1435,7 +1487,8 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--shadow-k" && i + 1 < argc) {
             shadow_k = std::clamp<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 1U, 16U);
         } else if (arg == "--shadow-max-ms" && i + 1 < argc) {
-            shadow_max_ms = std::clamp(std::stod(argv[++i]), 50.0, 500.0);
+            shadow_max_ms = std::clamp(std::stod(argv[++i]), 50.0, 2000.0);
+            shadow_max_ms_explicit = true;
         } else if (arg == "--analyze-yrp-json" && i + 1 < argc) {
             analyze_yrp_json_path = argv[++i];
         } else if (arg == "--top-k" && i + 1 < argc) {
@@ -1577,7 +1630,10 @@ int main(int argc, char* argv[]) {
             hcfg.host_copilot_driver = host_copilot_driver;
             return ygo_ai::RunTcpHostMode(hcfg, ir_ok_cmd ? &ir_db_cmd : nullptr);
         }
-        if (!advise_json_path.empty()) {
+        if (shadow_lookahead && !shadow_max_ms_explicit && search_max_ms > shadow_max_ms) {
+        shadow_max_ms = std::clamp(search_max_ms, 50.0, 2000.0);
+    }
+    if (!advise_json_path.empty()) {
             return RunAdviseJsonMode(
                 advise_json_path,
                 eff_model,
@@ -1750,7 +1806,182 @@ int main(int argc, char* argv[]) {
         float res_score_p0 = 0.0f; // (p0_hand+p0_field - p1_hand-p1_field) + (lp0-lp1)/4000
         float policy_mask = 1.0f;
         std::vector<float> policy_target;
+        std::array<float, 32> priv_global{};
+        bool has_priv_global = true;
         nlohmann::json tensor_json;
+    };
+
+    auto extract_priv_global = [&](const ygo_ai::PrivilegedDuelState& pst, uint8_t p) -> std::array<float, 32> {
+        std::array<float, 32> pg{};
+        const uint8_t opp = static_cast<uint8_t>(1U - (p & 1U));
+        auto lookup_ir = [&](const ygo_ai::PrivilegedCardInfo& c) -> const ygo_ai::CardIR* {
+            if (!ir_loaded) return nullptr;
+            if (const auto* ir = ir_db.Find(c.code)) return ir;
+            if (c.alias != 0) return ir_db.Find(c.alias);
+            return nullptr;
+        };
+        auto match_code = [](const ygo_ai::PrivilegedCardInfo& c, uint32_t target) -> bool {
+            return c.code == target || c.alias == target;
+        };
+        auto is_other_ht = [&](const ygo_ai::PrivilegedCardInfo& c, const ygo_ai::CardIR* ir) -> bool {
+            if (match_code(c, 14558127U) || match_code(c, 23434538U) ||
+                match_code(c, 10045474U) || match_code(c, 27204311U) || match_code(c, 97268402U)) {
+                return false;
+            }
+            if (match_code(c, 73642296U) || match_code(c, 59438930U) || match_code(c, 94145021U)) {
+                return true;
+            }
+            return ir && ir->is_handtrap;
+        };
+        auto is_any_ht = [&](const ygo_ai::PrivilegedCardInfo& c, const ygo_ai::CardIR* ir) -> bool {
+            if (match_code(c, 14558127U) || match_code(c, 23434538U) ||
+                match_code(c, 10045474U) || match_code(c, 27204311U) || match_code(c, 97268402U) ||
+                match_code(c, 73642296U) || match_code(c, 59438930U) || match_code(c, 94145021U)) {
+                return true;
+            }
+            return ir && ir->is_handtrap;
+        };
+        auto has_destroy_tag = [](const ygo_ai::CardIR* ir) -> bool {
+            return ir && (ir->HasCategory("DESTROY") || ir->HasOpAction("DESTROY"));
+        };
+        auto has_negate_tag = [](const ygo_ai::CardIR* ir) -> bool {
+            return ir && (ir->HasCategory("NEGATE") || ir->HasCategory("DISABLE") ||
+                          ir->HasOpAction("NEGATE_ACTIVATION") || ir->HasOpAction("NEGATE_EFFECT"));
+        };
+        auto has_banish_tag = [](const ygo_ai::CardIR* ir) -> bool {
+            return ir && (ir->HasCategory("REMOVE") || ir->HasCategory("BANISH") || ir->HasOpAction("REMOVE"));
+        };
+
+        // 1. Opponent true hand composition (12 dims: [0..11])
+        int opp_h_mon = 0, opp_h_spl = 0, opp_h_trp = 0;
+        int opp_h_ash = 0, opp_h_maxxc = 0, opp_h_imperm = 0, opp_h_nib = 0, opp_h_veiler = 0, opp_h_other_ht = 0;
+        int32_t opp_h_max_atk = 0;
+        bool opp_h_high_lv = false;
+        bool opp_h_can_ss = false;
+        float opp_hidden_val = 0.0f;
+
+        for (const auto& c : pst.hand[opp]) {
+            const auto* ir = lookup_ir(c);
+            if (c.is_monster) ++opp_h_mon;
+            if (c.is_spell) ++opp_h_spl;
+            if (c.is_trap) ++opp_h_trp;
+            const bool any_ht = is_any_ht(c, ir);
+            if (match_code(c, 14558127U)) ++opp_h_ash;
+            else if (match_code(c, 23434538U)) ++opp_h_maxxc;
+            else if (match_code(c, 10045474U)) ++opp_h_imperm;
+            else if (match_code(c, 27204311U)) ++opp_h_nib;
+            else if (match_code(c, 97268402U)) ++opp_h_veiler;
+            else if (is_other_ht(c, ir)) ++opp_h_other_ht;
+
+            bool c_can_ss = false;
+            if (c.is_monster) {
+                if (c.atk > opp_h_max_atk) opp_h_max_atk = c.atk;
+                const uint32_t lv = (c.level & 0xFFU);
+                if (lv >= 5U) opp_h_high_lv = true;
+                if (ir && (ir->HasCategory("SPECIAL_SUMMON") || ir->HasOpAction("SPECIAL_SUMMON"))) {
+                    c_can_ss = true;
+                    opp_h_can_ss = true;
+                }
+            }
+            if (any_ht) {
+                opp_hidden_val += 1.5f;
+            } else if (c.is_monster && (c_can_ss || (c.level & 0xFFU) >= 5U)) {
+                opp_hidden_val += 1.0f;
+            } else if (c.is_monster) {
+                opp_hidden_val += 0.7f;
+            } else {
+                opp_hidden_val += 0.8f;
+            }
+        }
+        const int opp_h_ht_total = opp_h_ash + opp_h_maxxc + opp_h_imperm + opp_h_nib + opp_h_veiler + opp_h_other_ht;
+        pg[0] = std::clamp(static_cast<float>(opp_h_mon) / 6.0f, 0.0f, 3.0f);
+        pg[1] = std::clamp(static_cast<float>(opp_h_spl) / 6.0f, 0.0f, 3.0f);
+        pg[2] = std::clamp(static_cast<float>(opp_h_trp) / 6.0f, 0.0f, 3.0f);
+        pg[3] = std::clamp(static_cast<float>(opp_h_ash) / 3.0f, 0.0f, 2.0f);
+        pg[4] = std::clamp(static_cast<float>(opp_h_maxxc) / 3.0f, 0.0f, 2.0f);
+        pg[5] = std::clamp(static_cast<float>(opp_h_imperm) / 3.0f, 0.0f, 2.0f);
+        pg[6] = std::clamp(static_cast<float>(opp_h_nib) / 3.0f, 0.0f, 2.0f);
+        pg[7] = std::clamp(static_cast<float>(opp_h_veiler) / 3.0f, 0.0f, 2.0f);
+        pg[8] = std::clamp(static_cast<float>(opp_h_other_ht) / 3.0f, 0.0f, 3.0f);
+        pg[9] = std::clamp(static_cast<float>(opp_h_ht_total) / 4.0f, 0.0f, 2.0f);
+        pg[10] = std::clamp(static_cast<float>(std::max<int32_t>(0, opp_h_max_atk)) / 4000.0f, 0.0f, 3.0f);
+        pg[11] = (opp_h_high_lv ? 0.5f : 0.0f) + (opp_h_can_ss ? 0.5f : 0.0f);
+
+        // 2. Opponent true facedown & backrow composition (8 dims: [12..19])
+        int opp_fd_mon = 0, opp_fd_qp = 0, opp_fd_ntrap = 0, opp_fd_ctrap = 0, opp_fd_cont = 0;
+        int opp_fd_dest = 0, opp_fd_neg = 0, opp_fd_ban = 0;
+        for (const auto& c : pst.mzone[opp]) {
+            if (!c.is_facedown) continue;
+            ++opp_fd_mon;
+            opp_hidden_val += 0.6f;
+            const auto* ir = lookup_ir(c);
+            if (has_destroy_tag(ir)) { ++opp_fd_dest; opp_hidden_val += 0.3f; }
+            if (has_negate_tag(ir)) { ++opp_fd_neg; opp_hidden_val += 0.4f; }
+            if (has_banish_tag(ir)) { ++opp_fd_ban; opp_hidden_val += 0.3f; }
+        }
+        for (const auto& c : pst.szone[opp]) {
+            if (!c.is_facedown) continue;
+            const bool is_qp = (c.is_spell && c.is_quickplay);
+            const bool is_ct = (c.is_trap && c.is_counter);
+            const bool is_cont = ((c.is_spell || c.is_trap) && c.is_continuous);
+            const bool is_nt = (c.is_trap && !c.is_continuous && !c.is_counter);
+            if (is_qp) ++opp_fd_qp;
+            if (is_nt) ++opp_fd_ntrap;
+            if (is_ct) ++opp_fd_ctrap;
+            if (is_cont) ++opp_fd_cont;
+            opp_hidden_val += (is_ct || is_qp || is_nt) ? 1.2f : 0.8f;
+            const auto* ir = lookup_ir(c);
+            if (has_destroy_tag(ir)) { ++opp_fd_dest; opp_hidden_val += 0.4f; }
+            if (has_negate_tag(ir)) { ++opp_fd_neg; opp_hidden_val += 0.5f; }
+            if (has_banish_tag(ir)) { ++opp_fd_ban; opp_hidden_val += 0.4f; }
+        }
+        pg[12] = std::clamp(static_cast<float>(opp_fd_mon) / 5.0f, 0.0f, 2.0f);
+        pg[13] = std::clamp(static_cast<float>(opp_fd_qp) / 5.0f, 0.0f, 2.0f);
+        pg[14] = std::clamp(static_cast<float>(opp_fd_ntrap) / 5.0f, 0.0f, 2.0f);
+        pg[15] = std::clamp(static_cast<float>(opp_fd_ctrap) / 5.0f, 0.0f, 2.0f);
+        pg[16] = std::clamp(static_cast<float>(opp_fd_cont) / 5.0f, 0.0f, 2.0f);
+        pg[17] = std::clamp(static_cast<float>(opp_fd_dest) / 5.0f, 0.0f, 2.0f);
+        pg[18] = std::clamp(static_cast<float>(opp_fd_neg) / 5.0f, 0.0f, 2.0f);
+        pg[19] = std::clamp(static_cast<float>(opp_fd_ban) / 5.0f, 0.0f, 2.0f);
+
+        // 3. Both main deck & extra deck remaining composition (8 dims: [20..27])
+        auto deck_ratios = [&](const std::vector<ygo_ai::PrivilegedCardInfo>& deck, float& mon_r, float& st_r, float& ht_r) {
+            if (deck.empty()) {
+                mon_r = st_r = ht_r = 0.0f;
+                return;
+            }
+            int mon = 0, st = 0, ht = 0;
+            for (const auto& c : deck) {
+                const auto* ir = lookup_ir(c);
+                if (c.is_monster) ++mon;
+                if (c.is_spell || c.is_trap) ++st;
+                if (is_any_ht(c, ir)) ++ht;
+            }
+            const float inv = 1.0f / static_cast<float>(deck.size());
+            mon_r = std::clamp(static_cast<float>(mon) * inv, 0.0f, 1.0f);
+            st_r = std::clamp(static_cast<float>(st) * inv, 0.0f, 1.0f);
+            ht_r = std::clamp(static_cast<float>(ht) * inv, 0.0f, 1.0f);
+        };
+        deck_ratios(pst.main_deck[p], pg[20], pg[21], pg[22]);
+        deck_ratios(pst.main_deck[opp], pg[23], pg[24], pg[25]);
+        pg[26] = std::clamp(static_cast<float>(pst.extra_deck[p].size()) / 15.0f, 0.0f, 1.5f);
+        pg[27] = std::clamp(static_cast<float>(pst.extra_deck[opp].size()) / 15.0f, 0.0f, 1.5f);
+
+        // 4. True resource differentials (4 dims: [28..31])
+        const int32_t my_res_cnt = static_cast<int32_t>(pst.hand[p].size() + pst.mzone[p].size() + pst.szone[p].size());
+        const int32_t opp_res_cnt = static_cast<int32_t>(pst.hand[opp].size() + pst.mzone[opp].size() + pst.szone[opp].size());
+        pg[28] = std::clamp(opp_hidden_val / 8.0f, 0.0f, 3.0f);
+        pg[29] = std::clamp(static_cast<float>(my_res_cnt - opp_res_cnt) / 10.0f, -3.0f, 3.0f);
+        pg[30] = std::clamp(static_cast<float>(pst.lp[p] - pst.lp[opp]) / 8000.0f, -3.0f, 3.0f);
+        const float turn_sign = (pst.turn_player == p) ? 0.5f : -0.5f;
+        const float order_bonus = (pst.turn_count <= 1U) ? 0.25f : ((pst.turn_count == 2U) ? -0.10f : 0.0f);
+        const float phase_bonus = pst.is_main_phase ? 0.25f : (pst.is_battle_phase ? -0.25f : 0.0f);
+        pg[31] = std::clamp(turn_sign + order_bonus + phase_bonus, -1.0f, 1.0f);
+
+        for (float& v : pg) {
+            if (!std::isfinite(v)) v = 0.0f;
+        }
+        return pg;
     };
 
     const ygo_ai::DeckData base_deck_a = (match_format == "bo3" && enable_side) ? ygo_ai::LoadYdkDeck(deck0) : ygo_ai::DeckData{};
@@ -1795,7 +2026,7 @@ int main(int argc, char* argv[]) {
         ygo_ai::IDecisionAgent* seat_agents[2] = {nullptr, nullptr};
         if (dataset_ofs.is_open()) {
             match_samples.reserve(160);
-            cfg.on_decision = [&](const ygo_ai::DecisionContext& ctx, uint32_t chosen_idx) {
+            cfg.on_decision_priv = [&](const ygo_ai::DecisionContext& ctx, uint32_t chosen_idx, intptr_t pduel) {
                 if (ctx.legal_actions.empty()) {
                     return;
                 }
@@ -1826,6 +2057,10 @@ int main(int argc, char* argv[]) {
                 }
                 ps.res_score_p0 = static_cast<float>(c_p0 - c_p1) +
                                   static_cast<float>(ctx.state.lp[0] - ctx.state.lp[1]) / 4000.0f;
+                // M19.2: TRAINING-ONLY privileged global vector (never touches ctx.state or TensorEncoder).
+                const ygo_ai::PrivilegedDuelState priv_st = ygo_ai::ExportPrivilegedState(pduel);
+                ps.priv_global = extract_priv_global(priv_st, ps.player);
+                ps.has_priv_global = true;
                 ps.tensor_json = tensor_encoder.Encode(ctx, ctx.belief).ToJson();
                 match_samples.push_back(std::move(ps));
             };
@@ -1947,8 +2182,18 @@ int main(int argc, char* argv[]) {
                     {"global", s.tensor_json["global"]},
                     {"entities", s.tensor_json["entities"]},
                     {"actions", s.tensor_json["actions"]},
-                    {"history", s.tensor_json["history"]}
+                    {"history", s.tensor_json["history"]},
+                    {"entity_card_ids", s.tensor_json["entity_card_ids"]},
+                    {"action_card_ids", s.tensor_json["action_card_ids"]}
                 };
+                if (s.has_priv_global) {
+                    nlohmann::json pg_json = nlohmann::json::array();
+                    for (float v : s.priv_global) {
+                        const double d = std::isfinite(v) ? static_cast<double>(v) : 0.0;
+                        pg_json.push_back(std::round(d * 10000.0) / 10000.0);
+                    }
+                    row["priv_global"] = std::move(pg_json);
+                }
                 dataset_ofs << row.dump() << "\n";
             }
             ++dataset_matches_written;

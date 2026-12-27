@@ -1,6 +1,7 @@
 #include "bridge/duel_runner.h"
 #include "belief/belief_engine.h"
 #include "bridge/random_agent.h"
+#include "decision/ir_heuristic_agent.h"
 #include "decision/onnx_pv_agent.h"
 #include "decision/pv_evaluator.h"
 #include "encoder/tensor_encoder.h"
@@ -27,6 +28,7 @@
 #include <set>
 #include <stack>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -142,12 +144,16 @@ uint32_t MessageHandlerCallback(intptr_t pduel, uint32_t msg_type) {
 
 bool LoadSingleCdbReadonly(const std::string& path, std::unordered_map<uint32_t, card_data>& out_cards) {
     sqlite3* db = nullptr;
-    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    const int open_rc = sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
+    if (open_rc != SQLITE_OK) {
+        std::cerr << "[ocgcore error] sqlite3_open_v2 failed for '" << path << "' rc=" << open_rc
+                  << (db ? (std::string(" msg=") + sqlite3_errmsg(db)) : "") << "\n";
         if (db) {
             sqlite3_close(db);
         }
         return false;
     }
+    sqlite3_busy_timeout(db, 3000);
     const char* sql = "SELECT id, ot, alias, setcode, type, atk, def, level, race, attribute FROM datas;";
     sqlite3_stmt* stmt = nullptr;
     bool ok = false;
@@ -610,7 +616,18 @@ intptr_t CreateAndStartDuel(
     std::vector<uint32_t>* out_main1 = nullptr,
     std::vector<uint32_t>* out_extra0 = nullptr,
     std::vector<uint32_t>* out_extra1 = nullptr) {
-    if (!EnsureEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir, cfg.overlay_cdbs, cfg.extra_script_dirs)) {
+    bool env_ok = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (EnsureEnvLoaded(cfg.cdb_path, cfg.script_dir, cfg.extra_script_dir, cfg.overlay_cdbs, cfg.extra_script_dirs)) {
+            env_ok = true;
+            break;
+        }
+        if (attempt + 1 < 3) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+    if (!env_ok) {
+        std::cerr << "[CreateAndStartDuel error] EnsureEnvLoaded failed for cdb='" << cfg.cdb_path << "'\n";
         return 0;
     }
     set_card_reader(CardReaderCallback);
@@ -620,6 +637,9 @@ intptr_t CreateAndStartDuel(
     const DeckData& d0 = cfg.use_deck0_override ? cfg.deck0_override : LoadYdkCached(cfg.deck0_path);
     const DeckData& d1 = cfg.use_deck1_override ? cfg.deck1_override : LoadYdkCached(cfg.deck1_path);
     if (d0.main.empty() || d1.main.empty()) {
+        std::cerr << "[CreateAndStartDuel error] empty main deck: deck0='" << cfg.deck0_path
+                  << "'(" << d0.main.size() << ") deck1='" << cfg.deck1_path
+                  << "'(" << d1.main.size() << ")\n";
         return 0;
     }
 
@@ -635,6 +655,7 @@ intptr_t CreateAndStartDuel(
     }
     intptr_t pd = create_duel_v2(seed_seq);
     if (pd == 0) {
+        std::cerr << "[CreateAndStartDuel error] create_duel_v2 returned 0 for seed=" << cfg.seed << "\n";
         return 0;
     }
     set_player_info(pd, 0, cfg.start_lp, cfg.start_hand, cfg.draw_count);
@@ -671,6 +692,25 @@ intptr_t CreateAndStartDuel(
     return pd;
 }
 
+struct ComboRolloutController {
+    uint8_t me = 0;
+    int max_steps = 20;
+    double branch_max_ms = 180.0;
+    std::chrono::steady_clock::time_point start_time{};
+    int steps_taken = 0;
+    bool stopped = false;
+    std::string stop_reason;
+    std::vector<std::string> step_trace;
+    DecisionContext final_ctx;
+    bool has_final_ctx = false;
+    std::vector<PublicHistoryEvent> final_history;
+};
+
+class ComboNoopOppAgent final : public IDecisionAgent {
+public:
+    uint32_t ChooseActionIndex(const DecisionContext&) override { return 0; }
+};
+
 DuelResult DriveDuelLoop(
     intptr_t pduel,
     const DuelConfig& cfg,
@@ -687,7 +727,8 @@ DuelResult DriveDuelLoop(
     uint32_t stop_after_post_prefix_steps = 0,
     uint32_t quiescent_extra_steps = 0,
     uint32_t forced_opp_handtrap_code = 0,
-    const ReplayDecisionCallback* replay_cb = nullptr) {
+    const ReplayDecisionCallback* replay_cb = nullptr,
+    ComboRolloutController* combo_ctrl = nullptr) {
     DuelResult result;
     const uint32_t err_before = g_env.script_errors;
 
@@ -874,6 +915,20 @@ DuelResult DriveDuelLoop(
                     }
                 }
 
+                auto snapshot_combo_stop = [&](const char* reason) {
+                    combo_ctrl->stopped = true;
+                    combo_ctrl->stop_reason = reason;
+                    DecisionContext snap_ctx = ctx;
+                    snap_ctx.player = combo_ctrl->me;
+                    snap_ctx.state = ExportFullState(pduel, combo_ctrl->me);
+                    snap_ctx.belief = nullptr;
+                    snap_ctx.public_history = nullptr;
+                    combo_ctrl->final_history = public_history;
+                    combo_ctrl->final_ctx = std::move(snap_ctx);
+                    combo_ctrl->has_final_ctx = true;
+                    ended = true;
+                };
+
                 uint32_t idx = 0;
                 if (!ctx.legal_actions.empty()) {
                     if (forced_pending) {
@@ -881,6 +936,85 @@ DuelResult DriveDuelLoop(
                             forced_first_action_index,
                             static_cast<uint32_t>(ctx.legal_actions.size() - 1));
                         forced_pending = false;
+                    } else if (combo_ctrl && !combo_ctrl->stopped) {
+                        const double dt_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - combo_ctrl->start_time).count();
+                        if (dt_ms >= combo_ctrl->branch_max_ms) {
+                            snapshot_combo_stop("time_budget");
+                            return;
+                        }
+                        if ((ctx.player & 1U) != (combo_ctrl->me & 1U)) {
+                            bool auto_passed = false;
+                            if (ctx.type == DecisionType::SelectChain && ctx.cancelable) {
+                                for (uint32_t oi = 0; oi < static_cast<uint32_t>(ctx.legal_actions.size()); ++oi) {
+                                    const auto& oa = ctx.legal_actions[oi];
+                                    if (oa.category == "cancel" || (!oa.is_bytes_response && oa.raw_responsei == -1)) {
+                                        idx = oi;
+                                        auto_passed = true;
+                                        break;
+                                    }
+                                }
+                            } else if (ctx.type == DecisionType::SelectEffectYN || ctx.type == DecisionType::SelectYesNo) {
+                                for (uint32_t oi = 0; oi < static_cast<uint32_t>(ctx.legal_actions.size()); ++oi) {
+                                    const auto& oa = ctx.legal_actions[oi];
+                                    if (!oa.is_bytes_response && oa.raw_responsei == 0) {
+                                        idx = oi;
+                                        auto_passed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!auto_passed) {
+                                snapshot_combo_stop("opp_forced_choice");
+                                return;
+                            }
+                        } else {
+                            if (ctx.type == DecisionType::IdleCmd) {
+                                bool has_proactive = false;
+                                for (const auto& ma : ctx.legal_actions) {
+                                    if (ma.category != "to_bp" && ma.category != "to_ep") {
+                                        has_proactive = true;
+                                        break;
+                                    }
+                                }
+                                if (!has_proactive) {
+                                    snapshot_combo_stop("no_proactive_action");
+                                    return;
+                                }
+                            }
+                            if (combo_ctrl->steps_taken >= combo_ctrl->max_steps) {
+                                snapshot_combo_stop("max_steps");
+                                return;
+                            }
+                            IDecisionAgent& agent = (ctx.player == 0) ? p0 : p1;
+                            idx = agent.ChooseActionIndex(ctx);
+                            if (idx >= ctx.legal_actions.size()) {
+                                idx = 0;
+                            }
+                            const auto& chosen_act = ctx.legal_actions[idx];
+                            if (chosen_act.category == "to_bp") {
+                                snapshot_combo_stop("to_bp");
+                                return;
+                            }
+                            if (chosen_act.category == "to_ep") {
+                                snapshot_combo_stop("to_ep");
+                                return;
+                            }
+                            ++combo_ctrl->steps_taken;
+                            if (combo_ctrl->step_trace.size() < 8U &&
+                                chosen_act.category != "place" &&
+                                chosen_act.category != "position" &&
+                                chosen_act.category != "cancel" &&
+                                chosen_act.category != "no") {
+                                const uint32_t clean_code = chosen_act.card_code & 0x7FFFFFFFU;
+                                if (clean_code > 0) {
+                                    combo_ctrl->step_trace.push_back(
+                                        chosen_act.category + ":" + std::to_string(clean_code));
+                                } else {
+                                    combo_ctrl->step_trace.push_back(chosen_act.category);
+                                }
+                            }
+                        }
                     } else {
                         IDecisionAgent& agent = (ctx.player == 0) ? p0 : p1;
                         if (cfg.record_actions) {
@@ -890,8 +1024,12 @@ DuelResult DriveDuelLoop(
                         if (idx >= ctx.legal_actions.size()) {
                             idx = 0;
                         }
-                        if (!cfg.fast_rollout_mode && cfg.on_decision) {
-                            cfg.on_decision(ctx, idx);
+                        if (!cfg.fast_rollout_mode) {
+                            if (cfg.on_decision_priv) {
+                                cfg.on_decision_priv(ctx, idx, pduel);
+                            } else if (cfg.on_decision) {
+                                cfg.on_decision(ctx, idx);
+                            }
                         }
                     }
 
@@ -3371,6 +3509,731 @@ std::vector<MatchedActionPair> MatchShadowToAuthActions(
     return pairs;
 }
 
+int CountZoneCards(const FullDuelState& st, uint8_t player, uint8_t loc) {
+    int count = 0;
+    for (const auto& c : st.field_cards) {
+        if ((c.controller & 1U) == (player & 1U) && c.location == loc) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::vector<uint32_t> CollectPublicFaceupMzoneCodes(const FullDuelState& st, uint8_t player) {
+    std::vector<uint32_t> codes;
+    for (const auto& c : st.field_cards) {
+        if ((c.controller & 1U) != (player & 1U) || c.location != LOCATION_MZONE) {
+            continue;
+        }
+        if (c.is_masked || (c.position & POS_FACEDOWN) != 0) {
+            continue;
+        }
+        const uint32_t clean = c.code & 0x7FFFFFFFU;
+        if (clean != 0) {
+            codes.push_back(clean);
+        }
+    }
+    std::sort(codes.begin(), codes.end());
+    return codes;
+}
+
+std::vector<uint32_t> ComputeMultisetAdded(
+    const std::vector<uint32_t>& target,
+    const std::vector<uint32_t>& base) {
+    std::vector<uint32_t> added;
+    size_t i = 0;
+    size_t j = 0;
+    while (i < target.size() && j < base.size()) {
+        if (target[i] == base[j]) {
+            ++i;
+            ++j;
+        } else if (target[i] < base[j]) {
+            added.push_back(target[i++]);
+        } else {
+            ++j;
+        }
+    }
+    while (i < target.size()) {
+        added.push_back(target[i++]);
+    }
+    return added;
+}
+
+ShadowOutcomeDiff MeasureOnePlyOutcomeDiff(
+    const ShadowSnapshotSpec& spec,
+    uint32_t det_seed,
+    uint32_t shadow_idx,
+    const CardIRDatabase* ir_db) {
+    ShadowOutcomeDiff diff;
+    const uint32_t err_before = g_env.script_errors;
+    std::string err;
+    intptr_t pd_diff = BuildShadowDuelWorld(spec, det_seed, &err);
+    if (pd_diff == 0) {
+        return diff;
+    }
+
+    auto cleanup = [&]() {
+        if (pd_diff != 0) {
+            end_duel(pd_diff);
+            pd_diff = 0;
+        }
+    };
+
+    DecisionContext root_ctx;
+    if (!AdvanceShadowToPrompt(pd_diff, spec.decision_type, spec.player, root_ctx, &err) ||
+        shadow_idx >= root_ctx.legal_actions.size()) {
+        cleanup();
+        return diff;
+    }
+
+    const uint8_t me = static_cast<uint8_t>(spec.player & 1U);
+    const uint8_t opp = static_cast<uint8_t>(1U - me);
+    const FullDuelState before = ExportFullState(pd_diff, me);
+    const std::vector<uint32_t> before_my_mzone = CollectPublicFaceupMzoneCodes(before, me);
+    const std::vector<uint32_t> before_opp_mzone = CollectPublicFaceupMzoneCodes(before, opp);
+
+    const LegalAction& root_act = root_ctx.legal_actions[shadow_idx];
+    if (root_act.is_bytes_response) {
+        uint8_t resp_buf[512]{};
+        const size_t nb = std::min(root_act.raw_responseb.size(), sizeof(resp_buf));
+        if (nb > 0) std::memcpy(resp_buf, root_act.raw_responseb.data(), nb);
+        set_responseb(pd_diff, resp_buf);
+    } else {
+        set_responsei(pd_diff, root_act.raw_responsei);
+    }
+
+    std::vector<uint8_t> msg_buf(0x20000);
+    bool stopped = false;
+    bool aborted = false;
+    bool responded = false;
+    bool attack_target_picked = false;
+    uint8_t last_select_hint_player = 0xFF;
+    uint32_t last_select_hint_desc = 0;
+    constexpr int kMaxAutoSteps = 48;
+    int auto_steps = 0;
+
+    auto set_next_prompt = [&](const char* type_name, uint8_t next_player, int legal_count,
+                               bool opp_forced_choice = false) {
+        if ((next_player & 1U) != me) {
+            diff.opp_chain_window = true;
+            diff.next_decision_type = opp_forced_choice ? "OppForcedChoice" : "OppChain";
+            diff.next_legal_count = 0;
+        } else {
+            // Preserve diff.opp_chain_window if we already auto-passed an opponent optional window.
+            diff.next_decision_type = type_name;
+            diff.next_legal_count = std::max(0, legal_count);
+        }
+        stopped = true;
+    };
+
+    for (int iter = 0; iter < 128 && !stopped && !aborted; ++iter) {
+        responded = false;
+        const uint32_t res = process(pd_diff);
+        if (g_env.script_errors > err_before) {
+            aborted = true;
+            break;
+        }
+        const int32_t len = static_cast<int32_t>(res & PROCESSOR_BUFFER_LEN);
+        if (len <= 0) {
+            if (res & PROCESSOR_END) {
+                diff.duel_ended = true;
+                diff.next_decision_type = "DuelEnd";
+                diff.next_legal_count = 0;
+                stopped = true;
+            }
+            continue;
+        }
+        const int32_t got = get_message(pd_diff, msg_buf.data());
+        BufReader r(msg_buf.data(), got);
+        while (r.Remaining() > 0 && !stopped && !aborted && !responded) {
+            const uint8_t msg = r.ReadU8();
+            switch (msg) {
+            case MSG_RETRY:
+                aborted = true;
+                break;
+            case MSG_WIN: {
+                const uint8_t w = r.ReadU8();
+                r.ReadU8();
+                diff.duel_ended = true;
+                diff.winner = (w == 0 || w == 1) ? static_cast<int>(w) : -1;
+                diff.next_decision_type = "DuelEnd";
+                diff.next_legal_count = 0;
+                stopped = true;
+                break;
+            }
+            case MSG_HINT: {
+                const uint8_t htype = r.ReadU8();
+                const uint8_t hplayer = r.ReadU8();
+                const uint32_t hdesc = r.ReadU32();
+                if (htype == HINT_SELECTMSG) {
+                    last_select_hint_player = hplayer;
+                    last_select_hint_desc = hdesc;
+                }
+                break;
+            }
+            case MSG_PLAYER_HINT:
+                r.Skip(6);
+                break;
+            case MSG_CARD_HINT:
+                r.Skip(9);
+                break;
+            case MSG_NEW_TURN:
+                r.Skip(1);
+                break;
+            case MSG_NEW_PHASE:
+                r.Skip(2);
+                break;
+            case MSG_DRAW: {
+                diff.has_random_event = true;
+                r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(4 * cnt);
+                break;
+            }
+            case MSG_SHUFFLE_DECK:
+                diff.has_random_event = true;
+                r.Skip(1);
+                break;
+            case MSG_SWAP_GRAVE_DECK:
+                r.Skip(1);
+                break;
+            case MSG_REVERSE_DECK:
+                break;
+            case MSG_DECK_TOP:
+                r.Skip(6);
+                break;
+            case MSG_SHUFFLE_HAND:
+            case MSG_SHUFFLE_EXTRA: {
+                diff.has_random_event = true;
+                r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(4 * cnt);
+                break;
+            }
+            case MSG_SHUFFLE_SET_CARD: {
+                diff.has_random_event = true;
+                r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(8 * cnt);
+                break;
+            }
+            case MSG_RANDOM_SELECTED: {
+                diff.has_random_event = true;
+                r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(4 * cnt);
+                break;
+            }
+            case MSG_TOSS_COIN:
+            case MSG_TOSS_DICE: {
+                diff.has_random_event = true;
+                r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(cnt);
+                break;
+            }
+            case MSG_MISSED_EFFECT:
+            case MSG_EQUIP:
+            case MSG_CARD_TARGET:
+            case MSG_CANCEL_TARGET:
+            case MSG_ATTACK:
+            case MSG_SUMMONING:
+            case MSG_SPSUMMONING:
+            case MSG_FLIPSUMMONING:
+            case MSG_SET:
+                r.Skip(8);
+                break;
+            case MSG_MATCH_KILL:
+            case MSG_FIELD_DISABLED:
+                r.Skip(4);
+                break;
+            case MSG_MOVE:
+            case MSG_SWAP:
+            case MSG_CHAINING:
+                r.Skip(16);
+                break;
+            case MSG_POS_CHANGE:
+                r.Skip(9);
+                break;
+            case MSG_SUMMONED:
+            case MSG_SPSUMMONED:
+            case MSG_FLIPSUMMONED:
+            case MSG_CHAIN_END:
+            case MSG_ATTACK_DISABLED:
+            case MSG_DAMAGE_STEP_START:
+            case MSG_DAMAGE_STEP_END:
+                break;
+            case MSG_CHAINED:
+            case MSG_CHAIN_SOLVING:
+            case MSG_CHAIN_SOLVED:
+            case MSG_CHAIN_NEGATED:
+            case MSG_CHAIN_DISABLED:
+            case MSG_HAND_RES:
+                r.Skip(1);
+                break;
+            case MSG_DAMAGE:
+            case MSG_RECOVER:
+            case MSG_LPUPDATE:
+            case MSG_PAY_LPCOST:
+                r.Skip(5);
+                break;
+            case MSG_BATTLE:
+                r.Skip(26);
+                break;
+            case MSG_CONFIRM_DECKTOP:
+            case MSG_CONFIRM_EXTRATOP: {
+                r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(7 * cnt);
+                break;
+            }
+            case MSG_CONFIRM_CARDS: {
+                r.ReadU8();
+                r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(7 * cnt);
+                break;
+            }
+            case MSG_ADD_COUNTER:
+            case MSG_REMOVE_COUNTER:
+                r.Skip(7);
+                break;
+            case MSG_BECOME_TARGET: {
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(4 * cnt);
+                break;
+            }
+            case MSG_SELECT_IDLECMD: {
+                const uint8_t np = r.ReadU8();
+                int cnt = 0;
+                for (int list_i = 0; list_i < 6; ++list_i) {
+                    const uint8_t n = r.ReadU8();
+                    cnt += static_cast<int>(n);
+                    r.Skip(static_cast<size_t>(n) * (list_i == 5 ? 11U : 7U));
+                }
+                const uint8_t to_bp = r.ReadU8();
+                const uint8_t to_ep = r.ReadU8();
+                r.ReadU8();
+                cnt += (to_bp ? 1 : 0) + (to_ep ? 1 : 0);
+                set_next_prompt("IdleCmd", np, cnt);
+                break;
+            }
+            case MSG_SELECT_BATTLECMD: {
+                const uint8_t np = r.ReadU8();
+                const uint8_t act_cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(act_cnt) * 11U);
+                const uint8_t atk_cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(atk_cnt) * 8U);
+                const uint8_t to_m2 = r.ReadU8();
+                const uint8_t to_ep = r.ReadU8();
+                const int cnt = static_cast<int>(act_cnt) + static_cast<int>(atk_cnt) +
+                                (to_m2 ? 1 : 0) + (to_ep ? 1 : 0);
+                set_next_prompt("BattleCmd", np, cnt);
+                break;
+            }
+            case MSG_SELECT_CHAIN: {
+                const uint8_t np = r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.ReadU8();
+                r.Skip(8);
+                bool any_forced = false;
+                for (uint8_t i = 0; i < cnt; ++i) {
+                    r.ReadU8();
+                    if (r.ReadU8() != 0) any_forced = true;
+                    r.Skip(12);
+                }
+                if ((np & 1U) != me) {
+                    if (!any_forced) {
+                        diff.opp_chain_window = true;
+                        if (auto_steps < kMaxAutoSteps) {
+                            ++auto_steps;
+                            set_responsei(pd_diff, -1);
+                            responded = true;
+                            break;
+                        }
+                        set_next_prompt("OppChain", np, 0, false);
+                        break;
+                    }
+                    set_next_prompt("OppForcedChoice", np, 0, true);
+                    break;
+                }
+                if (cnt == 0 && !any_forced && auto_steps < kMaxAutoSteps) {
+                    ++auto_steps;
+                    set_responsei(pd_diff, -1);
+                    responded = true;
+                    break;
+                }
+                set_next_prompt("SelectChain", np, static_cast<int>(cnt) + (any_forced ? 0 : 1));
+                break;
+            }
+            case MSG_SELECT_EFFECTYN: {
+                const uint8_t np = r.ReadU8();
+                r.Skip(12);
+                if ((np & 1U) != me) {
+                    diff.opp_chain_window = true;
+                    if (auto_steps < kMaxAutoSteps) {
+                        ++auto_steps;
+                        set_responsei(pd_diff, 0);
+                        responded = true;
+                        break;
+                    }
+                    set_next_prompt("OppChain", np, 0, false);
+                    break;
+                }
+                set_next_prompt("SelectEffectYN", np, 2);
+                break;
+            }
+            case MSG_SELECT_YESNO: {
+                const uint8_t np = r.ReadU8();
+                r.Skip(4);
+                if ((np & 1U) != me) {
+                    diff.opp_chain_window = true;
+                    if (auto_steps < kMaxAutoSteps) {
+                        ++auto_steps;
+                        set_responsei(pd_diff, 0);
+                        responded = true;
+                        break;
+                    }
+                    set_next_prompt("OppChain", np, 0, false);
+                    break;
+                }
+                set_next_prompt("SelectYesNo", np, 2);
+                break;
+            }
+            case MSG_SELECT_OPTION: {
+                const uint8_t np = r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(cnt) * 4U);
+                set_next_prompt("SelectOption", np, static_cast<int>(cnt), true);
+                break;
+            }
+            case MSG_SELECT_CARD: {
+                const uint8_t np = r.ReadU8();
+                const uint8_t cancelable = r.ReadU8();
+                const uint8_t min_sel = r.ReadU8();
+                const uint8_t max_sel = r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(cnt) * 8U);
+                const bool is_single_attack_target =
+                    (root_act.category == "attack" && !attack_target_picked &&
+                     (np & 1U) == me && last_select_hint_player == me &&
+                     last_select_hint_desc == 549U && min_sel == 1 && max_sel == 1 && cnt == 1);
+                last_select_hint_desc = 0;
+                if (is_single_attack_target && auto_steps < kMaxAutoSteps) {
+                    uint8_t resp_buf[512]{};
+                    resp_buf[0] = 1;
+                    resp_buf[1] = 0;
+                    attack_target_picked = true;
+                    ++auto_steps;
+                    set_responseb(pd_diff, resp_buf);
+                    responded = true;
+                    break;
+                }
+                set_next_prompt("SelectCard", np, static_cast<int>(cnt) + ((cancelable && cnt > 0) ? 1 : 0), true);
+                break;
+            }
+            case MSG_SELECT_TRIBUTE: {
+                const uint8_t np = r.ReadU8();
+                const uint8_t cancelable = r.ReadU8();
+                r.ReadU8();
+                r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(cnt) * 8U);
+                set_next_prompt("SelectTribute", np, static_cast<int>(cnt) + (cancelable ? 1 : 0), true);
+                break;
+            }
+            case MSG_SELECT_POSITION: {
+                const uint8_t np = r.ReadU8();
+                r.ReadU32();
+                const uint8_t positions = r.ReadU8();
+                int cnt = 0;
+                uint8_t only_bit = POS_FACEUP_ATTACK;
+                for (uint8_t bit : {uint8_t(POS_FACEUP_ATTACK), uint8_t(POS_FACEDOWN_ATTACK),
+                                    uint8_t(POS_FACEUP_DEFENSE), uint8_t(POS_FACEDOWN_DEFENSE)}) {
+                    if (positions & bit) {
+                        only_bit = bit;
+                        ++cnt;
+                    }
+                }
+                if ((np & 1U) == me && cnt == 1 && auto_steps < kMaxAutoSteps) {
+                    ++auto_steps;
+                    set_responsei(pd_diff, only_bit);
+                    responded = true;
+                    break;
+                }
+                set_next_prompt("SelectPosition", np, std::max(1, cnt), true);
+                break;
+            }
+            case MSG_SELECT_PLACE:
+            case MSG_SELECT_DISFIELD: {
+                const uint8_t np = r.ReadU8();
+                const uint8_t count = r.ReadU8();
+                const uint32_t field_mask = r.ReadU32();
+                if (msg == MSG_SELECT_PLACE && (np & 1U) == me && count == 1 && auto_steps < kMaxAutoSteps) {
+                    const FullDuelState snap_state = ExportFullState(pd_diff, me);
+                    const auto place_acts = BuildSelectPlaceActions(me, field_mask, snap_state, false, ir_db);
+                    if (!place_acts.empty() && place_acts[0].is_bytes_response && !place_acts[0].raw_responseb.empty()) {
+                        uint8_t resp_buf[512]{};
+                        const size_t nb = std::min(place_acts[0].raw_responseb.size(), sizeof(resp_buf));
+                        std::memcpy(resp_buf, place_acts[0].raw_responseb.data(), nb);
+                        ++auto_steps;
+                        set_responseb(pd_diff, resp_buf);
+                        responded = true;
+                        break;
+                    }
+                }
+                set_next_prompt(msg == MSG_SELECT_PLACE ? "SelectPlace" : "SelectDisfield", np, 1, true);
+                break;
+            }
+            case MSG_SELECT_UNSELECT_CARD: {
+                const uint8_t np = r.ReadU8();
+                const uint8_t finishable = r.ReadU8();
+                const uint8_t cancelable = r.ReadU8();
+                r.ReadU8();
+                r.ReadU8();
+                const uint8_t sel_cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(sel_cnt) * 8U);
+                const uint8_t unsel_cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(unsel_cnt) * 8U);
+                set_next_prompt(
+                    "SelectUnselectCard",
+                    np,
+                    static_cast<int>(sel_cnt) + ((finishable || cancelable || sel_cnt == 0) ? 1 : 0),
+                    true);
+                break;
+            }
+            case MSG_SORT_CARD: {
+                const uint8_t np = r.ReadU8();
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(cnt) * 7U);
+                set_next_prompt("SortCard", np, 1, true);
+                break;
+            }
+            case MSG_SELECT_COUNTER: {
+                const uint8_t np = r.ReadU8();
+                r.Skip(4);
+                const uint8_t cnt = r.ReadU8();
+                r.Skip(static_cast<size_t>(cnt) * 9U);
+                set_next_prompt("SelectCounter", np, 1, true);
+                break;
+            }
+            case MSG_SELECT_SUM: {
+                r.ReadU8(); // select_mode
+                const uint8_t np = r.ReadU8();
+                set_next_prompt("SelectSum", np, 1, true);
+                r.Skip(r.Remaining());
+                break;
+            }
+            case MSG_ANNOUNCE_RACE:
+            case MSG_ANNOUNCE_ATTRIB:
+            case MSG_ANNOUNCE_CARD:
+            case MSG_ANNOUNCE_NUMBER: {
+                const uint8_t np = r.ReadU8();
+                const char* tname = "Announce";
+                if (msg == MSG_ANNOUNCE_RACE) tname = "AnnounceRace";
+                else if (msg == MSG_ANNOUNCE_ATTRIB) tname = "AnnounceAttrib";
+                else if (msg == MSG_ANNOUNCE_CARD) tname = "AnnounceCard";
+                else if (msg == MSG_ANNOUNCE_NUMBER) tname = "AnnounceNumber";
+                set_next_prompt(tname, np, 1, true);
+                r.Skip(r.Remaining());
+                break;
+            }
+            default:
+                // Unknown non-decision message chunk: stop parsing this chunk safely and keep stepping.
+                r.Skip(r.Remaining());
+                break;
+            }
+        }
+    }
+
+    if (!aborted && stopped) {
+        const FullDuelState after = ExportFullState(pd_diff, me);
+        const std::vector<uint32_t> after_my_mzone = CollectPublicFaceupMzoneCodes(after, me);
+        const std::vector<uint32_t> after_opp_mzone = CollectPublicFaceupMzoneCodes(after, opp);
+
+        diff.lp_delta_me = after.lp[me] - before.lp[me];
+        diff.lp_delta_opp = after.lp[opp] - before.lp[opp];
+        diff.my_mzone_delta = CountZoneCards(after, me, LOCATION_MZONE) - CountZoneCards(before, me, LOCATION_MZONE);
+        diff.opp_mzone_delta = CountZoneCards(after, opp, LOCATION_MZONE) - CountZoneCards(before, opp, LOCATION_MZONE);
+        diff.my_szone_delta = CountZoneCards(after, me, LOCATION_SZONE) - CountZoneCards(before, me, LOCATION_SZONE);
+        diff.opp_szone_delta = CountZoneCards(after, opp, LOCATION_SZONE) - CountZoneCards(before, opp, LOCATION_SZONE);
+        diff.my_hand_delta = CountZoneCards(after, me, LOCATION_HAND) - CountZoneCards(before, me, LOCATION_HAND);
+        diff.my_grave_delta = CountZoneCards(after, me, LOCATION_GRAVE) - CountZoneCards(before, me, LOCATION_GRAVE);
+        diff.opp_grave_delta = CountZoneCards(after, opp, LOCATION_GRAVE) - CountZoneCards(before, opp, LOCATION_GRAVE);
+        diff.my_mzone_added = ComputeMultisetAdded(after_my_mzone, before_my_mzone);
+        diff.opp_mzone_removed = ComputeMultisetAdded(before_opp_mzone, after_opp_mzone);
+        diff.has_outcome_diff = true;
+    }
+
+    cleanup();
+    return diff;
+}
+
+ShadowComboRollout MeasureMultiStepComboRollout(
+    const ShadowSnapshotSpec& spec,
+    uint32_t det_seed,
+    uint32_t shadow_idx,
+    const IPolicyValueEvaluator* evaluator,
+    const CardIRDatabase* ir_db,
+    double branch_max_ms) {
+    ShadowComboRollout out;
+    const uint32_t err_before = g_env.script_errors;
+    const auto t_start = std::chrono::steady_clock::now();
+    std::string err;
+    intptr_t pd = BuildShadowDuelWorld(spec, det_seed, &err);
+    if (pd == 0) {
+        return out;
+    }
+    auto cleanup = [&]() {
+        if (pd != 0) {
+            end_duel(pd);
+            pd = 0;
+        }
+    };
+
+    DecisionContext root_ctx;
+    if (!AdvanceShadowToPrompt(pd, spec.decision_type, spec.player, root_ctx, &err) ||
+        shadow_idx >= root_ctx.legal_actions.size()) {
+        cleanup();
+        return out;
+    }
+
+    const uint8_t me = static_cast<uint8_t>(spec.player & 1U);
+    const uint8_t opp = static_cast<uint8_t>(1U - me);
+    const FullDuelState before = ExportFullState(pd, me);
+
+    const LegalAction& root_act = root_ctx.legal_actions[shadow_idx];
+    if (root_act.is_bytes_response) {
+        uint8_t resp_buf[512]{};
+        const size_t nb = std::min(root_act.raw_responseb.size(), sizeof(resp_buf));
+        if (nb > 0) std::memcpy(resp_buf, root_act.raw_responseb.data(), nb);
+        set_responseb(pd, resp_buf);
+    } else {
+        set_responsei(pd, root_act.raw_responsei);
+    }
+
+    ComboRolloutController ctrl;
+    ctrl.me = me;
+    ctrl.max_steps = 20;
+    ctrl.branch_max_ms = std::clamp(branch_max_ms, 20.0, 180.0);
+    ctrl.start_time = t_start;
+
+    DuelConfig sim_cfg;
+    sim_cfg.cdb_path = spec.cdb_path;
+    sim_cfg.overlay_cdbs = spec.overlay_cdbs;
+    sim_cfg.script_dir = spec.script_dir;
+    sim_cfg.extra_script_dir = spec.extra_script_dir;
+    sim_cfg.extra_script_dirs = spec.extra_script_dirs;
+    sim_cfg.record_actions = false;
+    sim_cfg.fast_rollout_mode = true;
+    sim_cfg.eval_belief = false;
+    sim_cfg.max_turns = spec.state.turn_count + 2U;
+    sim_cfg.max_decisions = 80U;
+
+    ComboNoopOppAgent opp_agent;
+    DuelResult r;
+    if (evaluator && evaluator->IsLoaded()) {
+        std::shared_ptr<const IPolicyValueEvaluator> eval_view(evaluator, [](const IPolicyValueEvaluator*) {});
+        OnnxPolicyValueAgent self_onnx(eval_view, ir_db, 0.0f, det_seed ^ 0x44444444U, false);
+        if (me == 0) {
+            r = DriveDuelLoop(pd, sim_cfg, self_onnx, opp_agent, ir_db, nullptr, false, me, det_seed,
+                              0, false, false, 0, 0, 0, nullptr, &ctrl);
+        } else {
+            r = DriveDuelLoop(pd, sim_cfg, opp_agent, self_onnx, ir_db, nullptr, false, me, det_seed,
+                              0, false, false, 0, 0, 0, nullptr, &ctrl);
+        }
+    } else {
+        IRHeuristicAgent self_heur(ir_db, det_seed ^ 0x33333333U);
+        if (me == 0) {
+            r = DriveDuelLoop(pd, sim_cfg, self_heur, opp_agent, ir_db, nullptr, false, me, det_seed,
+                              0, false, false, 0, 0, 0, nullptr, &ctrl);
+        } else {
+            r = DriveDuelLoop(pd, sim_cfg, opp_agent, self_heur, ir_db, nullptr, false, me, det_seed,
+                              0, false, false, 0, 0, 0, nullptr, &ctrl);
+        }
+    }
+
+    const bool had_error = (r.retry_count > 0 || g_env.script_errors > err_before);
+    g_env.script_errors = err_before;
+    if (had_error) {
+        cleanup();
+        return out;
+    }
+
+    FullDuelState after;
+    DecisionContext eval_ctx;
+    bool has_eval_ctx = false;
+    if (ctrl.has_final_ctx) {
+        after = ctrl.final_ctx.state;
+        eval_ctx = ctrl.final_ctx;
+        eval_ctx.public_history = &ctrl.final_history;
+        eval_ctx.belief = spec.has_belief ? &spec.belief : nullptr;
+        has_eval_ctx = true;
+    } else {
+        after = ExportFullState(pd, me);
+        eval_ctx.type = DecisionType::IdleCmd;
+        eval_ctx.player = me;
+        eval_ctx.turn_summon_count = spec.turn_summon_count;
+        eval_ctx.state = after;
+        eval_ctx.public_history = &spec.public_history;
+        eval_ctx.belief = spec.has_belief ? &spec.belief : nullptr;
+        has_eval_ctx = true;
+    }
+    cleanup();
+
+    if (CheckFogOfWar(after) != 0) {
+        return out;
+    }
+
+    out.steps_taken = ctrl.steps_taken;
+    out.step_trace = std::move(ctrl.step_trace);
+    if (ctrl.stopped) {
+        out.stop_reason = ctrl.stop_reason;
+    } else if (r.winner != -1) {
+        out.stop_reason = "duel_end";
+    } else {
+        const double elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
+        out.stop_reason = (elapsed >= ctrl.branch_max_ms) ? "time_budget" : "max_steps";
+    }
+
+    int total_atk = 0;
+    for (const auto& c : after.field_cards) {
+        if ((c.controller & 1U) != me || c.location != LOCATION_MZONE) continue;
+        if (c.is_masked || (c.position & POS_FACEDOWN) != 0) continue;
+        const uint32_t clean = c.code & 0x7FFFFFFFU;
+        if (clean != 0) {
+            out.final_my_mzone.push_back(clean);
+        }
+        if (c.attack > 0) {
+            total_atk += static_cast<int>(c.attack);
+        }
+    }
+    out.final_my_total_atk = total_atk;
+    out.final_my_szone_count = CountZoneCards(after, me, LOCATION_SZONE);
+    out.final_my_hand_count = CountZoneCards(after, me, LOCATION_HAND);
+    out.final_my_grave_count = CountZoneCards(after, me, LOCATION_GRAVE);
+    out.lp_delta_me = after.lp[me] - before.lp[me];
+    out.lp_delta_opp = after.lp[opp] - before.lp[opp];
+
+    if (r.winner == static_cast<int>(me)) {
+        out.final_eval_win_prob = 1.0f;
+    } else if (r.winner != -1) {
+        out.final_eval_win_prob = 0.0f;
+    } else if (evaluator && evaluator->IsLoaded() && has_eval_ctx) {
+        TensorEncoder enc(ir_db);
+        const TensorObservation leaf_obs = enc.Encode(eval_ctx, eval_ctx.belief);
+        const OnnxEvalResult leaf_ev = evaluator->Evaluate(leaf_obs);
+        if (std::isfinite(leaf_ev.value)) {
+            out.final_eval_win_prob = static_cast<float>(
+                std::clamp(0.5 * (static_cast<double>(leaf_ev.value) + 1.0), 0.0, 1.0));
+        }
+    }
+
+    out.has_combo_rollout = true;
+    return out;
+}
+
 } // namespace
 
 ShadowLookaheadResult EvaluateShadowLookahead(
@@ -3382,6 +4245,23 @@ ShadowLookaheadResult EvaluateShadowLookahead(
     bool has_root_eval) {
     ShadowLookaheadResult out;
     const auto t0 = std::chrono::steady_clock::now();
+    // Protect global script error counters from sandbox lookahead pollution.
+    const uint32_t saved_script_errors = g_env.script_errors;
+    const bool saved_capture_errors = g_env.capture_errors;
+    const size_t saved_captured_size = g_env.captured_errors.size();
+    struct ScriptErrorGuard {
+        uint32_t saved_err;
+        bool saved_cap;
+        size_t saved_sz;
+        ~ScriptErrorGuard() {
+            g_env.script_errors = saved_err;
+            g_env.capture_errors = saved_cap;
+            if (g_env.captured_errors.size() > saved_sz) {
+                g_env.captured_errors.resize(saved_sz);
+            }
+        }
+    } err_guard{saved_script_errors, saved_capture_errors, saved_captured_size};
+    g_env.capture_errors = false;
     auto finish = [&](const std::string& reason) -> ShadowLookaheadResult {
         const auto t1 = std::chrono::steady_clock::now();
         out.shadow_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -3391,7 +4271,7 @@ ShadowLookaheadResult EvaluateShadowLookahead(
 
     try {
         const uint32_t eff_k = std::clamp<uint32_t>(spec.shadow_k, 1U, 16U);
-        const double eff_max_ms = std::clamp(spec.shadow_max_ms, 50.0, 500.0);
+        const double eff_max_ms = std::clamp(spec.shadow_max_ms, 50.0, 2000.0);
         out.shadow_k = eff_k;
 
         const std::string pre_err = ValidateShadowSpecStatic(spec);
@@ -3487,6 +4367,7 @@ ShadowLookaheadResult EvaluateShadowLookahead(
         // Map auth_idx -> slot in pool
         std::vector<double> q_sum(max_pool, 0.0);
         std::vector<uint32_t> visits(max_pool, 0U);
+        std::vector<ShadowOutcomeDiff> outcome_diffs(max_pool);
 
         // For Gumbel root mode: draw deterministic Gumbel scores once per call for Sequential Halving focus.
         const bool use_gumbel = (spec.root_search_mode == "gumbel");
@@ -3528,9 +4409,15 @@ ShadowLookaheadResult EvaluateShadowLookahead(
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         };
 
+        const bool do_combo_rollout = (spec.decision_type == DecisionType::IdleCmd);
+        const double combo_reserve_ms = do_combo_rollout
+                                            ? std::clamp(eff_max_ms * 0.58, 120.0, 540.0)
+                                            : 0.0;
+        const double world_budget_ms = std::max(40.0, eff_max_ms - combo_reserve_ms);
+
         uint32_t total_sims = 0;
         for (uint32_t k = 0; k < eff_k; ++k) {
-            if (k > 0 && elapsed_ms() >= eff_max_ms) {
+            if (k > 0 && elapsed_ms() >= world_budget_ms) {
                 break;
             }
             const uint32_t det_seed_k = spec.seed ^ (0x9E3779B9U + k * 2654435761U);
@@ -3571,7 +4458,7 @@ ShadowLookaheadResult EvaluateShadowLookahead(
 
             uint32_t sims_in_world = 0;
             for (size_t slot : world_order) {
-                if (total_sims > 0 && elapsed_ms() >= eff_max_ms * 0.96) {
+                if (total_sims > 0 && elapsed_ms() >= world_budget_ms * 0.96) {
                     break;
                 }
                 const uint32_t auth_i = pool[slot].auth_idx;
@@ -3585,6 +4472,13 @@ ShadowLookaheadResult EvaluateShadowLookahead(
                 }
 
                 const uint32_t sim_err_before = g_env.script_errors;
+                if (!outcome_diffs[slot].has_outcome_diff) {
+                    ShadowOutcomeDiff measured = MeasureOnePlyOutcomeDiff(spec, det_seed_k, shadow_i, ir_db);
+                    if (measured.has_outcome_diff && g_env.script_errors == sim_err_before) {
+                        outcome_diffs[slot] = std::move(measured);
+                    }
+                    g_env.script_errors = sim_err_before;
+                }
                 std::string sim_err;
                 intptr_t pd_sim = BuildShadowDuelWorld(spec, det_seed_k, &sim_err);
                 if (pd_sim == 0) {
@@ -3680,6 +4574,7 @@ ShadowLookaheadResult EvaluateShadowLookahead(
             cand.prior = priors[i];
             cand.q_value = mean_q;
             cand.visits = visits[i];
+            cand.outcome_diff = outcome_diffs[i];
             out.candidates.push_back(cand);
         }
 
@@ -3695,6 +4590,36 @@ ShadowLookaheadResult EvaluateShadowLookahead(
             if (a.visits != b.visits) return a.visits > b.visits;
             return a.prior > b.prior;
         });
+
+        // M20 Phase 2A: multi-step combo rollout on top-3 non-phase-switch proactive IdleCmd candidates.
+        if (do_combo_rollout) {
+            const uint32_t max_combo_branches = std::min<uint32_t>(3U, eff_k);
+            uint32_t combo_ran = 0;
+            for (auto& cand : out.candidates) {
+                if (combo_ran >= max_combo_branches) {
+                    break;
+                }
+                if (cand.auth_action_index >= spec.legal_actions.size()) {
+                    continue;
+                }
+                const std::string& cat = spec.legal_actions[cand.auth_action_index].category;
+                if (cat == "to_ep" || cat == "to_bp") {
+                    continue;
+                }
+                const double remaining_ms = eff_max_ms - elapsed_ms();
+                if (combo_ran > 0 && remaining_ms < 25.0) {
+                    break;
+                }
+                const double branch_ms = std::clamp(
+                    (remaining_ms > 25.0) ? remaining_ms : 120.0, 25.0, 180.0);
+                ShadowComboRollout cr = MeasureMultiStepComboRollout(
+                    spec, seed0, cand.shadow_action_index, evaluator, ir_db, branch_ms);
+                if (cr.has_combo_rollout) {
+                    cand.combo_rollout = std::move(cr);
+                }
+                ++combo_ran;
+            }
+        }
 
         out.recommended_auth_index = out.candidates[0].auth_action_index;
         out.recommended_action_id = out.candidates[0].auth_action_id;
