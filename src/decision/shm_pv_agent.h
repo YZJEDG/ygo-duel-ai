@@ -12,7 +12,7 @@ namespace ygo_ai {
 
 // Shared-memory binary protocol constants (must match scripts/batch_infer_server.py).
 inline constexpr uint32_t kShmMagic = 0x59474F4DU; // "YGOM" LE
-inline constexpr uint32_t kShmProtocolVersion = 1U;
+inline constexpr uint32_t kShmProtocolVersion = 2U;
 inline constexpr uint32_t kShmMaxSlots = 32U;
 inline constexpr uint32_t kShmGlobalDim = static_cast<uint32_t>(kGlobalFeatDim);   // 80
 inline constexpr uint32_t kShmEntityDim = static_cast<uint32_t>(kEntityFeatDim);   // 49
@@ -77,7 +77,11 @@ inline constexpr size_t kShmOffsetActions = kShmOffsetEntities + kShmBytesEntiti
 inline constexpr size_t kShmBytesActions = static_cast<size_t>(kShmMaxActions) * kShmActionDim * sizeof(float);
 inline constexpr size_t kShmOffsetHistory = kShmOffsetActions + kShmBytesActions;
 inline constexpr size_t kShmBytesHistory = static_cast<size_t>(kShmMaxHistory) * kShmHistoryDim * sizeof(float);
-inline constexpr size_t kShmOffsetRespLogits = kShmOffsetHistory + kShmBytesHistory;
+inline constexpr size_t kShmOffsetEntCardIds = kShmOffsetHistory + kShmBytesHistory;
+inline constexpr size_t kShmBytesEntCardIds = static_cast<size_t>(kShmMaxEntities) * sizeof(uint32_t);
+inline constexpr size_t kShmOffsetActCardIds = kShmOffsetEntCardIds + kShmBytesEntCardIds;
+inline constexpr size_t kShmBytesActCardIds = static_cast<size_t>(kShmMaxActions) * sizeof(uint32_t);
+inline constexpr size_t kShmOffsetRespLogits = kShmOffsetActCardIds + kShmBytesActCardIds;
 inline constexpr size_t kShmBytesRespLogits = static_cast<size_t>(kShmMaxActions) * sizeof(float);
 inline constexpr size_t kShmSlotStride = kShmOffsetRespLogits + kShmBytesRespLogits;
 

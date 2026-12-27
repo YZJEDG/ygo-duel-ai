@@ -49,4 +49,37 @@ struct FullDuelState {
 FullDuelState ExportFullState(intptr_t pduel, uint8_t perspective_player);
 nlohmann::json ToJson(const FullDuelState& state);
 
+// M19.2 TRAINING-ONLY privileged snapshot (NO Fog-of-War masking).
+// STRICT REDLINE: NEVER pass to any decision agent, TensorEncoder, SHM v2, or ONNX export.
+struct PrivilegedCardInfo {
+    uint32_t code = 0;
+    uint32_t alias = 0;
+    uint32_t type = 0;
+    uint32_t level = 0;
+    int32_t atk = 0;
+    bool is_facedown = false;
+    bool is_monster = false;
+    bool is_spell = false;
+    bool is_trap = false;
+    bool is_quickplay = false;
+    bool is_continuous = false;
+    bool is_counter = false;
+};
+
+struct PrivilegedDuelState {
+    uint8_t turn_player = 0;
+    uint32_t turn_count = 0;
+    bool is_main_phase = false;
+    bool is_battle_phase = false;
+    int32_t lp[2] = {8000, 8000};
+    std::vector<PrivilegedCardInfo> hand[2];
+    std::vector<PrivilegedCardInfo> mzone[2];
+    std::vector<PrivilegedCardInfo> szone[2];
+    std::vector<PrivilegedCardInfo> main_deck[2];
+    std::vector<PrivilegedCardInfo> extra_deck[2];
+};
+
+// M19.2 TRAINING-ONLY: reads raw pduel without FoW masking for privileged critic targets.
+PrivilegedDuelState ExportPrivilegedState(intptr_t pduel);
+
 } // namespace ygo_ai

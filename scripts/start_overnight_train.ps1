@@ -11,7 +11,9 @@ param(
     [int]$Patience = 2,
     [string]$OnnxTol = "5e-4",
     [int]$BatchSize = 256,
-    [string]$Lr = "3e-4",
+    [string]$Lr = "1.5e-4",
+    [double]$Dropout = 0.20,
+    [double]$WeightDecay = 1e-4,
     [double]$Temp = 0.30,
     [int]$EvalPairs = 32,
     [int]$ConfirmEvalPairs = 24,
@@ -23,15 +25,19 @@ param(
     [string]$InitPt = "data/selfplay/m95_teacher_4m/models/champion.pt",
     [string]$InitOnnx = "data/selfplay/m95_teacher_4m/models/champion.onnx",
     [string]$ArchPreset = "teacher_4m",
+    [string]$Harness = "build/headless_harness.exe",
+    [string]$CardTextEmb = "",
+    [double]$PrivLossWeight = 0.5,
+    [double]$PrivDistillAlpha = 0.35,
     [double]$AuxLossWeight = 0.15,
     [double]$ValueLossWeight = 1.0,
     [string]$CollectAgent = "neural_search",
-    [int]$SearchBudget = 8,
-    [double]$SearchMaxMs = 40.0,
-    [string]$RootSearch = "puct",
-    [double]$PcrFullProb = 1.0,
-    [double]$PcrFastTemp = 0.85,
-    [int]$GumbelM = 8,
+    [int]$SearchBudget = 20,
+    [double]$SearchMaxMs = 450.0,
+    [string]$RootSearch = "gumbel",
+    [double]$PcrFullProb = 0.45,
+    [double]$PcrFastTemp = 0.35,
+    [int]$GumbelM = 6,
     [double]$GumbelCVisit = 50.0,
     [double]$GumbelCScale = 1.0,
     [string]$InferBackend = "local",
@@ -59,6 +65,8 @@ param(
     [double]$L2Temp = 0.45,
     [double]$GateMinGoingSecondWr = 0.30,
     [double]$GateMinHoldoutWr = 0.32,
+    [switch]$WarmStartLatest,
+    [switch]$NoWarmStartLatest,
     [switch]$Continuous,
     [int]$RestartBackoffSec = 30,
     [switch]$DryRun
@@ -125,7 +133,7 @@ function To-ArgPath([string]$RelOrAbs) {
 }
 
 $PythonExe = Resolve-RepoPath ".venv\Scripts\python.exe"
-$HarnessExe = Resolve-RepoPath "build\headless_harness.exe"
+$HarnessExe = Resolve-RepoPath $Harness
 $LoopScript = Resolve-RepoPath "scripts\run_selfplay_loop.py"
 $SummaryScript = Resolve-RepoPath "scripts\summarize_selfplay.py"
 $RelayScript = Resolve-RepoPath "scripts\relay_sync.py"
@@ -140,7 +148,7 @@ $LogsDir = Join-Path $WorkDirAbs "logs"
 $ReportFile = Join-Path $WorkDirAbs "LATEST_REPORT.md"
 $RelayExportAbs = Resolve-RepoPath $RelayExportPath
 
-$HarnessArg = To-ArgPath "build/headless_harness.exe"
+$HarnessArg = To-ArgPath $Harness
 $LoopScriptArg = To-ArgPath "scripts/run_selfplay_loop.py"
 $SummaryScriptArg = To-ArgPath "scripts/summarize_selfplay.py"
 $RelayScriptArg = To-ArgPath "scripts/relay_sync.py"
@@ -151,10 +159,12 @@ $InitOnnxArg = To-ArgPath $InitOnnx
 $WorkDirArg = To-ArgPath $WorkDir
 $RelayExportArg = To-ArgPath $RelayExportPath
 
-Write-Host "=== ygo-duel-ai M11 Offline Relay Trainer ===" -ForegroundColor Cyan
+$EnableWarmStartLatest = if ($NoWarmStartLatest) { $false } else { $true }
+
+Write-Host "=== ygo-duel-ai M18.7 Offline Relay Trainer ===" -ForegroundColor Cyan
 Write-Host "RepoRoot : $RepoRoot"
 Write-Host "WorkDir  : $WorkDirAbs"
-Write-Host "Recipe   : arch=$ArchPreset collect=$CollectAgent(budget=$SearchBudget,max_ms=$SearchMaxMs) amp=$Amp pfsp=$Pfsp vlw=$ValueLossWeight gamma=0.995"
+Write-Host "Recipe   : arch=$ArchPreset collect=$CollectAgent(root=$RootSearch,m=$GumbelM,budget=$SearchBudget,max_ms=$SearchMaxMs,pcr=$PcrFullProb) lr=$Lr epochs=$Epochs pat=$Patience drop=$Dropout wd=$WeightDecay vlw=$ValueLossWeight warm_start=$EnableWarmStartLatest amp=$Amp pfsp=$Pfsp gamma=0.995"
 
 # 1. Offline pre-flight checks
 $RequiredFiles = @(
@@ -281,6 +291,8 @@ $PyArgs = @(
     "--arch-preset", $ArchPreset,
     "--aux-loss-weight", "$AuxLossWeight",
     "--value-loss-weight", "$ValueLossWeight",
+    "--dropout", "$Dropout",
+    "--weight-decay", "$WeightDecay",
     "--collect-agent", $CollectAgent,
     "--search-budget", "$SearchBudget",
     "--search-max-ms", "$SearchMaxMs",
@@ -294,11 +306,23 @@ $PyArgs = @(
     "--infer-precision", $InferPrecision,
     "--infer-workers", "$InferWorkers"
 )
+if ($CardTextEmb -ne "") {
+    $PyArgs += @("--card-text-emb", (To-ArgPath $CardTextEmb))
+}
+if ($ArchPreset -eq "entity_crossattn_v2") {
+    $PyArgs += @(
+        "--priv-loss-weight", "$PrivLossWeight",
+        "--priv-distill-alpha", "$PrivDistillAlpha"
+    )
+}
 if ($Amp) {
     $PyArgs += "--amp"
 }
 if ($Pfsp) {
     $PyArgs += "--pfsp"
+}
+if ($EnableWarmStartLatest) {
+    $PyArgs += "--warm-start-latest"
 }
 if ($HasHoldout) {
     $PyArgs += @("--holdout-pool", $HoldoutPoolArg)

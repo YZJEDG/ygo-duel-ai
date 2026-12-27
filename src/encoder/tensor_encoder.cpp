@@ -145,7 +145,9 @@ nlohmann::json TensorObservation::ToJson() const {
         {"global", ArrayToJson(global_feats)},
         {"entities", std::move(entities)},
         {"actions", std::move(actions)},
-        {"history", std::move(history)}
+        {"history", std::move(history)},
+        {"entity_card_ids", entity_card_ids},
+        {"action_card_ids", action_card_ids}
     };
 }
 
@@ -660,6 +662,7 @@ TensorObservation TensorEncoder::Encode(
 
     // Collect in priority order so capping at kMaxEntities never drops board/hand cards first.
     obs.entity_feats.reserve(std::min(kMaxEntities, cards.size()));
+    obs.entity_card_ids.reserve(std::min(kMaxEntities, cards.size()));
     auto push_matching = [&](auto pred) {
         for (const auto& c : cards) {
             if (obs.entity_feats.size() >= kMaxEntities) {
@@ -667,6 +670,9 @@ TensorObservation TensorEncoder::Encode(
             }
             if (pred(c)) {
                 obs.entity_feats.push_back(EncodeEntity(c, me, ctx.state.used_hopt_codes));
+                const bool is_me = (c.controller == me);
+                const bool masked_opp = (!is_me && (c.is_masked || c.code == 0));
+                obs.entity_card_ids.push_back(masked_opp ? 0U : (c.code & 0x7FFFFFFFU));
             }
         }
     };
@@ -682,8 +688,30 @@ TensorObservation TensorEncoder::Encode(
     push_matching([me](const CardInstanceState& c) { return c.location == LOCATION_EXTRA && c.controller == me; });
 
     obs.action_feats.reserve(ctx.legal_actions.size());
+    obs.action_card_ids.reserve(ctx.legal_actions.size());
     for (const auto& act : ctx.legal_actions) {
         obs.action_feats.push_back(EncodeAction(ctx, act));
+        // FoW-safe public card code matching EncodeAction visibility rules
+        bool card_visible = (act.card_code != 0);
+        if (card_visible) {
+            const std::string& cat = act.category;
+            const bool is_own_action = (act.target_controller == me) ||
+                                       (act.target_controller == 0xFF &&
+                                        (cat == "activate" || cat == "chain" || cat == "summon" ||
+                                         cat == "spsummon" || cat == "mset" || cat == "sset" ||
+                                         cat == "attack" || cat == "reposition"));
+            if (!is_own_action) {
+                for (const auto& c : ctx.state.field_cards) {
+                    if (c.controller != me && c.is_masked &&
+                        c.location == act.location && c.sequence == act.sequence &&
+                        (act.target_controller == 0xFF || c.controller == act.target_controller)) {
+                        card_visible = false;
+                        break;
+                    }
+                }
+            }
+        }
+        obs.action_card_ids.push_back(card_visible ? (act.card_code & 0x7FFFFFFFU) : 0U);
     }
 
     if (ctx.public_history && !ctx.public_history->empty()) {

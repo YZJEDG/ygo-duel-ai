@@ -30,6 +30,88 @@ ACTION_DIM = 32
 ACTION_DIM_V2 = 36
 HISTORY_DIM = 24
 MAX_HISTORY = 16
+CARD_TEXT_EMB_DIM = 64
+PRIV_GLOBAL_DIM = 32
+DEFAULT_CARD_TEXT_EMB_NPZ = Path("data/cache/card_text_emb.npz")
+
+
+class CardTextEmbTable:
+    """Fast vectorized lookup table for 64-dim card text semantic priors (0/missing -> zero vector)."""
+
+    def __init__(self, card_ids: np.ndarray, embeddings: np.ndarray, meta: dict | None = None) -> None:
+        cids = np.asarray(card_ids, dtype=np.int32).reshape(-1)
+        embs = np.asarray(embeddings, dtype=np.float32)
+        if embs.ndim != 2:
+            raise ValueError(f"Expected 2D card_text_emb array, got {embs.shape}")
+        if cids.shape[0] != embs.shape[0]:
+            raise ValueError(f"card_ids length {cids.shape[0]} != embeddings rows {embs.shape[0]}")
+        order = np.argsort(cids)
+        self.sorted_ids = cids[order].astype(np.int32, copy=False)
+        self.dim = int(embs.shape[1])
+        # Row 0 is reserved for unknown/hidden/zero card_id; valid entries sit at index + 1.
+        self.table = np.zeros((embs.shape[0] + 1, self.dim), dtype=np.float32)
+        self.table_with_zero = np.zeros((embs.shape[0] + 1, self.dim), dtype=np.float16)
+        if embs.shape[0] > 0:
+            ordered = embs[order]
+            self.table[1:] = ordered
+            self.table_with_zero[1:] = ordered.astype(np.float16, copy=False)
+        self.meta = dict(meta or {})
+
+    @classmethod
+    def from_npz(cls, path: Path) -> "CardTextEmbTable":
+        with np.load(path, allow_pickle=False) as d:
+            cids = np.asarray(d["card_ids"], dtype=np.int32)
+            embs = np.asarray(d["embeddings"], dtype=np.float32)
+            meta = json.loads(str(d["meta_json"])) if "meta_json" in d.files else {}
+        return cls(cids, embs, meta)
+
+    @classmethod
+    def empty(cls, dim: int = CARD_TEXT_EMB_DIM) -> "CardTextEmbTable":
+        return cls(np.zeros((0,), dtype=np.int32), np.zeros((0, dim), dtype=np.float32), {"encoder": "empty"})
+
+    def map_ids_to_indices(self, card_ids: np.ndarray) -> np.ndarray:
+        """Batch-map raw card_ids to int32 row indices in [0, M] (0 = zero sentinel for missing/0)."""
+        arr = np.asarray(card_ids, dtype=np.int64)
+        orig_shape = arr.shape
+        if arr.size == 0 or self.sorted_ids.size == 0:
+            return np.zeros(orig_shape, dtype=np.int32)
+        flat = (arr.reshape(-1) & 0x7FFFFFFF).astype(np.int32, copy=False)
+        idx = np.searchsorted(self.sorted_ids, flat)
+        safe_idx = np.minimum(idx, self.sorted_ids.size - 1)
+        hit = (flat > 0) & (idx < self.sorted_ids.size) & (self.sorted_ids[safe_idx] == flat)
+        row_idx = np.where(hit, idx + 1, 0).astype(np.int32, copy=False)
+        return row_idx.reshape(orig_shape)
+
+    def as_torch_table(self, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        src = self.table_with_zero if dtype == torch.float16 else self.table
+        return torch.from_numpy(src).to(device=device, dtype=dtype).contiguous()
+
+    def lookup(self, ids: np.ndarray) -> np.ndarray:
+        row_idx = self.map_ids_to_indices(ids)
+        if row_idx.size == 0 or self.sorted_ids.size == 0:
+            return np.zeros((*row_idx.shape, self.dim), dtype=np.float32)
+        return self.table[row_idx]
+
+
+def _resolve_text_emb_batch(
+    batch: Dict[str, torch.Tensor],
+    device: torch.device,
+    use_text: bool,
+    table_gpu: torch.Tensor | None = None,
+    non_blocking: bool = False,
+) -> Tuple[torch.Tensor | None, torch.Tensor | None]:
+    if not use_text:
+        return None, None
+    if table_gpu is not None and "entity_card_idx" in batch and "action_card_idx" in batch:
+        ei = batch["entity_card_idx"].to(device, non_blocking=non_blocking).long()
+        ai = batch["action_card_idx"].to(device, non_blocking=non_blocking).long()
+        return table_gpu[ei], table_gpu[ai]
+    if "entity_text_emb" in batch and "action_text_emb" in batch:
+        return (
+            batch["entity_text_emb"].to(device, non_blocking=non_blocking),
+            batch["action_text_emb"].to(device, non_blocking=non_blocking),
+        )
+    return None, None
 
 
 def _normalize_global_vec(arr: np.ndarray) -> np.ndarray:
@@ -110,6 +192,13 @@ class YgoDataset(Dataset):
         val_mask: np.ndarray | None = None,
         is_correction: np.ndarray | None = None,
         sample_weight: np.ndarray | None = None,
+        entity_card_ids_flat: np.ndarray | None = None,
+        action_card_ids_flat: np.ndarray | None = None,
+        entity_card_idx_flat: np.ndarray | None = None,
+        action_card_idx_flat: np.ndarray | None = None,
+        card_text_table: CardTextEmbTable | None = None,
+        priv_global: np.ndarray | None = None,
+        priv_valid: np.ndarray | None = None,
     ) -> None:
         self.globals_arr = globals_arr
         self.entities_flat = entities_flat
@@ -177,10 +266,42 @@ class YgoDataset(Dataset):
             else np.ones((n_all,), dtype=np.float32)
         )
         total_actions = int(action_offsets[-1]) if action_offsets.size > 0 else 0
+        total_entities = int(entity_offsets[-1]) if entity_offsets.size > 0 else 0
         self.policy_targets_flat = (
             np.asarray(policy_targets_flat, dtype=np.float32)
             if policy_targets_flat is not None
             else np.zeros((total_actions,), dtype=np.float32)
+        )
+        self.card_text_table = card_text_table
+        self.entity_card_ids_flat = (
+            np.asarray(entity_card_ids_flat, dtype=np.int32)
+            if entity_card_ids_flat is not None
+            else np.zeros((total_entities,), dtype=np.int32)
+        )
+        self.action_card_ids_flat = (
+            np.asarray(action_card_ids_flat, dtype=np.int32)
+            if action_card_ids_flat is not None
+            else np.zeros((total_actions,), dtype=np.int32)
+        )
+        # M19.4a: Pre-map all card_ids to int32 table row indices once at Dataset init (no per-sample searchsorted).
+        if entity_card_idx_flat is not None and action_card_idx_flat is not None:
+            self.entity_card_idx_flat: np.ndarray | None = np.asarray(entity_card_idx_flat, dtype=np.int32)
+            self.action_card_idx_flat: np.ndarray | None = np.asarray(action_card_idx_flat, dtype=np.int32)
+        elif self.card_text_table is not None:
+            self.entity_card_idx_flat = self.card_text_table.map_ids_to_indices(self.entity_card_ids_flat)
+            self.action_card_idx_flat = self.card_text_table.map_ids_to_indices(self.action_card_ids_flat)
+        else:
+            self.entity_card_idx_flat = None
+            self.action_card_idx_flat = None
+        self.priv_global = (
+            np.asarray(priv_global, dtype=np.float16)
+            if priv_global is not None
+            else np.zeros((n_all, PRIV_GLOBAL_DIM), dtype=np.float16)
+        )
+        self.priv_valid = (
+            np.asarray(priv_valid, dtype=np.uint8)
+            if priv_valid is not None
+            else np.zeros((n_all,), dtype=np.uint8)
         )
 
     def __len__(self) -> int:
@@ -194,7 +315,7 @@ class YgoDataset(Dataset):
         a1 = int(self.action_offsets[idx + 1])
         h0 = int(self.history_offsets[idx])
         h1 = int(self.history_offsets[idx + 1])
-        return {
+        item = {
             "global": self.globals_arr[idx],
             "entities": self.entities_flat[e0:e1],
             "actions": self.actions_flat[a0:a1],
@@ -211,7 +332,13 @@ class YgoDataset(Dataset):
             "val_mask": float(self.val_mask[idx]),
             "is_correction": float(self.is_correction[idx]),
             "sample_weight": float(self.sample_weight[idx]),
+            "priv_global": np.asarray(self.priv_global[idx], dtype=np.float32),
+            "priv_valid": float(self.priv_valid[idx]),
         }
+        if self.entity_card_idx_flat is not None and self.action_card_idx_flat is not None:
+            item["entity_card_idx"] = self.entity_card_idx_flat[e0:e1]
+            item["action_card_idx"] = self.action_card_idx_flat[a0:a1]
+        return item
 
 
 def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
@@ -243,6 +370,17 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
     val_mask_t = np.ones((bsz,), dtype=np.float32)
     is_correction_t = np.zeros((bsz,), dtype=np.float32)
     sample_weight_t = np.ones((bsz,), dtype=np.float32)
+    priv_global_t = np.zeros((bsz, PRIV_GLOBAL_DIM), dtype=np.float32)
+    priv_valid_t = np.zeros((bsz,), dtype=np.float32)
+    has_card_idx = "entity_card_idx" in batch[0]
+    if has_card_idx:
+        ent_idx_t = np.zeros((bsz, max_e), dtype=np.int32)
+        act_idx_t = np.zeros((bsz, max_a), dtype=np.int32)
+    has_text_emb = "entity_text_emb" in batch[0]
+    if has_text_emb:
+        t_dim = int(batch[0]["entity_text_emb"].shape[1]) if batch[0]["entity_text_emb"].ndim == 2 else CARD_TEXT_EMB_DIM
+        ent_text_t = np.zeros((bsz, max_e, t_dim), dtype=np.float32)
+        act_text_t = np.zeros((bsz, max_a, t_dim), dtype=np.float32)
 
     for i, s in enumerate(batch):
         globals_t[i] = s["global"]
@@ -274,13 +412,29 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
         val_mask_t[i] = float(s.get("val_mask", 1.0))
         is_correction_t[i] = float(s.get("is_correction", 0.0))
         sample_weight_t[i] = float(s.get("sample_weight", 1.0))
+        pg = s.get("priv_global")
+        if pg is not None:
+            pg_arr = np.asarray(pg, dtype=np.float32)
+            if pg_arr.shape == (PRIV_GLOBAL_DIM,):
+                priv_global_t[i] = pg_arr
+        priv_valid_t[i] = float(s.get("priv_valid", 0.0))
         pt = s.get("policy_target")
         if pt is not None and na > 0:
             pt_arr = np.asarray(pt, dtype=np.float32)
             if pt_arr.shape[0] == na:
                 policy_targets_t[i, :na] = pt_arr
+        if has_card_idx:
+            if ne > 0:
+                ent_idx_t[i, :ne] = s["entity_card_idx"]
+            if na > 0:
+                act_idx_t[i, :na] = s["action_card_idx"]
+        if has_text_emb:
+            if ne > 0:
+                ent_text_t[i, :ne] = s["entity_text_emb"]
+            if na > 0:
+                act_text_t[i, :na] = s["action_text_emb"]
 
-    return {
+    out = {
         "global": torch.from_numpy(globals_t),
         "entities": torch.from_numpy(entities_t),
         "entity_mask": torch.from_numpy(entity_mask),
@@ -301,7 +455,16 @@ def collate_batch(batch: List[dict]) -> Dict[str, torch.Tensor]:
         "val_mask": torch.from_numpy(val_mask_t),
         "is_correction": torch.from_numpy(is_correction_t),
         "sample_weight": torch.from_numpy(sample_weight_t),
+        "priv_global": torch.from_numpy(priv_global_t),
+        "priv_valid": torch.from_numpy(priv_valid_t),
     }
+    if has_card_idx:
+        out["entity_card_idx"] = torch.from_numpy(ent_idx_t)
+        out["action_card_idx"] = torch.from_numpy(act_idx_t)
+    if has_text_emb:
+        out["entity_text_emb"] = torch.from_numpy(ent_text_t)
+        out["action_text_emb"] = torch.from_numpy(act_text_t)
+    return out
 
 
 class _ActionEntityCrossAttention(nn.Module):
@@ -373,6 +536,10 @@ class YgoEntityPolicyValueNet(nn.Module):
         history_d_ff: int = 512,
         use_cross_attn: bool = False,
         use_aux_heads: bool = False,
+        use_card_text_emb: bool = False,
+        card_text_emb_dim: int = CARD_TEXT_EMB_DIM,
+        use_priv_critic: bool = False,
+        priv_global_dim: int = PRIV_GLOBAL_DIM,
     ) -> None:
         super().__init__()
         self.global_dim = global_dim
@@ -383,10 +550,31 @@ class YgoEntityPolicyValueNet(nn.Module):
         self.history_dim = history_dim
         self.use_cross_attn = use_cross_attn
         self.use_aux_heads = use_aux_heads
+        self.use_card_text_emb = use_card_text_emb
+        self.card_text_emb_dim = card_text_emb_dim
+        self.use_priv_critic = use_priv_critic
+        self.priv_global_dim = priv_global_dim
         self.scale = 1.0 / math.sqrt(float(d_model))
 
+        if self.use_card_text_emb:
+            self.entity_text_proj = nn.Sequential(
+                nn.Linear(card_text_emb_dim, card_text_emb_dim),
+                nn.LayerNorm(card_text_emb_dim),
+                nn.GELU(),
+            )
+            self.action_text_proj = nn.Sequential(
+                nn.Linear(card_text_emb_dim, card_text_emb_dim),
+                nn.LayerNorm(card_text_emb_dim),
+                nn.GELU(),
+            )
+            ent_in_dim = entity_dim + card_text_emb_dim
+            act_in_dim = action_dim + card_text_emb_dim
+        else:
+            ent_in_dim = entity_dim
+            act_in_dim = action_dim
+
         self.entity_in = nn.Sequential(
-            nn.Linear(entity_dim, d_model),
+            nn.Linear(ent_in_dim, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
@@ -439,7 +627,7 @@ class YgoEntityPolicyValueNet(nn.Module):
         )
 
         self.action_proj = nn.Sequential(
-            nn.Linear(action_dim, d_model),
+            nn.Linear(act_in_dim, d_model),
             nn.GELU(),
             nn.Linear(d_model, d_model),
         )
@@ -477,6 +665,22 @@ class YgoEntityPolicyValueNet(nn.Module):
                 nn.Linear(64, 1),
             )
 
+        if self.use_priv_critic:
+            # M19.2: Training-only asymmetric privileged critic; NEVER exported to ONNX or SHM.
+            self.priv_encoder = nn.Sequential(
+                nn.Linear(priv_global_dim, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+            )
+            self.priv_value_head = nn.Sequential(
+                nn.Linear(d_model + 64, 128),
+                nn.LayerNorm(128),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(128, 1),
+                nn.Tanh(),
+            )
+
     def _masked_pool(
         self,
         h: torch.Tensor,
@@ -507,10 +711,33 @@ class YgoEntityPolicyValueNet(nn.Module):
         history: torch.Tensor | None = None,
         history_mask: torch.Tensor | None = None,
         return_aux: bool = False,
+        entity_text_emb: torch.Tensor | None = None,
+        action_text_emb: torch.Tensor | None = None,
+        priv_global: torch.Tensor | None = None,
+        return_priv: bool = False,
     ):
         g_in = global_feats[:, : self.global_dim]
         ent_f = entities[:, :, : self.entity_dim].to(dtype=g_in.dtype)
         act_f = actions[:, :, : self.action_dim].to(dtype=g_in.dtype)
+        if self.use_card_text_emb:
+            if entity_text_emb is None:
+                et = torch.zeros(
+                    (ent_f.shape[0], ent_f.shape[1], self.card_text_emb_dim),
+                    device=ent_f.device,
+                    dtype=g_in.dtype,
+                )
+            else:
+                et = entity_text_emb[:, :, : self.card_text_emb_dim].to(device=ent_f.device, dtype=g_in.dtype)
+            ent_f = torch.cat([ent_f, self.entity_text_proj(et)], dim=-1)
+            if action_text_emb is None:
+                at = torch.zeros(
+                    (act_f.shape[0], act_f.shape[1], self.card_text_emb_dim),
+                    device=act_f.device,
+                    dtype=g_in.dtype,
+                )
+            else:
+                at = action_text_emb[:, :, : self.card_text_emb_dim].to(device=act_f.device, dtype=g_in.dtype)
+            act_f = torch.cat([act_f, self.action_text_proj(at)], dim=-1)
         e_valid = entity_mask.to(dtype=torch.bool)
         has_any_ent = e_valid.any(dim=1, keepdim=True)
 
@@ -559,13 +786,25 @@ class YgoEntityPolicyValueNet(nn.Module):
                 logits = logits.masked_fill(~a_valid, l_mask_val)
                 value = self.value_head(state_vec.float()).squeeze(-1)
 
-        if return_aux and self.use_aux_heads:
-            with torch.amp.autocast(device_type=state_vec.device.type, enabled=False):
-                sf = state_vec.float()
-                aux_ht = self.aux_opp_handtrap_head(sf).squeeze(-1)
-                aux_rd = self.aux_resource_delta_head(sf).squeeze(-1)
-            return logits, value, aux_ht, aux_rd
-        return logits, value
+        want_aux = bool(return_aux and self.use_aux_heads)
+        want_priv = bool(return_priv and self.use_priv_critic)
+        if not want_aux and not want_priv:
+            return logits, value
+        with torch.amp.autocast(device_type=state_vec.device.type, enabled=False):
+            sf = state_vec.float()
+            out: list[torch.Tensor | None] = [logits, value]
+            if want_aux:
+                out.append(self.aux_opp_handtrap_head(sf).squeeze(-1))
+                out.append(self.aux_resource_delta_head(sf).squeeze(-1))
+            if want_priv:
+                if priv_global is None:
+                    pg_in = torch.zeros((sf.shape[0], self.priv_global_dim), device=sf.device, dtype=torch.float32)
+                else:
+                    pg_in = priv_global[:, : self.priv_global_dim].to(device=sf.device, dtype=torch.float32)
+                pf = self.priv_encoder(pg_in)
+                v_priv = self.priv_value_head(torch.cat([sf, pf], dim=-1)).squeeze(-1)
+                out.append(v_priv)
+        return tuple(out)
 
 
 def load_dataset(path: Path) -> Tuple[List[dict], dict]:
@@ -720,6 +959,16 @@ def _validate_and_summarize_csr(csr: dict, source_label: str, skipped_nonfinite:
         pt = np.asarray(csr["policy_targets"], dtype=np.float32)
         if pt.shape != (int(a.shape[0]),) or not np.all(np.isfinite(pt)):
             raise ValueError(f"Invalid policy_targets shape/values {pt.shape} (expected ({a.shape[0]},)) in {source_label}")
+    priv_valid_count = 0
+    if "priv_global" in csr:
+        pg = np.asarray(csr["priv_global"], dtype=np.float32)
+        if pg.ndim != 2 or pg.shape != (n, PRIV_GLOBAL_DIM) or not np.all(np.isfinite(pg)):
+            raise ValueError(f"Invalid priv_global shape/values {pg.shape} (expected ({n}, {PRIV_GLOBAL_DIM})) in {source_label}")
+    if "priv_valid" in csr:
+        pv = np.asarray(csr["priv_valid"], dtype=np.uint8)
+        if pv.shape != (n,):
+            raise ValueError(f"Invalid priv_valid shape {pv.shape} (expected ({n},)) in {source_label}")
+        priv_valid_count = int((pv > 0).sum())
 
     stats = {
         "total_samples": n,
@@ -731,6 +980,8 @@ def _validate_and_summarize_csr(csr: dict, source_label: str, skipped_nonfinite:
         "avg_entities": round(float(ent_counts.mean()), 3),
         "avg_actions": round(float(act_counts.mean()), 3),
         "avg_history": round(avg_history, 3),
+        "priv_valid_count": priv_valid_count,
+        "priv_valid_ratio": round(float(priv_valid_count) / max(1, n), 4),
         "z_min": round(float(z_arr.min()), 6),
         "z_max": round(float(z_arr.max()), 6),
         "z_mean": round(float(z_arr.mean()), 6),
@@ -780,6 +1031,21 @@ def _load_csr_file(path: Path) -> Tuple[dict, dict]:
         csr["val_mask"] = np.ones((n,), dtype=np.float32)
     if "is_correction" not in csr:
         csr["is_correction"] = np.zeros((n,), dtype=np.float32)
+    # M19.1: optional FoW-safe entity/action card_ids (legacy shards default to 0)
+    total_entities = int(np.asarray(csr["entity_offsets"])[-1])
+    if "entity_card_ids" not in csr:
+        csr["entity_card_ids"] = np.zeros((total_entities,), dtype=np.int32)
+    if "action_card_ids" not in csr:
+        csr["action_card_ids"] = np.zeros((total_actions,), dtype=np.int32)
+    # M19.2: optional training-only privileged global critic features (legacy shards default to zeros + valid=0)
+    if "priv_global" not in csr:
+        csr["priv_global"] = np.zeros((n, PRIV_GLOBAL_DIM), dtype=np.float16)
+    else:
+        csr["priv_global"] = np.asarray(csr["priv_global"], dtype=np.float16)
+    if "priv_valid" not in csr:
+        csr["priv_valid"] = np.zeros((n,), dtype=np.uint8)
+    else:
+        csr["priv_valid"] = (np.asarray(csr["priv_valid"], dtype=np.uint8) > 0).astype(np.uint8)
     stats = _validate_and_summarize_csr(
         csr,
         str(path),
@@ -810,6 +1076,10 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
     pol_tgt_parts: List[np.ndarray] = []
     val_mask_parts: List[np.ndarray] = []
     is_corr_parts: List[np.ndarray] = []
+    ent_cid_parts: List[np.ndarray] = []
+    act_cid_parts: List[np.ndarray] = []
+    priv_g_parts: List[np.ndarray] = []
+    priv_v_parts: List[np.ndarray] = []
 
     e_base = 0
     a_base = 0
@@ -853,6 +1123,11 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
         pol_tgt_parts.append(np.asarray(csr["policy_targets"], dtype=np.float32))
         val_mask_parts.append(np.asarray(csr.get("val_mask", np.ones((int(csr["z"].shape[0]),), dtype=np.float32)), dtype=np.float32))
         is_corr_parts.append(np.asarray(csr.get("is_correction", np.zeros((int(csr["z"].shape[0]),), dtype=np.float32)), dtype=np.float32))
+        ent_cid_parts.append(np.asarray(csr.get("entity_card_ids", np.zeros((int(e_arr.shape[0]),), dtype=np.int32)), dtype=np.int32))
+        act_cid_parts.append(np.asarray(csr.get("action_card_ids", np.zeros((int(a_arr.shape[0]),), dtype=np.int32)), dtype=np.int32))
+        shard_n = int(csr["z"].shape[0])
+        priv_g_parts.append(np.asarray(csr.get("priv_global", np.zeros((shard_n, PRIV_GLOBAL_DIM), dtype=np.float16)), dtype=np.float16))
+        priv_v_parts.append(np.asarray(csr.get("priv_valid", np.zeros((shard_n,), dtype=np.uint8)), dtype=np.uint8))
 
         # Remap match_id per shard to guarantee zero cross-shard collisions
         raw_mids = np.asarray(csr["match_id"], dtype=np.uint64)
@@ -889,6 +1164,10 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
         "policy_targets": np.concatenate(pol_tgt_parts, axis=0) if a_base > 0 else np.zeros((0,), dtype=np.float32),
         "val_mask": np.concatenate(val_mask_parts, axis=0),
         "is_correction": np.concatenate(is_corr_parts, axis=0),
+        "entity_card_ids": np.concatenate(ent_cid_parts, axis=0) if e_base > 0 else np.zeros((0,), dtype=np.int32),
+        "action_card_ids": np.concatenate(act_cid_parts, axis=0) if a_base > 0 else np.zeros((0,), dtype=np.int32),
+        "priv_global": np.concatenate(priv_g_parts, axis=0),
+        "priv_valid": np.concatenate(priv_v_parts, axis=0),
     }
 
     raw_total = int(merged["z"].shape[0])
@@ -917,6 +1196,10 @@ def _concat_csr_shards(shard_paths: List[Path], max_samples: int = 0) -> Tuple[d
             "policy_targets": merged["policy_targets"][a_start:],
             "val_mask": merged["val_mask"][start:],
             "is_correction": merged["is_correction"][start:],
+            "entity_card_ids": merged["entity_card_ids"][e_start:],
+            "action_card_ids": merged["action_card_ids"][a_start:],
+            "priv_global": merged["priv_global"][start:],
+            "priv_valid": merged["priv_valid"][start:],
         }
         truncated = True
 
@@ -955,6 +1238,10 @@ def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
     aux_rd_v_list: List[float] = []
     pol_mask_list: List[float] = []
     pol_tgt_list: List[np.ndarray] = []
+    ent_cid_list: List[np.ndarray] = []
+    act_cid_list: List[np.ndarray] = []
+    priv_g_list: List[np.ndarray] = []
+    priv_v_list: List[int] = []
     skipped_nonfinite = 0
 
     with path.open("r", encoding="utf-8") as f:
@@ -1028,6 +1315,28 @@ def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
             aux_rd_v_list.append(float(row.get("aux_res_valid", 1.0)) if has_rd else 0.0)
             pol_mask_list.append(pm_val)
             pol_tgt_list.append(pt_arr)
+            raw_ecids = row.get("entity_card_ids")
+            if raw_ecids is not None and len(raw_ecids) == e.shape[0]:
+                ent_cid_list.append(np.asarray(raw_ecids, dtype=np.int64).astype(np.int32))
+            else:
+                ent_cid_list.append(np.zeros((e.shape[0],), dtype=np.int32))
+            raw_acids = row.get("action_card_ids")
+            if raw_acids is not None and len(raw_acids) == a.shape[0]:
+                act_cid_list.append(np.asarray(raw_acids, dtype=np.int64).astype(np.int32))
+            else:
+                act_cid_list.append(np.zeros((a.shape[0],), dtype=np.int32))
+            raw_pg = row.get("priv_global")
+            if raw_pg is not None and isinstance(raw_pg, (list, tuple)) and len(raw_pg) == PRIV_GLOBAL_DIM:
+                pg_arr = np.asarray(raw_pg, dtype=np.float32)
+                if np.all(np.isfinite(pg_arr)):
+                    priv_g_list.append(pg_arr.astype(np.float16))
+                    priv_v_list.append(1)
+                else:
+                    priv_g_list.append(np.zeros((PRIV_GLOBAL_DIM,), dtype=np.float16))
+                    priv_v_list.append(0)
+            else:
+                priv_g_list.append(np.zeros((PRIV_GLOBAL_DIM,), dtype=np.float16))
+                priv_v_list.append(0)
 
     if not g_list:
         raise RuntimeError(f"No valid samples loaded from {path}")
@@ -1055,6 +1364,14 @@ def _load_or_build_csr_cache(path: Path, cache_path: Path) -> Tuple[dict, dict]:
         "policy_targets": np.concatenate(pol_tgt_list, axis=0).astype(np.float32)
         if a_offsets[-1] > 0
         else np.zeros((0,), dtype=np.float32),
+        "entity_card_ids": np.concatenate(ent_cid_list, axis=0).astype(np.int32)
+        if e_offsets[-1] > 0
+        else np.zeros((0,), dtype=np.int32),
+        "action_card_ids": np.concatenate(act_cid_list, axis=0).astype(np.int32)
+        if a_offsets[-1] > 0
+        else np.zeros((0,), dtype=np.int32),
+        "priv_global": np.stack(priv_g_list, axis=0).astype(np.float16),
+        "priv_valid": np.asarray(priv_v_list, dtype=np.uint8),
     }
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1180,6 +1497,10 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
             "policy_targets": np.zeros((0,), dtype=np.float32),
             "val_mask": np.zeros((0,), dtype=np.float32),
             "is_correction": np.zeros((0,), dtype=np.float32),
+            "entity_card_ids": np.zeros((0,), dtype=np.int32),
+            "action_card_ids": np.zeros((0,), dtype=np.int32),
+            "priv_global": np.zeros((0, PRIV_GLOBAL_DIM), dtype=np.float16),
+            "priv_valid": np.zeros((0,), dtype=np.uint8),
         }
     eo = csr["entity_offsets"]
     ao = csr["action_offsets"]
@@ -1187,12 +1508,16 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
     e_flat = csr["entities"]
     a_flat = csr["actions"]
     h_flat = csr["histories"]
+    ecid_flat = csr.get("entity_card_ids")
+    acid_flat = csr.get("action_card_ids")
 
     g_out = np.asarray(csr["globals"][idx_arr], dtype=np.float32)
     e_parts: List[np.ndarray] = []
     a_parts: List[np.ndarray] = []
     h_parts: List[np.ndarray] = []
     pt_parts: List[np.ndarray] = []
+    ecid_parts: List[np.ndarray] = []
+    acid_parts: List[np.ndarray] = []
     pt_flat = csr.get("policy_targets")
     e_off = np.empty((n + 1,), dtype=np.int64)
     a_off = np.empty((n + 1,), dtype=np.int64)
@@ -1207,8 +1532,10 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
         h0, h1 = int(ho[k]), int(ho[k + 1])
         if e1 > e0:
             e_parts.append(e_flat[e0:e1])
+            ecid_parts.append(ecid_flat[e0:e1] if ecid_flat is not None else np.zeros((e1 - e0,), dtype=np.int32))
         if a1 > a0:
             a_parts.append(a_flat[a0:a1])
+            acid_parts.append(acid_flat[a0:a1] if acid_flat is not None else np.zeros((a1 - a0,), dtype=np.int32))
             if pt_flat is not None:
                 pt_parts.append(pt_flat[a0:a1])
             else:
@@ -1238,6 +1565,10 @@ def _gather_csr_by_indices(csr: dict, indices: np.ndarray) -> dict:
         "policy_targets": np.concatenate(pt_parts, axis=0).astype(np.float32) if pt_parts else np.zeros((0,), dtype=np.float32),
         "val_mask": np.asarray(csr["val_mask"][idx_arr], dtype=np.float32) if "val_mask" in csr else np.ones((n,), dtype=np.float32),
         "is_correction": np.asarray(csr["is_correction"][idx_arr], dtype=np.float32) if "is_correction" in csr else np.zeros((n,), dtype=np.float32),
+        "entity_card_ids": np.concatenate(ecid_parts, axis=0).astype(np.int32) if ecid_parts else np.zeros((0,), dtype=np.int32),
+        "action_card_ids": np.concatenate(acid_parts, axis=0).astype(np.int32) if acid_parts else np.zeros((0,), dtype=np.int32),
+        "priv_global": np.asarray(csr["priv_global"][idx_arr], dtype=np.float16) if "priv_global" in csr else np.zeros((n, PRIV_GLOBAL_DIM), dtype=np.float16),
+        "priv_valid": np.asarray(csr["priv_valid"][idx_arr], dtype=np.uint8) if "priv_valid" in csr else np.zeros((n,), dtype=np.uint8),
     }
 
 
@@ -1276,6 +1607,10 @@ def _merge_train_csr_with_human(
         "policy_targets": np.concatenate([sp_sub["policy_targets"], hu_sub["policy_targets"]], axis=0),
         "val_mask": np.concatenate([sp_sub["val_mask"], hu_sub["val_mask"]], axis=0),
         "is_correction": np.concatenate([sp_sub["is_correction"], hu_sub["is_correction"]], axis=0),
+        "entity_card_ids": np.concatenate([sp_sub["entity_card_ids"], hu_sub["entity_card_ids"]], axis=0),
+        "action_card_ids": np.concatenate([sp_sub["action_card_ids"], hu_sub["action_card_ids"]], axis=0),
+        "priv_global": np.concatenate([sp_sub["priv_global"], hu_sub["priv_global"]], axis=0),
+        "priv_valid": np.concatenate([sp_sub["priv_valid"], hu_sub["priv_valid"]], axis=0),
     }
     is_human = np.zeros((sp_n + hu_n,), dtype=bool)
     if hu_n > 0:
@@ -1333,6 +1668,8 @@ def compute_correction_mastery_weights(
     device: torch.device,
     batch_size: int = 64,
     floor_w: float = 0.05,
+    card_text_table: CardTextEmbTable | None = None,
+    card_text_table_gpu: torch.Tensor | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute P(X) = P_model(target_action_idx | X) and dynamic weight clip((1-P(X))/0.5, 0.05, 1.0)."""
     n_corr = int(corr_csr["z"].shape[0])
@@ -1340,6 +1677,10 @@ def compute_correction_mastery_weights(
         return np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.float32)
     was_training = model.training
     model.eval()
+    use_text = bool(getattr(model, "use_card_text_emb", False))
+    eff_table_gpu = card_text_table_gpu
+    if use_text and eff_table_gpu is None and card_text_table is not None:
+        eff_table_gpu = card_text_table.as_torch_table(device)
     ds = YgoDataset(
         corr_csr["globals"], corr_csr["entities"], corr_csr["entity_offsets"],
         corr_csr["actions"], corr_csr["action_offsets"], corr_csr["action_idx"],
@@ -1347,6 +1688,9 @@ def compute_correction_mastery_weights(
         corr_csr.get("histories"), corr_csr.get("history_offsets"),
         val_mask=corr_csr.get("val_mask"),
         is_correction=corr_csr.get("is_correction"),
+        entity_card_ids_flat=corr_csr.get("entity_card_ids"),
+        action_card_ids_flat=corr_csr.get("action_card_ids"),
+        card_text_table=card_text_table if use_text else None,
     )
     loader = DataLoader(ds, batch_size=max(1, int(batch_size)), shuffle=False, collate_fn=collate_batch)
     px_parts: List[np.ndarray] = []
@@ -1358,12 +1702,13 @@ def compute_correction_mastery_weights(
             a = batch["actions"].to(device)
             am = batch["action_mask"].to(device)
             ta = batch["target_action"].to(device)
+            et, at = _resolve_text_emb_batch(batch, device, use_text, eff_table_gpu)
             if getattr(model, "use_history", False):
                 h = batch["history"].to(device)
                 hm = batch["history_mask"].to(device)
-                logits, _ = model(g, e, em, a, am, h, hm)
+                logits, _ = model(g, e, em, a, am, h, hm, entity_text_emb=et, action_text_emb=at)
             else:
-                logits, _ = model(g, e, em, a, am)
+                logits, _ = model(g, e, em, a, am, entity_text_emb=et, action_text_emb=at)
             logits_f = logits.float().masked_fill(~am, -1e9)
             probs = F.softmax(logits_f, dim=-1)
             px_b = probs.gather(1, ta.clamp(0, probs.shape[-1] - 1).unsqueeze(1)).squeeze(1)
@@ -1412,6 +1757,10 @@ def _merge_train_csr_with_corrections(
         "policy_targets": np.concatenate([b_sub["policy_targets"], np.zeros((int(c_sub["actions"].shape[0]),), dtype=np.float32)], axis=0),
         "val_mask": np.concatenate([b_sub["val_mask"], np.zeros((c_n,), dtype=np.float32)], axis=0),
         "is_correction": np.concatenate([b_sub["is_correction"], np.ones((c_n,), dtype=np.float32)], axis=0),
+        "entity_card_ids": np.concatenate([b_sub["entity_card_ids"], c_sub["entity_card_ids"]], axis=0),
+        "action_card_ids": np.concatenate([b_sub["action_card_ids"], c_sub["action_card_ids"]], axis=0),
+        "priv_global": np.concatenate([b_sub["priv_global"], np.zeros((c_n, PRIV_GLOBAL_DIM), dtype=np.float16)], axis=0),
+        "priv_valid": np.concatenate([b_sub["priv_valid"], np.zeros((c_n,), dtype=np.uint8)], axis=0),
     }
     is_human_out = np.zeros((b_n + c_n,), dtype=bool)
     if base_is_human is not None and base_is_human.shape[0] == b_n:
@@ -1448,7 +1797,11 @@ def compute_losses(
     sample_weight: torch.Tensor | None = None,
     correction_label_smoothing: float = 0.05,
     value_loss_weight: float = 1.0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    v_priv: torch.Tensor | None = None,
+    priv_valid: torch.Tensor | None = None,
+    priv_loss_weight: float = 0.5,
+    priv_distill_alpha: float = 0.35,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     pol_valid = action_counts > 1
     if policy_mask is not None:
         pol_valid = pol_valid & (policy_mask.to(device=pol_valid.device) > 0.5)
@@ -1529,15 +1882,36 @@ def compute_losses(
     else:
         policy_loss = logits.sum() * 0.0
 
+    # M19.2: Asymmetric privileged critic loss & low-variance value distillation
+    priv_loss = logits.new_tensor(0.0)
+    alpha = max(0.0, min(1.0, float(priv_distill_alpha)))
+    use_priv_term = (
+        v_priv is not None
+        and priv_valid is not None
+        and float(priv_loss_weight) >= 0.0
+    )
     if val_mask is not None:
         vm = val_mask.to(dtype=value.dtype, device=value.device).clamp(0.0, 1.0)
-        vm_sum = vm.sum()
-        if vm_sum > 0.0:
-            value_loss = (((value - target_z) ** 2) * vm).sum() / vm_sum.clamp_min(1.0)
-        else:
-            value_loss = value.sum() * 0.0
     else:
-        value_loss = F.mse_loss(value, target_z)
+        vm = torch.ones_like(value)
+    vm_sum = vm.sum()
+    mse_z = (value - target_z) ** 2
+    if use_priv_term:
+        vp = v_priv.to(dtype=value.dtype, device=value.device)
+        pv = (priv_valid.to(dtype=value.dtype, device=value.device) > 0.5).to(dtype=value.dtype) * vm
+        pv_sum = pv.sum()
+        if pv_sum > 0.0:
+            priv_loss = (((vp - target_z) ** 2) * pv).sum() / pv_sum.clamp_min(1.0)
+            mse_distill = (value - vp.detach()) ** 2
+            student_per = torch.where(pv > 0.5, (1.0 - alpha) * mse_z + alpha * mse_distill, mse_z)
+        else:
+            student_per = mse_z
+    else:
+        student_per = mse_z
+    if vm_sum > 0.0:
+        value_loss = (student_per * vm).sum() / vm_sum.clamp_min(1.0)
+    else:
+        value_loss = value.sum() * 0.0
 
     # Optional training-only auxiliary losses (strictly zero reward shaping on RL target z)
     aux_loss = logits.new_tensor(0.0)
@@ -1560,8 +1934,13 @@ def compute_losses(
         if aux_parts:
             aux_loss = torch.stack(aux_parts).mean()
 
-    total_loss = policy_loss + float(value_loss_weight) * value_loss + float(aux_loss_weight) * aux_loss
-    return total_loss, policy_loss, value_loss, aux_loss
+    total_loss = (
+        policy_loss
+        + float(value_loss_weight) * value_loss
+        + float(aux_loss_weight) * aux_loss
+        + (float(priv_loss_weight) * priv_loss if use_priv_term else 0.0)
+    )
+    return total_loss, policy_loss, value_loss, aux_loss, priv_loss
 
 
 def evaluate(
@@ -1570,17 +1949,26 @@ def evaluate(
     device: torch.device,
     aux_loss_weight: float = 0.0,
     value_loss_weight: float = 1.0,
+    priv_loss_weight: float = 0.0,
+    priv_distill_alpha: float = 0.0,
+    card_text_table_gpu: torch.Tensor | None = None,
 ) -> Dict[str, float]:
     model.eval()
     total_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
     policy_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
     value_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    val_mse_sum = torch.zeros((), device=device, dtype=torch.float64)
+    val_mse_w_sum = torch.zeros((), device=device, dtype=torch.float64)
     aux_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    priv_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    priv_w_sum = torch.zeros((), device=device, dtype=torch.float64)
     total_n = 0
     multi_n = 0
     multi_correct = torch.zeros((), device=device, dtype=torch.int64)
     use_history = bool(getattr(model, "use_history", False))
     use_aux = bool(getattr(model, "use_aux_heads", False)) and aux_loss_weight > 0.0
+    use_text = bool(getattr(model, "use_card_text_emb", False))
+    use_priv = bool(getattr(model, "use_priv_critic", False))
 
     with torch.no_grad():
         for batch in loader:
@@ -1594,21 +1982,29 @@ def evaluate(
             ac = batch["action_counts"].to(device, non_blocking=True)
             pm = batch["policy_mask"].to(device, non_blocking=True)
             tp = batch["policy_targets"].to(device, non_blocking=True)
+            vm = batch["val_mask"].to(device, non_blocking=True)
+            et, at = _resolve_text_emb_batch(batch, device, use_text, card_text_table_gpu, non_blocking=True)
+            pg = batch["priv_global"].to(device, non_blocking=True) if (use_priv and "priv_global" in batch) else None
+            pv = batch["priv_valid"].to(device, non_blocking=True) if (use_priv and "priv_valid" in batch) else None
 
-            aux_ht_logit = aux_res_pred = None
-            if use_history:
-                h = batch["history"].to(device, non_blocking=True)
-                hm = batch["history_mask"].to(device, non_blocking=True)
-                if use_aux:
-                    logits, value, aux_ht_logit, aux_res_pred = model(g, e, em, a, am, h, hm, return_aux=True)
-                else:
-                    logits, value = model(g, e, em, a, am, h, hm)
-            else:
-                if use_aux:
-                    logits, value, aux_ht_logit, aux_res_pred = model(g, e, em, a, am, return_aux=True)
-                else:
-                    logits, value = model(g, e, em, a, am)
-            total_l, pol_l, val_l, aux_l = compute_losses(
+            aux_ht_logit = aux_res_pred = v_priv = None
+            h_arg = batch["history"].to(device, non_blocking=True) if use_history else None
+            hm_arg = batch["history_mask"].to(device, non_blocking=True) if use_history else None
+            out = model(
+                g, e, em, a, am, h_arg, hm_arg,
+                return_aux=use_aux,
+                entity_text_emb=et, action_text_emb=at,
+                priv_global=pg,
+                return_priv=use_priv,
+            )
+            logits, value = out[0], out[1]
+            cur = 2
+            if use_aux:
+                aux_ht_logit, aux_res_pred = out[cur], out[cur + 1]
+                cur += 2
+            if use_priv:
+                v_priv = out[cur]
+            total_l, pol_l, val_l, aux_l, priv_l = compute_losses(
                 logits, value, ta, tz, ac,
                 aux_ht_logit=aux_ht_logit,
                 aux_res_pred=aux_res_pred,
@@ -1619,14 +2015,25 @@ def evaluate(
                 aux_loss_weight=aux_loss_weight if use_aux else 0.0,
                 policy_mask=pm,
                 target_policy_probs=tp,
-                val_mask=batch["val_mask"].to(device, non_blocking=True),
+                val_mask=vm,
                 value_loss_weight=value_loss_weight,
+                v_priv=v_priv if use_priv else None,
+                priv_valid=pv if use_priv else None,
+                priv_loss_weight=priv_loss_weight if use_priv else 0.0,
+                priv_distill_alpha=priv_distill_alpha if use_priv else 0.0,
             )
             bsz = int(g.shape[0])
             total_loss_sum += total_l.detach().to(torch.float64) * bsz
             policy_loss_sum += pol_l.detach().to(torch.float64) * bsz
             value_loss_sum += val_l.detach().to(torch.float64) * bsz
             aux_loss_sum += aux_l.detach().to(torch.float64) * bsz
+            vm_f = vm.to(dtype=torch.float64).clamp(0.0, 1.0)
+            val_mse_sum += (((value.float() - tz.float()) ** 2).to(torch.float64) * vm_f).sum()
+            val_mse_w_sum += vm_f.sum()
+            if use_priv and v_priv is not None and pv is not None:
+                pv_f = ((pv > 0.5).to(dtype=torch.float64)) * vm_f
+                priv_loss_sum += (((v_priv.float() - tz.float()) ** 2).to(torch.float64) * pv_f).sum()
+                priv_w_sum += pv_f.sum()
             total_n += bsz
 
             mm = ac > 1
@@ -1639,7 +2046,10 @@ def evaluate(
         "total_loss": float(total_loss_sum.item()) / max(1, total_n),
         "policy_loss": float(policy_loss_sum.item()) / max(1, total_n),
         "value_loss": float(value_loss_sum.item()) / max(1, total_n),
+        "val_mse": float((val_mse_sum / val_mse_w_sum.clamp_min(1.0)).item()),
         "aux_loss": float(aux_loss_sum.item()) / max(1, total_n),
+        "priv_value_loss": float((priv_loss_sum / priv_w_sum.clamp_min(1.0)).item()) if float(priv_w_sum.item()) > 0.0 else 0.0,
+        "priv_valid_ratio": float(priv_w_sum.item()) / max(1.0, float(val_mse_w_sum.item())),
         "policy_acc_multi": int(multi_correct.item()) / max(1, multi_n),
     }
 
@@ -1904,6 +2314,92 @@ class _OnnxExportWrapperV3(nn.Module):
         return logits, value
 
 
+class _OnnxExportWrapperV4(nn.Module):
+    """Wraps M19.1 entity_crossattn_v2 (9 inputs: V3 + entity_text_emb + action_text_emb; NO aux heads exported)."""
+
+    def __init__(self, model: YgoEntityPolicyValueNet) -> None:
+        super().__init__()
+        self.global_dim = model.global_dim
+        self.entity_dim = model.entity_dim
+        self.action_dim = model.action_dim
+        self.card_text_emb_dim = model.card_text_emb_dim
+        self.d_model = model.d_model
+        self.entity_text_proj = model.entity_text_proj
+        self.action_text_proj = model.action_text_proj
+        self.entity_in = model.entity_in
+        self.layers = nn.ModuleList(
+            [_OnnxFriendlyEncoderLayer(layer) for layer in model.entity_encoder.layers]
+        )
+        self.pool_attn = model.pool_attn
+        self.history_in = model.history_in
+        self.history_layers = nn.ModuleList(
+            [_OnnxFriendlyEncoderLayer(layer) for layer in model.history_encoder.layers]
+        )
+        self.history_pool_attn = model.history_pool_attn
+        self.state_fusion = model.state_fusion
+        self.action_proj = model.action_proj
+        self.action_cross_attn = model.action_cross_attn
+        self.action_head = model.action_head
+        self.value_head = model.value_head
+
+    def _pool(self, seq: torch.Tensor, valid_mask: torch.Tensor, pool_layer: nn.Linear) -> torch.Tensor:
+        has_any = valid_mask.any(dim=1, keepdim=True)
+        scores = pool_layer(seq).squeeze(-1)
+        scores = scores.masked_fill(~valid_mask, -1e9)
+        weights = torch.softmax(scores, dim=-1) * valid_mask.float()
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        pooled = torch.sum(seq * weights.unsqueeze(-1), dim=1)
+        return torch.where(has_any, pooled, torch.zeros_like(pooled))
+
+    def forward(
+        self,
+        global_feats: torch.Tensor,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        actions: torch.Tensor,
+        action_mask: torch.Tensor,
+        history: torch.Tensor,
+        history_mask: torch.Tensor,
+        entity_text_emb: torch.Tensor,
+        action_text_emb: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        g_in = global_feats[:, : self.global_dim]
+        ent_f = torch.cat(
+            [entities[:, :, : self.entity_dim], self.entity_text_proj(entity_text_emb[:, :, : self.card_text_emb_dim])],
+            dim=-1,
+        )
+        act_f = torch.cat(
+            [actions[:, :, : self.action_dim], self.action_text_proj(action_text_emb[:, :, : self.card_text_emb_dim])],
+            dim=-1,
+        )
+
+        e_valid = entity_mask.to(dtype=torch.bool)
+        has_any_ent = e_valid.any(dim=1, keepdim=True)
+        safe_e_valid = torch.cat([e_valid[:, :1] | (~has_any_ent), e_valid[:, 1:]], dim=1)
+        safe_e_pad = ~safe_e_valid
+        h = self.entity_in(ent_f)
+        for layer in self.layers:
+            h = layer(h, safe_e_pad)
+        pooled = self._pool(h, e_valid, self.pool_attn)
+
+        h_valid = history_mask.to(dtype=torch.bool)
+        has_any_hist = h_valid.any(dim=1, keepdim=True)
+        safe_h_valid = torch.cat([h_valid[:, :1] | (~has_any_hist), h_valid[:, 1:]], dim=1)
+        hh = self.history_in(history)
+        for layer in self.history_layers:
+            hh = layer(hh, ~safe_h_valid)
+        hist_pooled = self._pool(hh, h_valid, self.history_pool_attn)
+
+        state_vec = self.state_fusion(torch.cat([g_in, pooled, hist_pooled], dim=-1))
+        act_emb = self.action_proj(act_f)
+        act_ca = self.action_cross_attn(act_emb, h, safe_e_pad, has_any_ent)
+        state_exp = state_vec.unsqueeze(1).expand(-1, act_ca.shape[1], -1)
+        logits = self.action_head(torch.cat([act_ca, state_exp], dim=-1)).squeeze(-1)
+        logits = logits.masked_fill(~action_mask.to(dtype=torch.bool), -1e9)
+        value = self.value_head(state_vec).squeeze(-1)
+        return logits, value
+
+
 def export_and_verify_onnx(
     model: nn.Module,
     onnx_path: Path,
@@ -1915,6 +2411,8 @@ def export_and_verify_onnx(
     model_cpu = model.to(torch.device("cpu")).eval()
     use_history = bool(getattr(model_cpu, "use_history", False))
     use_cross_attn = bool(getattr(model_cpu, "use_cross_attn", False))
+    use_card_text = bool(getattr(model_cpu, "use_card_text_emb", False))
+    ct_dim = int(getattr(model_cpu, "card_text_emb_dim", CARD_TEXT_EMB_DIM))
     g_dim = int(getattr(model_cpu, "global_dim", GLOBAL_DIM))
     e_dim = int(getattr(model_cpu, "entity_dim", ENTITY_DIM))
     a_dim = int(getattr(model_cpu, "action_dim", ACTION_DIM))
@@ -1928,7 +2426,46 @@ def export_and_verify_onnx(
     dummy_am = torch.ones(2, 7, dtype=torch.bool)
     dummy_am[1, 5:] = False
 
-    if use_history:
+    if use_history and use_card_text:
+        export_mod = _OnnxExportWrapperV4(model_cpu).eval()
+        dummy_h = torch.randn(2, 6, HISTORY_DIM, dtype=torch.float32)
+        dummy_hm = torch.ones(2, 6, dtype=torch.bool)
+        dummy_hm[1, 3:] = False
+        dummy_et = torch.randn(2, 12, ct_dim, dtype=torch.float32)
+        dummy_at = torch.randn(2, 7, ct_dim, dtype=torch.float32)
+        torch.onnx.export(
+            export_mod,
+            (dummy_g, dummy_e, dummy_em, dummy_a, dummy_am, dummy_h, dummy_hm, dummy_et, dummy_at),
+            str(onnx_path),
+            input_names=[
+                "global",
+                "entities",
+                "entity_mask",
+                "actions",
+                "action_mask",
+                "history",
+                "history_mask",
+                "entity_text_emb",
+                "action_text_emb",
+            ],
+            output_names=["policy_logits", "value"],
+            dynamic_axes={
+                "global": {0: "batch"},
+                "entities": {0: "batch", 1: "num_entities"},
+                "entity_mask": {0: "batch", 1: "num_entities"},
+                "actions": {0: "batch", 1: "num_actions"},
+                "action_mask": {0: "batch", 1: "num_actions"},
+                "history": {0: "batch", 1: "num_history"},
+                "history_mask": {0: "batch", 1: "num_history"},
+                "entity_text_emb": {0: "batch", 1: "num_entities"},
+                "action_text_emb": {0: "batch", 1: "num_actions"},
+                "policy_logits": {0: "batch", 1: "num_actions"},
+                "value": {0: "batch"},
+            },
+            opset_version=17,
+            dynamo=False,
+        )
+    elif use_history:
         export_mod = (_OnnxExportWrapperV3(model_cpu) if use_cross_attn else _OnnxExportWrapperV2(model_cpu)).eval()
         dummy_h = torch.randn(2, 6, HISTORY_DIM, dtype=torch.float32)
         dummy_hm = torch.ones(2, 6, dtype=torch.bool)
@@ -2012,7 +2549,42 @@ def export_and_verify_onnx(
         if b > 1:
             am_np[0, max(1, na - 2) :] = False
 
-        if use_history:
+        if use_history and use_card_text:
+            h_np = rng.standard_normal((b, nh, HISTORY_DIM)).astype(np.float32)
+            hm_np = np.ones((b, nh), dtype=bool)
+            et_np = rng.standard_normal((b, ne, ct_dim)).astype(np.float32)
+            at_np = rng.standard_normal((b, na, ct_dim)).astype(np.float32)
+            if b > 1:
+                hm_np[0, max(1, nh - 2) :] = False
+            if include_zero_row:
+                hm_np[-1, :] = False
+            with torch.no_grad():
+                pt_logits, pt_val = model_cpu(
+                    torch.from_numpy(g_np),
+                    torch.from_numpy(e_np),
+                    torch.from_numpy(em_np),
+                    torch.from_numpy(a_np),
+                    torch.from_numpy(am_np),
+                    torch.from_numpy(h_np),
+                    torch.from_numpy(hm_np),
+                    entity_text_emb=torch.from_numpy(et_np),
+                    action_text_emb=torch.from_numpy(at_np),
+                )
+            ort_logits, ort_val = sess.run(
+                None,
+                {
+                    "global": g_np,
+                    "entities": e_np,
+                    "entity_mask": em_np,
+                    "actions": a_np,
+                    "action_mask": am_np,
+                    "history": h_np,
+                    "history_mask": hm_np,
+                    "entity_text_emb": et_np,
+                    "action_text_emb": at_np,
+                },
+            )
+        elif use_history:
             h_np = rng.standard_normal((b, nh, HISTORY_DIM)).astype(np.float32)
             hm_np = np.ones((b, nh), dtype=bool)
             if b > 1:
@@ -2100,7 +2672,9 @@ def export_and_verify_onnx(
         "action_dim": a_dim,
         "use_history": use_history,
         "use_cross_attn": use_cross_attn,
-        "num_inputs": 7 if use_history else 5,
+        "use_card_text_emb": use_card_text,
+        "card_text_emb_dim": ct_dim if use_card_text else 0,
+        "num_inputs": 9 if (use_history and use_card_text) else (7 if use_history else 5),
         "max_logit_abs_err": float(f"{max_logit_err:.3e}"),
         "max_logit_err": float(f"{max_logit_err:.3e}"),
         "max_logit_rel_err": float(f"{max_logit_rel_err:.3e}"),
@@ -2116,7 +2690,7 @@ def export_and_verify_onnx(
     }
 
 
-ARCH_PRESET_CHOICES = ("baseline", "compact", "medium", "teacher_4m", "entity_crossattn_v1")
+ARCH_PRESET_CHOICES = ("baseline", "compact", "medium", "teacher_4m", "entity_crossattn_v1", "entity_crossattn_v2")
 
 
 def build_model_config(
@@ -2129,6 +2703,27 @@ def build_model_config(
     dropout: float = 0.1,
 ) -> dict:
     """Return canonical YgoEntityPolicyValueNet kwargs for a named architecture preset."""
+    if arch_preset == "entity_crossattn_v2":
+        return {
+            "global_dim": GLOBAL_DIM_V4,
+            "entity_dim": ENTITY_DIM_V2,
+            "action_dim": ACTION_DIM_V2,
+            "d_model": 192,
+            "nhead": 6,
+            "d_ff": 768,
+            "num_layers": 4,
+            "dropout": dropout,
+            "use_history": True,
+            "history_dim": HISTORY_DIM,
+            "history_num_layers": 2,
+            "history_d_ff": 384,
+            "use_cross_attn": True,
+            "use_aux_heads": True,
+            "use_card_text_emb": True,
+            "card_text_emb_dim": CARD_TEXT_EMB_DIM,
+            "use_priv_critic": True,
+            "priv_global_dim": PRIV_GLOBAL_DIM,
+        }
     if arch_preset == "entity_crossattn_v1":
         return {
             "global_dim": GLOBAL_DIM_V4,
@@ -2247,6 +2842,9 @@ def main() -> int:
     parser.add_argument("--correction-label-smoothing", type=float, default=0.05, help="Legal-action-only label smoothing eps for corrections")
     parser.add_argument("--aux-loss-weight", type=float, default=0.15, help="Weight for training-only auxiliary heads (0=off)")
     parser.add_argument("--value-loss-weight", type=float, default=1.0, help="Weight for value MSE loss in total_loss (default 1.0)")
+    parser.add_argument("--priv-loss-weight", type=float, default=0.5, help="M19.2: Weight for training-only privileged critic MSE loss")
+    parser.add_argument("--priv-distill-alpha", type=float, default=0.35, help="M19.2: Distillation blend alpha from detached v_priv into student value_head")
+    parser.add_argument("--card-text-emb", type=str, default=str(DEFAULT_CARD_TEXT_EMB_NPZ), help="M19.1: path to card_text_emb.npz for entity_crossattn_v2")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()
@@ -2275,6 +2873,10 @@ def main() -> int:
         parser.error("--aux-loss-weight must be >= 0.")
     if args.value_loss_weight < 0.0:
         parser.error("--value-loss-weight must be >= 0.")
+    if args.priv_loss_weight < 0.0:
+        parser.error("--priv-loss-weight must be >= 0.")
+    if not (0.0 <= args.priv_distill_alpha <= 1.0):
+        parser.error("--priv-distill-alpha must be in [0.0, 1.0].")
     if args.batch_size < 1:
         parser.error("--batch-size must be >= 1.")
     if args.num_workers < 0:
@@ -2318,7 +2920,8 @@ def main() -> int:
         f"[train] device={device} ({device_name}) torch={torch.__version__} preset={args.arch_preset} "
         f"batch_size={args.batch_size} num_workers={args.num_workers} pin_memory={use_cuda} "
         f"amp={'bfloat16' if use_bf16 else ('float16+scaler' if use_amp else 'fp32')} "
-        f"value_loss_weight={args.value_loss_weight:g}",
+        f"value_loss_weight={args.value_loss_weight:g} "
+        f"lr={args.lr:g} dropout={args.dropout:g} weight_decay={args.weight_decay:g}",
         flush=True,
     )
 
@@ -2359,6 +2962,12 @@ def main() -> int:
                 "aux_res_valid": csr["aux_res_valid"][start:],
                 "policy_mask": csr["policy_mask"][start:],
                 "policy_targets": csr["policy_targets"][a_start:],
+                "val_mask": csr["val_mask"][start:],
+                "is_correction": csr["is_correction"][start:],
+                "entity_card_ids": csr["entity_card_ids"][e_start:],
+                "action_card_ids": csr["action_card_ids"][a_start:],
+                "priv_global": csr["priv_global"][start:],
+                "priv_valid": csr["priv_valid"][start:],
             }
             ds_stats = _validate_and_summarize_csr(
                 csr,
@@ -2417,6 +3026,66 @@ def main() -> int:
         flush=True,
     )
 
+    model_cfg = build_model_config(
+        args.arch_preset,
+        d_model=args.d_model,
+        nhead=args.nhead,
+        d_ff=args.d_ff,
+        num_layers=args.num_layers,
+        dropout=args.dropout,
+    )
+    use_card_text = bool(model_cfg.get("use_card_text_emb", False))
+    card_text_table: CardTextEmbTable | None = None
+    card_text_table_gpu: torch.Tensor | None = None
+    val_ent_card_idx: np.ndarray | None = None
+    val_act_card_idx: np.ndarray | None = None
+    tr_ent_card_idx: np.ndarray | None = None
+    tr_act_card_idx: np.ndarray | None = None
+    if use_card_text:
+        ct_path = Path(args.card_text_emb)
+        if ct_path.is_file():
+            card_text_table = CardTextEmbTable.from_npz(ct_path)
+            print(
+                f"[card-text] loaded {ct_path} cards={card_text_table.sorted_ids.size} "
+                f"dim={card_text_table.dim} encoder={card_text_table.meta.get('encoder', 'unknown')}",
+                flush=True,
+            )
+        else:
+            card_text_table = CardTextEmbTable.empty(int(model_cfg.get("card_text_emb_dim", CARD_TEXT_EMB_DIM)))
+            print(f"[card-text] WARNING: {ct_path} not found, using zero embeddings fallback", flush=True)
+        card_text_table_gpu = card_text_table.as_torch_table(device)
+        t_map0 = time.monotonic()
+        csr_ecids = csr.get("entity_card_ids")
+        csr_acids = csr.get("action_card_ids")
+        if csr_ecids is not None:
+            val_ent_card_idx = card_text_table.map_ids_to_indices(csr_ecids)
+        if csr_acids is not None:
+            val_act_card_idx = card_text_table.map_ids_to_indices(csr_acids)
+        if train_csr is csr:
+            tr_ent_card_idx = val_ent_card_idx
+            tr_act_card_idx = val_act_card_idx
+        else:
+            tr_ecids = train_csr.get("entity_card_ids")
+            tr_acids = train_csr.get("action_card_ids")
+            if tr_ecids is not None:
+                tr_ent_card_idx = card_text_table.map_ids_to_indices(tr_ecids)
+            if tr_acids is not None:
+                tr_act_card_idx = card_text_table.map_ids_to_indices(tr_acids)
+        ecids = csr_ecids
+        acids = csr_acids
+        e_nz = int((ecids > 0).sum()) if ecids is not None else 0
+        e_tot = int(ecids.size) if ecids is not None else 0
+        a_nz = int((acids > 0).sum()) if acids is not None else 0
+        a_tot = int(acids.size) if acids is not None else 0
+        print(
+            f"[card-text] pre-mapped int32 indices in {time.monotonic() - t_map0:.3f}s "
+            f"(table_gpu={tuple(card_text_table_gpu.shape)} {card_text_table_gpu.dtype}); "
+            f"nonzero coverage: entities={e_nz}/{e_tot} "
+            f"({(100.0 * e_nz / max(1, e_tot)):.1f}%) actions={a_nz}/{a_tot} "
+            f"({(100.0 * a_nz / max(1, a_tot)):.1f}%)",
+            flush=True,
+        )
+
     train_ds = YgoDataset(
         train_csr["globals"], train_csr["entities"], train_csr["entity_offsets"],
         train_csr["actions"], train_csr["action_offsets"], train_csr["action_idx"],
@@ -2429,6 +3098,13 @@ def main() -> int:
         aux_res_valid=train_csr.get("aux_res_valid"),
         policy_mask=train_csr.get("policy_mask"),
         policy_targets_flat=train_csr.get("policy_targets"),
+        entity_card_ids_flat=train_csr.get("entity_card_ids"),
+        action_card_ids_flat=train_csr.get("action_card_ids"),
+        entity_card_idx_flat=tr_ent_card_idx,
+        action_card_idx_flat=tr_act_card_idx,
+        card_text_table=card_text_table,
+        priv_global=train_csr.get("priv_global"),
+        priv_valid=train_csr.get("priv_valid"),
     )
     val_ds = YgoDataset(
         csr["globals"], csr["entities"], csr["entity_offsets"],
@@ -2441,6 +3117,13 @@ def main() -> int:
         aux_res_valid=csr.get("aux_res_valid"),
         policy_mask=csr.get("policy_mask"),
         policy_targets_flat=csr.get("policy_targets"),
+        entity_card_ids_flat=csr.get("entity_card_ids"),
+        action_card_ids_flat=csr.get("action_card_ids"),
+        entity_card_idx_flat=val_ent_card_idx,
+        action_card_idx_flat=val_act_card_idx,
+        card_text_table=card_text_table,
+        priv_global=csr.get("priv_global"),
+        priv_valid=csr.get("priv_valid"),
     )
     loader_common: Dict[str, object] = {
         "batch_size": args.batch_size,
@@ -2455,14 +3138,6 @@ def main() -> int:
     train_loader = DataLoader(train_ds, shuffle=True, **loader_common)
     val_loader = DataLoader(val_ds, shuffle=False, **loader_common)
 
-    model_cfg = build_model_config(
-        args.arch_preset,
-        d_model=args.d_model,
-        nhead=args.nhead,
-        d_ff=args.d_ff,
-        num_layers=args.num_layers,
-        dropout=args.dropout,
-    )
     model = YgoEntityPolicyValueNet(**model_cfg).to(device)
     param_count = sum(p.numel() for p in model.parameters())
     print(f"[model] YgoEntityPolicyValueNet ({args.arch_preset}) params={param_count:,} ({param_count / 1e6:.3f}M)", flush=True)
@@ -2498,8 +3173,43 @@ def main() -> int:
                             f"for lossless warm-start",
                             flush=True,
                         )
-            model.load_state_dict(src_state)
-            print(f"[init] initialized weights from {init_path}", flush=True)
+            # M19.1: Lossless zero-padded warm-start from v1 -> v2 (expands entity_in & action_proj inputs by +64)
+            v2_warmstart = False
+            for pk in ("entity_in.0.weight", "action_proj.0.weight"):
+                if pk in src_state and pk in model.state_dict():
+                    sw = src_state[pk]
+                    tw = model.state_dict()[pk]
+                    if sw.shape[0] == tw.shape[0] and sw.shape[1] < tw.shape[1]:
+                        padded = torch.zeros_like(tw, dtype=sw.dtype, device=sw.device)
+                        padded[:, : sw.shape[1]] = sw
+                        src_state[pk] = padded
+                        v2_warmstart = True
+                        print(
+                            f"[init] zero-padded {pk} ({sw.shape[1]} -> {tw.shape[1]}) "
+                            f"for lossless v1->v2 warm-start",
+                            flush=True,
+                        )
+            # M19.1/M19.2: Lossless warm-start allowing newly added text_proj and/or priv_critic keys
+            allow_missing_prefixes: List[str] = []
+            if v2_warmstart:
+                allow_missing_prefixes.extend(["entity_text_proj.", "action_text_proj."])
+            if bool(getattr(model, "use_priv_critic", False)):
+                allow_missing_prefixes.extend(["priv_encoder.", "priv_value_head."])
+            if allow_missing_prefixes:
+                missing, unexpected = model.load_state_dict(src_state, strict=False)
+                unexpected_missing = [k for k in missing if not k.startswith(tuple(allow_missing_prefixes))]
+                if unexpected or unexpected_missing:
+                    raise RuntimeError(
+                        f"warm-start mismatch: missing={unexpected_missing} unexpected={unexpected}"
+                    )
+                print(
+                    f"[init] initialized weights from {init_path} "
+                    f"(v2_expand={v2_warmstart}, new keys={len(missing)})",
+                    flush=True,
+                )
+            else:
+                model.load_state_dict(src_state)
+                print(f"[init] initialized weights from {init_path}", flush=True)
 
     if args.resume and latest_ckpt.exists():
         ckpt = torch.load(latest_ckpt, map_location=device, weights_only=False)
@@ -2541,7 +3251,9 @@ def main() -> int:
                 corr_stats.update(c_sel_st)
                 if c_sel.size > 0:
                     px_all, w_all = compute_correction_mastery_weights(
-                        model, corr_csr, device=device, batch_size=min(64, max(1, args.batch_size)), floor_w=0.05
+                        model, corr_csr, device=device, batch_size=min(64, max(1, args.batch_size)), floor_w=0.05,
+                        card_text_table=card_text_table,
+                        card_text_table_gpu=card_text_table_gpu,
                     )
                     sel_w = w_all[c_sel]
                     sel_px = px_all[c_sel]
@@ -2566,6 +3278,9 @@ def main() -> int:
                         val_mask=train_csr.get("val_mask"),
                         is_correction=train_csr.get("is_correction"),
                         sample_weight=train_sample_weight,
+                        entity_card_ids_flat=train_csr.get("entity_card_ids"),
+                        action_card_ids_flat=train_csr.get("action_card_ids"),
+                        card_text_table=card_text_table,
                     )
                     train_loader = DataLoader(train_ds, shuffle=True, **loader_common)
                 print(
@@ -2595,10 +3310,13 @@ def main() -> int:
         tr_pol_sum = 0.0
         tr_val_sum = 0.0
         tr_aux_sum = 0.0
+        tr_priv_sum = 0.0
+        tr_priv_valid_n = 0
         tr_n = 0
         tr_pol_valid_n = 0
         tr_soft_pol_n = 0
         use_aux_train = bool(getattr(model, "use_aux_heads", False)) and args.aux_loss_weight > 0.0
+        use_priv_train = bool(getattr(model, "use_priv_critic", False))
 
         for step, batch in enumerate(train_loader, start=1):
             g = batch["global"].to(device, non_blocking=True)
@@ -2612,25 +3330,31 @@ def main() -> int:
             ih = batch["is_human"].to(device, non_blocking=True)
             pm = batch["policy_mask"].to(device, non_blocking=True)
             tp = batch["policy_targets"].to(device, non_blocking=True)
-            if model.use_history:
-                h = batch["history"].to(device, non_blocking=True)
-                hm = batch["history_mask"].to(device, non_blocking=True)
+            et, at = _resolve_text_emb_batch(batch, device, use_card_text, card_text_table_gpu, non_blocking=True)
+            pg = batch["priv_global"].to(device, non_blocking=True) if (use_priv_train and "priv_global" in batch) else None
+            pv = batch["priv_valid"].to(device, non_blocking=True) if (use_priv_train and "priv_valid" in batch) else None
+            h_arg = batch["history"].to(device, non_blocking=True) if model.use_history else None
+            hm_arg = batch["history_mask"].to(device, non_blocking=True) if model.use_history else None
 
             optimizer.zero_grad(set_to_none=True)
             eff_mode = "uniform" if (args.policy_weight_mode == "advantage" and epoch == 1 and not args.init_from) else args.policy_weight_mode
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
-                aux_ht_logit = aux_res_pred = None
-                if model.use_history:
-                    if use_aux_train:
-                        logits, value, aux_ht_logit, aux_res_pred = model(g, e, em, a, am, h, hm, return_aux=True)
-                    else:
-                        logits, value = model(g, e, em, a, am, h, hm)
-                else:
-                    if use_aux_train:
-                        logits, value, aux_ht_logit, aux_res_pred = model(g, e, em, a, am, return_aux=True)
-                    else:
-                        logits, value = model(g, e, em, a, am)
-                total_l, pol_l, val_l, aux_l = compute_losses(
+                aux_ht_logit = aux_res_pred = v_priv = None
+                out = model(
+                    g, e, em, a, am, h_arg, hm_arg,
+                    return_aux=use_aux_train,
+                    entity_text_emb=et, action_text_emb=at,
+                    priv_global=pg,
+                    return_priv=use_priv_train,
+                )
+                logits, value = out[0], out[1]
+                cur = 2
+                if use_aux_train:
+                    aux_ht_logit, aux_res_pred = out[cur], out[cur + 1]
+                    cur += 2
+                if use_priv_train:
+                    v_priv = out[cur]
+                total_l, pol_l, val_l, aux_l, priv_l = compute_losses(
                     logits.float(), value.float(), ta, tz, ac,
                     weight_mode=eff_mode, adv_beta=args.adv_beta,
                     is_human=ih,
@@ -2651,10 +3375,14 @@ def main() -> int:
                     sample_weight=batch["sample_weight"].to(device, non_blocking=True),
                     correction_label_smoothing=args.correction_label_smoothing,
                     value_loss_weight=args.value_loss_weight,
+                    v_priv=v_priv if use_priv_train else None,
+                    priv_valid=pv if use_priv_train else None,
+                    priv_loss_weight=args.priv_loss_weight if use_priv_train else 0.0,
+                    priv_distill_alpha=args.priv_distill_alpha if use_priv_train else 0.0,
                 )
 
             # Single host-device sync to inspect all scalar losses
-            loss_vals = torch.stack((total_l.detach(), pol_l.detach(), val_l.detach(), aux_l.detach())).cpu().tolist()
+            loss_vals = torch.stack((total_l.detach(), pol_l.detach(), val_l.detach(), aux_l.detach(), priv_l.detach())).cpu().tolist()
             if not all(math.isfinite(v) for v in loss_vals):
                 aborted_reason = f"nan_or_inf_loss at epoch={epoch} step={step}"
                 print(f"[watchdog] FATAL: {aborted_reason}. Keeping last healthy checkpoint.", flush=True)
@@ -2687,6 +3415,9 @@ def main() -> int:
             tr_pol_sum += float(loss_vals[1]) * bsz
             tr_val_sum += float(loss_vals[2]) * bsz
             tr_aux_sum += float(loss_vals[3]) * bsz
+            tr_priv_sum += float(loss_vals[4]) * bsz
+            if pv is not None:
+                tr_priv_valid_n += int((pv > 0.5).sum().item())
             tr_n += bsz
             pol_v = (ac > 1) & (pm > 0.5)
             pv_cnt = int(pol_v.sum().item())
@@ -2698,6 +3429,8 @@ def main() -> int:
         train_pol = tr_pol_sum / max(1, tr_n)
         train_val = tr_val_sum / max(1, tr_n)
         train_aux = tr_aux_sum / max(1, tr_n)
+        train_priv = tr_priv_sum / max(1, tr_n)
+        train_priv_cov = tr_priv_valid_n / max(1, tr_n)
         pol_mask_ratio = tr_pol_valid_n / max(1, tr_n)
         soft_pol_ratio = tr_soft_pol_n / max(1, tr_pol_valid_n)
         val_metrics = evaluate(
@@ -2706,6 +3439,9 @@ def main() -> int:
             device,
             aux_loss_weight=args.aux_loss_weight if use_aux_train else 0.0,
             value_loss_weight=args.value_loss_weight,
+            priv_loss_weight=args.priv_loss_weight if use_priv_train else 0.0,
+            priv_distill_alpha=args.priv_distill_alpha if use_priv_train else 0.0,
+            card_text_table_gpu=card_text_table_gpu,
         )
         ep_s = time.monotonic() - ep_t0
         peak_mb = (torch.cuda.max_memory_allocated(device) / (1024 * 1024)) if use_cuda else 0.0
@@ -2716,12 +3452,17 @@ def main() -> int:
             "train_policy": round(train_pol, 5),
             "train_value": round(train_val, 5),
             "train_aux": round(train_aux, 5),
+            "train_priv": round(train_priv, 5),
+            "train_priv_cov": round(train_priv_cov, 4),
             "pol_mask_ratio": round(pol_mask_ratio, 4),
             "soft_pol_ratio": round(soft_pol_ratio, 4),
             "val_total": round(val_metrics["total_loss"], 5),
             "val_policy": round(val_metrics["policy_loss"], 5),
             "val_value": round(val_metrics["value_loss"], 5),
+            "val_mse": round(val_metrics["val_mse"], 5),
             "val_aux": round(val_metrics["aux_loss"], 5),
+            "val_priv": round(val_metrics["priv_value_loss"], 5),
+            "val_priv_cov": round(val_metrics["priv_valid_ratio"], 4),
             "val_policy_acc_multi": round(val_metrics["policy_acc_multi"], 4),
             "epoch_s": round(ep_s, 3),
             "peak_vram_mb": round(peak_mb, 2),
@@ -2730,9 +3471,11 @@ def main() -> int:
         print(
             f"[epoch {epoch:02d}/{args.epochs:02d}] "
             f"tr_tot={train_total:.4f} (pol={train_pol:.4f}, val={train_val:.4f}, aux={train_aux:.4f}, "
+            f"priv={train_priv:.4f}, priv_cov={train_priv_cov:.3f}, "
             f"pol_mask_ratio={pol_mask_ratio:.3f}, soft_pol_ratio={soft_pol_ratio:.3f}) | "
             f"va_tot={val_metrics['total_loss']:.4f} (pol={val_metrics['policy_loss']:.4f}, "
-            f"val={val_metrics['value_loss']:.4f}, aux={val_metrics['aux_loss']:.4f}, acc={val_metrics['policy_acc_multi']:.3f}) | "
+            f"va_val={val_metrics['val_mse']:.4f}, va_priv={val_metrics['priv_value_loss']:.4f}, "
+            f"aux={val_metrics['aux_loss']:.4f}, acc={val_metrics['policy_acc_multi']:.3f}) | "
             f"t={ep_s:.2f}s vram={peak_mb:.1f}MB",
             flush=True,
         )
@@ -2785,6 +3528,9 @@ def main() -> int:
         "adv_beta": args.adv_beta,
         "aux_loss_weight": args.aux_loss_weight,
         "value_loss_weight": args.value_loss_weight,
+        "priv_loss_weight": args.priv_loss_weight,
+        "priv_distill_alpha": args.priv_distill_alpha,
+        "priv_valid_ratio": ds_stats.get("priv_valid_ratio", 0.0),
         "init_from": args.init_from,
         "patience": args.patience,
         "onnx_tol": args.onnx_tol,

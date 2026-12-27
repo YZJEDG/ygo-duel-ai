@@ -24,6 +24,9 @@ struct TensorObservation {
     std::vector<std::array<float, kEntityFeatDim>> entity_feats;
     std::vector<std::array<float, kActionFeatDim>> action_feats;
     std::vector<std::array<float, kHistoryFeatDim>> history_feats;
+    // M19.1: FoW-safe public card IDs aligned 1:1 with entity_feats / action_feats (0 if hidden/masked/non-card)
+    std::vector<uint32_t> entity_card_ids;
+    std::vector<uint32_t> action_card_ids;
 
     nlohmann::json ToJson() const;
 };

@@ -42,7 +42,7 @@ import train_pv_smoke as tps
 
 # Exact constants matching src/decision/shm_pv_agent.h
 SHM_MAGIC = 0x59474F4D  # "YGOM" LE
-SHM_PROTOCOL_VERSION = 1
+SHM_PROTOCOL_VERSION = 2
 SHM_MAX_SLOTS = 32
 SHM_GLOBAL_DIM = 80
 SHM_ENTITY_DIM = 49
@@ -51,6 +51,7 @@ SHM_HISTORY_DIM = 24
 SHM_MAX_ENTITIES = 96
 SHM_MAX_ACTIONS = 256
 SHM_MAX_HISTORY = 16
+SHM_CARD_TEXT_DIM = 64
 
 SLOT_IDLE = 0
 SLOT_REQ_READY = 1
@@ -79,7 +80,11 @@ OFF_ACTIONS = OFF_ENTITIES + BYTES_ENTITIES
 BYTES_ACTIONS = SHM_MAX_ACTIONS * SHM_ACTION_DIM * 4
 OFF_HISTORY = OFF_ACTIONS + BYTES_ACTIONS
 BYTES_HISTORY = SHM_MAX_HISTORY * SHM_HISTORY_DIM * 4
-OFF_RESP_LOGITS = OFF_HISTORY + BYTES_HISTORY
+OFF_ENT_CARD_IDS = OFF_HISTORY + BYTES_HISTORY
+BYTES_ENT_CARD_IDS = SHM_MAX_ENTITIES * 4
+OFF_ACT_CARD_IDS = OFF_ENT_CARD_IDS + BYTES_ENT_CARD_IDS
+BYTES_ACT_CARD_IDS = SHM_MAX_ACTIONS * 4
+OFF_RESP_LOGITS = OFF_ACT_CARD_IDS + BYTES_ACT_CARD_IDS
 BYTES_RESP_LOGITS = SHM_MAX_ACTIONS * 4
 SLOT_STRIDE = OFF_RESP_LOGITS + BYTES_RESP_LOGITS
 assert SLOT_STRIDE % 64 == 0, f"Slot stride not 64B-aligned: {SLOT_STRIDE}"
@@ -210,6 +215,8 @@ class Win32ShmTransport:
         self.slot_e = []
         self.slot_a = []
         self.slot_h = []
+        self.slot_ecids = []
+        self.slot_acids = []
         self.slot_resp_logits = []
 
         raw_buf = (ctypes.c_uint8 * TOTAL_SHM_BYTES).from_address(self.base_addr)
@@ -240,6 +247,12 @@ class Win32ShmTransport:
                 np.frombuffer(full_u8[off + OFF_HISTORY : off + OFF_HISTORY + BYTES_HISTORY], dtype=np.float32).reshape(
                     SHM_MAX_HISTORY, SHM_HISTORY_DIM
                 )
+            )
+            self.slot_ecids.append(
+                np.frombuffer(full_u8[off + OFF_ENT_CARD_IDS : off + OFF_ENT_CARD_IDS + BYTES_ENT_CARD_IDS], dtype=np.uint32)
+            )
+            self.slot_acids.append(
+                np.frombuffer(full_u8[off + OFF_ACT_CARD_IDS : off + OFF_ACT_CARD_IDS + BYTES_ACT_CARD_IDS], dtype=np.uint32)
             )
             self.slot_resp_logits.append(
                 np.frombuffer(full_u8[off + OFF_RESP_LOGITS : off + OFF_RESP_LOGITS + BYTES_RESP_LOGITS], dtype=np.float32)
@@ -335,14 +348,36 @@ def _parse_model_specs(raw_specs: List[str]) -> Dict[int, Path]:
 
 def _load_model(path: Path, device: torch.device, fallback_arch: str) -> Tuple[torch.nn.Module, dict]:
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    state = ckpt["model_state"] if "model_state" in ckpt else ckpt
     if "model_config" in ckpt and isinstance(ckpt["model_config"], dict):
         cfg = dict(ckpt["model_config"])
     else:
-        arch = str(ckpt.get("arch_preset", fallback_arch))
+        arch = str(ckpt.get("arch_preset", ""))
+        if not arch:
+            # Auto-detect v1 vs v2 from state_dict keys/shapes when legacy ckpt omits model_config
+            if isinstance(state, dict) and "entity_text_proj.0.weight" in state:
+                arch = "entity_crossattn_v2"
+            elif (
+                isinstance(state, dict)
+                and "entity_in.0.weight" in state
+                and getattr(state["entity_in.0.weight"], "shape", (0, 0))[1] == SHM_ENTITY_DIM
+            ):
+                arch = "entity_crossattn_v1"
+            else:
+                arch = fallback_arch
         cfg = tps.build_model_config(arch)
+    # M19.2: Strictly drop training-only privileged critic modules/weights during inference.
+    cfg["use_priv_critic"] = False
+    if isinstance(state, dict):
+        state = {
+            k: v
+            for k, v in state.items()
+            if not k.startswith(("priv_encoder.", "priv_value_head."))
+        }
     model = tps.YgoEntityPolicyValueNet(**cfg)
-    state = ckpt["model_state"] if "model_state" in ckpt else ckpt
-    model.load_state_dict(state)
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(f"Model load mismatch for {path}: missing={missing} unexpected={unexpected}")
     model.to(device)
     model.eval()
     return model, cfg
@@ -370,11 +405,15 @@ class _GraphBucketEntry:
         a_bkt: int,
         h_bkt: int,
         device: torch.device,
+        use_card_text: bool = False,
+        card_text_dim: int = SHM_CARD_TEXT_DIM,
     ) -> None:
         self.b_bkt = b_bkt
         self.e_bkt = e_bkt
         self.a_bkt = a_bkt
         self.h_bkt = h_bkt
+        self.use_card_text = use_card_text
+        self.card_text_dim = card_text_dim
 
         # Contiguous pinned host buffers for fast DMA H2D / D2H transfers (zero per-req alloc)
         self.pin_g = torch.zeros((b_bkt, SHM_GLOBAL_DIM), dtype=torch.float32, pin_memory=True)
@@ -384,6 +423,13 @@ class _GraphBucketEntry:
         self.pin_am = torch.zeros((b_bkt, a_bkt), dtype=torch.bool, pin_memory=True)
         self.pin_h = torch.zeros((b_bkt, h_bkt, SHM_HISTORY_DIM), dtype=torch.float32, pin_memory=True)
         self.pin_hm = torch.zeros((b_bkt, h_bkt), dtype=torch.bool, pin_memory=True)
+        if use_card_text:
+            self.pin_et = torch.zeros((b_bkt, e_bkt, card_text_dim), dtype=torch.float32, pin_memory=True)
+            self.pin_at = torch.zeros((b_bkt, a_bkt, card_text_dim), dtype=torch.float32, pin_memory=True)
+            self.pin_et_np = self.pin_et.numpy()
+            self.pin_at_np = self.pin_at.numpy()
+        else:
+            self.pin_et = self.pin_at = self.pin_et_np = self.pin_at_np = None
 
         self.pin_g_np = self.pin_g.numpy()
         self.pin_e_np = self.pin_e.numpy()
@@ -406,6 +452,11 @@ class _GraphBucketEntry:
         self.gpu_am = torch.ones((b_bkt, a_bkt), dtype=torch.bool, device=device)
         self.gpu_h = torch.zeros((b_bkt, h_bkt, SHM_HISTORY_DIM), dtype=torch.float32, device=device)
         self.gpu_hm = torch.ones((b_bkt, h_bkt), dtype=torch.bool, device=device)
+        if use_card_text:
+            self.gpu_et = torch.zeros((b_bkt, e_bkt, card_text_dim), dtype=torch.float32, device=device)
+            self.gpu_at = torch.zeros((b_bkt, a_bkt, card_text_dim), dtype=torch.float32, device=device)
+        else:
+            self.gpu_et = self.gpu_at = None
 
         self.graph: Optional[torch.cuda.CUDAGraph] = None
         self.gpu_logits: Optional[torch.Tensor] = None
@@ -429,7 +480,9 @@ class CudaGraphBucketCache:
 
     def _capture(self, key: Tuple[int, int, int, int], model: torch.nn.Module) -> Optional[_GraphBucketEntry]:
         _mid, b_bkt, e_bkt, a_bkt = key
-        entry = _GraphBucketEntry(b_bkt, e_bkt, a_bkt, SHM_MAX_HISTORY, self.device)
+        use_ct = bool(getattr(model, "use_card_text_emb", False))
+        ct_dim = int(getattr(model, "card_text_emb_dim", SHM_CARD_TEXT_DIM))
+        entry = _GraphBucketEntry(b_bkt, e_bkt, a_bkt, SHM_MAX_HISTORY, self.device, use_card_text=use_ct, card_text_dim=ct_dim)
         try:
             with torch.inference_mode():
                 with torch.cuda.stream(self.stream):
@@ -446,6 +499,8 @@ class CudaGraphBucketCache:
                             entry.gpu_hm,
                             self.precision,
                             self.device,
+                            et_t=entry.gpu_et,
+                            at_t=entry.gpu_at,
                         )
                     self.stream.synchronize()
 
@@ -462,6 +517,8 @@ class CudaGraphBucketCache:
                             entry.gpu_hm,
                             self.precision,
                             self.device,
+                            et_t=entry.gpu_et,
+                            at_t=entry.gpu_at,
                         )
                     self.stream.synchronize()
             entry.graph = graph
@@ -512,6 +569,9 @@ class CudaGraphBucketCache:
                 entry.gpu_am.copy_(entry.pin_am, non_blocking=True)
                 entry.gpu_h.copy_(entry.pin_h, non_blocking=True)
                 entry.gpu_hm.copy_(entry.pin_hm, non_blocking=True)
+                if entry.use_card_text and entry.gpu_et is not None and entry.pin_et is not None:
+                    entry.gpu_et.copy_(entry.pin_et, non_blocking=True)
+                    entry.gpu_at.copy_(entry.pin_at, non_blocking=True)
             entry.graph.replay()
             if h2d_and_d2h:
                 entry.pin_logits.copy_(entry.gpu_logits, non_blocking=True)
@@ -545,14 +605,23 @@ def _forward_batch(
     hm_t: torch.Tensor,
     precision: str,
     device: torch.device,
+    et_t: Optional[torch.Tensor] = None,
+    at_t: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    use_ct = bool(getattr(model, "use_card_text_emb", False))
     with torch.inference_mode():
         if device.type == "cuda" and precision in ("bf16", "fp16"):
             amp_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                out = model(g_t, e_t, em_t, a_t, am_t, h_t, hm_t)
+                if use_ct:
+                    out = model(g_t, e_t, em_t, a_t, am_t, h_t, hm_t, entity_text_emb=et_t, action_text_emb=at_t)
+                else:
+                    out = model(g_t, e_t, em_t, a_t, am_t, h_t, hm_t)
         else:
-            out = model(g_t, e_t, em_t, a_t, am_t, h_t, hm_t)
+            if use_ct:
+                out = model(g_t, e_t, em_t, a_t, am_t, h_t, hm_t, entity_text_emb=et_t, action_text_emb=at_t)
+            else:
+                out = model(g_t, e_t, em_t, a_t, am_t, h_t, hm_t)
     # Model returns (logits, value) or (logits, value, aux_dict)
     logits = out[0].float()
     value = out[1].float()
@@ -571,6 +640,7 @@ def main() -> int:
     parser.add_argument("--heartbeat-ms", type=int, default=200, help="Heartbeat update interval in ms")
     parser.add_argument("--exit-on-stdin-eof", action="store_true", help="Exit cleanly if parent closes stdin")
     parser.add_argument("--no-priority-boost", action="store_true")
+    parser.add_argument("--card-text-emb", type=str, default=str(tps.DEFAULT_CARD_TEXT_EMB_NPZ))
     parser.add_argument(
         "--cuda-graph",
         dest="cuda_graph",
@@ -652,6 +722,9 @@ def main() -> int:
     buf_am = np.zeros((SHM_MAX_SLOTS, SHM_MAX_ACTIONS), dtype=np.bool_)
     buf_h = np.zeros((SHM_MAX_SLOTS, SHM_MAX_HISTORY, SHM_HISTORY_DIM), dtype=np.float32)
     buf_hm = np.zeros((SHM_MAX_SLOTS, SHM_MAX_HISTORY), dtype=np.bool_)
+    buf_et = np.zeros((SHM_MAX_SLOTS, SHM_MAX_ENTITIES, SHM_CARD_TEXT_DIM), dtype=np.float32)
+    buf_at = np.zeros((SHM_MAX_SLOTS, SHM_MAX_ACTIONS, SHM_CARD_TEXT_DIM), dtype=np.float32)
+    card_text_table: Optional[tps.CardTextEmbTable] = None
 
     try:
         if device.type == "cuda":
@@ -659,6 +732,10 @@ def main() -> int:
         for mid, mpath in sorted(model_paths.items()):
             mod, cfg = _load_model(mpath, device, args.arch_preset)
             models[mid] = mod
+            use_ct_m = bool(getattr(mod, "use_card_text_emb", False))
+            if use_ct_m and card_text_table is None:
+                ct_p = Path(args.card_text_emb)
+                card_text_table = tps.CardTextEmbTable.from_npz(ct_p) if ct_p.is_file() else tps.CardTextEmbTable.empty(SHM_CARD_TEXT_DIM)
             # Warmup once on CUDA to avoid first-batch kernel compilation jitter during self-play.
             wg = torch.zeros((1, SHM_GLOBAL_DIM), dtype=torch.float32, device=device)
             we = torch.zeros((1, 8, SHM_ENTITY_DIM), dtype=torch.float32, device=device)
@@ -667,7 +744,9 @@ def main() -> int:
             wam = torch.ones((1, 4), dtype=torch.bool, device=device)
             wh = torch.zeros((1, 4, SHM_HISTORY_DIM), dtype=torch.float32, device=device)
             whm = torch.ones((1, 4), dtype=torch.bool, device=device)
-            _forward_batch(mod, wg, we, wem, wa, wam, wh, whm, args.precision, device)
+            wet = torch.zeros((1, 8, SHM_CARD_TEXT_DIM), dtype=torch.float32, device=device) if use_ct_m else None
+            wat = torch.zeros((1, 4, SHM_CARD_TEXT_DIM), dtype=torch.float32, device=device) if use_ct_m else None
+            _forward_batch(mod, wg, we, wem, wa, wam, wh, whm, args.precision, device, et_t=wet, at_t=wat)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
             if use_cuda_graph:
@@ -790,6 +869,12 @@ def main() -> int:
                     e_np = entry.pin_e_np
                     a_np = entry.pin_a_np
                     h_np = entry.pin_h_np
+                    et_np = entry.pin_et_np
+                    at_np = entry.pin_at_np
+                    if et_np is not None:
+                        et_np.fill(0.0)
+                    if at_np is not None:
+                        at_np.fill(0.0)
 
                     for row, sid in enumerate(valid_sids):
                         g_np[row] = shm.slot_g[sid]
@@ -799,9 +884,13 @@ def main() -> int:
                         if ne > 0:
                             e_np[row, :ne] = shm.slot_e[sid][:ne]
                             em_np[row, :ne] = True
+                            if et_np is not None and card_text_table is not None:
+                                et_np[row, :ne] = card_text_table.lookup(shm.slot_ecids[sid][:ne])
                         if na > 0:
                             a_np[row, :na] = shm.slot_a[sid][:na]
                             am_np[row, :na] = True
+                            if at_np is not None and card_text_table is not None:
+                                at_np[row, :na] = card_text_table.lookup(shm.slot_acids[sid][:na])
                         if nh > 0:
                             h_np[row, :nh] = shm.slot_h[sid][:nh]
                             hm_np[row, :nh] = True
@@ -834,6 +923,13 @@ def main() -> int:
                     a_slice.fill(0.0)
                     h_slice.fill(0.0)
                     g_slice = buf_g[:bsz, :]
+                    use_ct_e = bool(getattr(mod, "use_card_text_emb", False))
+                    et_slice = buf_et[:bsz, :max_e, :] if use_ct_e else None
+                    at_slice = buf_at[:bsz, :max_a, :] if use_ct_e else None
+                    if et_slice is not None:
+                        et_slice.fill(0.0)
+                    if at_slice is not None:
+                        at_slice.fill(0.0)
 
                     for row, sid in enumerate(valid_sids):
                         g_slice[row] = shm.slot_g[sid]
@@ -843,9 +939,13 @@ def main() -> int:
                         if ne > 0:
                             e_slice[row, :ne] = shm.slot_e[sid][:ne]
                             em_slice[row, :ne] = True
+                            if et_slice is not None and card_text_table is not None:
+                                et_slice[row, :ne] = card_text_table.lookup(shm.slot_ecids[sid][:ne])
                         if na > 0:
                             a_slice[row, :na] = shm.slot_a[sid][:na]
                             am_slice[row, :na] = True
+                            if at_slice is not None and card_text_table is not None:
+                                at_slice[row, :na] = card_text_table.lookup(shm.slot_acids[sid][:na])
                         if nh > 0:
                             h_slice[row, :nh] = shm.slot_h[sid][:nh]
                             hm_slice[row, :nh] = True
@@ -858,8 +958,11 @@ def main() -> int:
                         am_t = torch.from_numpy(am_slice).to(device)
                         h_t = torch.from_numpy(h_slice).to(device)
                         hm_t = torch.from_numpy(hm_slice).to(device)
+                        et_t = torch.from_numpy(et_slice).to(device) if et_slice is not None else None
+                        at_t = torch.from_numpy(at_slice).to(device) if at_slice is not None else None
                         logits_t, val_t = _forward_batch(
-                            mod, g_t, e_t, em_t, a_t, am_t, h_t, hm_t, args.precision, device
+                            mod, g_t, e_t, em_t, a_t, am_t, h_t, hm_t, args.precision, device,
+                            et_t=et_t, at_t=at_t,
                         )
                         logits_np = logits_t.cpu().numpy()
                         val_np = val_t.cpu().numpy()

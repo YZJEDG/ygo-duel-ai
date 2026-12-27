@@ -7,8 +7,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -105,6 +108,117 @@ uint32_t SampleFromLogits(const std::vector<float>& logits, float temperature, u
     }
     return static_cast<uint32_t>(probs.size() - 1);
 }
+
+// M19.1: Zero-dependency IEEE-754 float16 -> float32 decoder & shared binary lookup cache
+float HalfToFloat(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16;
+    const uint32_t exp = (h >> 10) & 0x1FU;
+    const uint32_t mant = h & 0x03FFU;
+    uint32_t f_bits = 0U;
+    if (exp == 0U) {
+        if (mant == 0U) {
+            f_bits = sign;
+        } else {
+            uint32_t e = 127U - 14U;
+            uint32_t m = mant;
+            while ((m & 0x0400U) == 0U) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFU;
+            f_bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31U) {
+        f_bits = sign | 0x7F800000U | (mant << 13);
+    } else {
+        f_bits = sign | ((exp + (127U - 15U)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f_bits, sizeof(float));
+    return std::isfinite(out) ? out : 0.0f;
+}
+
+class CardTextEmbBinCache {
+public:
+    static const CardTextEmbBinCache& Instance() {
+        static std::once_flag flag;
+        static CardTextEmbBinCache inst;
+        std::call_once(flag, []() { inst.LoadDefault(); });
+        return inst;
+    }
+
+    bool Loaded() const { return !card_ids_.empty() && dim_ > 0; }
+    size_t Dim() const { return dim_; }
+
+    void FillVector(uint32_t card_code, float* dst, size_t dst_dim) const {
+        const uint32_t masked = card_code & 0x7FFFFFFFU;
+        if (masked == 0U || masked > 0x7FFFFFFFU || card_ids_.empty() || dim_ == 0) {
+            std::fill_n(dst, dst_dim, 0.0f);
+            return;
+        }
+        const int32_t key = static_cast<int32_t>(masked);
+        const auto it = std::lower_bound(card_ids_.begin(), card_ids_.end(), key);
+        if (it == card_ids_.end() || *it != key) {
+            std::fill_n(dst, dst_dim, 0.0f);
+            return;
+        }
+        const size_t row = static_cast<size_t>(it - card_ids_.begin());
+        const size_t copy_d = std::min<size_t>(dim_, dst_dim);
+        std::copy_n(embs_.data() + row * dim_, copy_d, dst);
+        if (copy_d < dst_dim) {
+            std::fill(dst + copy_d, dst + dst_dim, 0.0f);
+        }
+    }
+
+private:
+    void LoadDefault() {
+        const std::array<std::string, 3> candidates = {
+            "data/cache/card_text_emb.bin",
+            "../data/cache/card_text_emb.bin",
+            "ygo-duel-ai/data/cache/card_text_emb.bin"
+        };
+        for (const auto& p : candidates) {
+            if (TryLoad(p)) {
+                return;
+            }
+        }
+    }
+
+    bool TryLoad(const std::string& path) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            return false;
+        }
+        char magic[4] = {};
+        uint32_t version = 0, dim = 0, count = 0;
+        ifs.read(magic, 4);
+        ifs.read(reinterpret_cast<char*>(&version), 4);
+        ifs.read(reinterpret_cast<char*>(&dim), 4);
+        ifs.read(reinterpret_cast<char*>(&count), 4);
+        if (!ifs || std::memcmp(magic, "YGTE", 4) != 0 || version != 1U || dim == 0U || dim > 512U || count == 0U) {
+            return false;
+        }
+        std::vector<int32_t> cids(count);
+        ifs.read(reinterpret_cast<char*>(cids.data()), static_cast<std::streamsize>(count) * 4);
+        std::vector<uint16_t> raw(static_cast<size_t>(count) * dim);
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()) * 2);
+        if (!ifs) {
+            return false;
+        }
+        std::vector<float> decoded(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            decoded[i] = HalfToFloat(raw[i]);
+        }
+        card_ids_ = std::move(cids);
+        embs_ = std::move(decoded);
+        dim_ = static_cast<size_t>(dim);
+        return true;
+    }
+
+    std::vector<int32_t> card_ids_;
+    std::vector<float> embs_;
+    size_t dim_ = 0;
+};
 
 } // namespace
 
@@ -309,9 +423,13 @@ bool OnnxPolicyValueModel::Load(const std::string& model_path, std::string* err_
         expected_global_dim_ = 32;
         expected_entity_dim_ = 48;
         expected_action_dim_ = 32;
+        expected_card_text_dim_ = 64;
         has_history_input_ = false;
+        has_card_text_input_ = false;
         bool saw_history = false;
         bool saw_history_mask = false;
+        bool saw_ent_text = false;
+        bool saw_act_text = false;
         Ort::AllocatorWithDefaultOptions allocator;
         const size_t n_inputs = impl_->session->GetInputCount();
         for (size_t i = 0; i < n_inputs; ++i) {
@@ -342,9 +460,20 @@ bool OnnxPolicyValueModel::Load(const std::string& model_path, std::string* err_
                 saw_history = true;
             } else if (in_name == "history_mask") {
                 saw_history_mask = true;
+            } else if (in_name == "entity_text_emb") {
+                saw_ent_text = true;
+                const auto ti = impl_->session->GetInputTypeInfo(i);
+                const auto si = ti.GetTensorTypeAndShapeInfo();
+                const auto shape = si.GetShape();
+                if (shape.size() >= 3 && shape[2] > 0) {
+                    expected_card_text_dim_ = static_cast<size_t>(shape[2]);
+                }
+            } else if (in_name == "action_text_emb") {
+                saw_act_text = true;
             }
         }
         has_history_input_ = saw_history && saw_history_mask;
+        has_card_text_input_ = saw_ent_text && saw_act_text;
         impl_->loaded = true;
         return true;
     } catch (const std::exception& e) {
@@ -424,10 +553,16 @@ OnnxEvalResult OnnxPolicyValueModel::Evaluate(const TensorObservation& obs) cons
     std::array<int64_t, 3> h_shape = {1, static_cast<int64_t>(nh), static_cast<int64_t>(kHistoryFeatDim)};
     std::array<int64_t, 2> hm_shape = {1, static_cast<int64_t>(nh)};
 
+    std::vector<float> et_buf;
+    std::vector<float> at_buf;
+    std::array<int64_t, 3> et_shape = {1, static_cast<int64_t>(ne), static_cast<int64_t>(expected_card_text_dim_)};
+    std::array<int64_t, 3> at_shape = {1, static_cast<int64_t>(na), static_cast<int64_t>(expected_card_text_dim_)};
+
     std::vector<Ort::Value> inputs;
     std::vector<const char*> input_names;
-    inputs.reserve(has_history_input_ ? 7 : 5);
-    input_names.reserve(has_history_input_ ? 7 : 5);
+    const size_t n_reserve = 5 + (has_history_input_ ? 2 : 0) + (has_card_text_input_ ? 2 : 0);
+    inputs.reserve(n_reserve);
+    input_names.reserve(n_reserve);
 
     inputs.push_back(Ort::Value::CreateTensor<float>(*impl_->mem_info, g_buf.data(), g_buf.size(), g_shape.data(), g_shape.size()));
     input_names.push_back("global");
@@ -458,6 +593,28 @@ OnnxEvalResult OnnxPolicyValueModel::Evaluate(const TensorObservation& obs) cons
         input_names.push_back("history");
         inputs.push_back(Ort::Value::CreateTensor<bool>(*impl_->mem_info, reinterpret_cast<bool*>(hm_buf.data()), hm_buf.size(), hm_shape.data(), hm_shape.size()));
         input_names.push_back("history_mask");
+    }
+
+    if (has_card_text_input_) {
+        const auto& ct_cache = CardTextEmbBinCache::Instance();
+        et_buf.assign(ne * expected_card_text_dim_, 0.0f);
+        at_buf.assign(na * expected_card_text_dim_, 0.0f);
+        if (has_entities && ct_cache.Loaded()) {
+            for (size_t i = 0; i < obs.entity_feats.size(); ++i) {
+                const uint32_t cid = (i < obs.entity_card_ids.size()) ? obs.entity_card_ids[i] : 0U;
+                ct_cache.FillVector(cid, et_buf.data() + i * expected_card_text_dim_, expected_card_text_dim_);
+            }
+        }
+        if (has_actions && ct_cache.Loaded()) {
+            for (size_t i = 0; i < obs.action_feats.size(); ++i) {
+                const uint32_t cid = (i < obs.action_card_ids.size()) ? obs.action_card_ids[i] : 0U;
+                ct_cache.FillVector(cid, at_buf.data() + i * expected_card_text_dim_, expected_card_text_dim_);
+            }
+        }
+        inputs.push_back(Ort::Value::CreateTensor<float>(*impl_->mem_info, et_buf.data(), et_buf.size(), et_shape.data(), et_shape.size()));
+        input_names.push_back("entity_text_emb");
+        inputs.push_back(Ort::Value::CreateTensor<float>(*impl_->mem_info, at_buf.data(), at_buf.size(), at_shape.data(), at_shape.size()));
+        input_names.push_back("action_text_emb");
     }
 
     static constexpr const char* kOutputNames[2] = {

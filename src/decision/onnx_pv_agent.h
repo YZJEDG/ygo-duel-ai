@@ -69,6 +69,7 @@ public:
     size_t ExpectedEntityDim() const override { return expected_entity_dim_; }
     size_t ExpectedActionDim() const override { return expected_action_dim_; }
     bool HasHistoryInput() const override { return has_history_input_; }
+    bool HasCardTextInput() const { return has_card_text_input_; }
     OnnxEvalResult Evaluate(const TensorObservation& obs) const override;
 
     static bool IsCompiledWithOnnxRuntime();
@@ -79,7 +80,9 @@ private:
     size_t expected_global_dim_ = 32;
     size_t expected_entity_dim_ = 48;
     size_t expected_action_dim_ = 32;
+    size_t expected_card_text_dim_ = 64;
     bool has_history_input_ = false;
+    bool has_card_text_input_ = false;
 };
 
 class OnnxPolicyValueAgent : public IDecisionAgent {

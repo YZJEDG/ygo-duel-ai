@@ -111,8 +111,12 @@ constexpr uint8_t kMsgStartId = 4;
 constexpr uint8_t kMsgUpdateDataId = 6;
 constexpr uint8_t kMsgTagSwapId = 161;
 constexpr uint32_t kUpdateDataQueryFlags =
-    QUERY_CODE | QUERY_POSITION | QUERY_LEVEL | QUERY_RANK |
-    QUERY_ATTACK | QUERY_DEFENSE | QUERY_STATUS | QUERY_LINK;
+    QUERY_CODE | QUERY_POSITION | QUERY_ALIAS | QUERY_TYPE |
+    QUERY_LEVEL | QUERY_RANK | QUERY_ATTRIBUTE | QUERY_RACE |
+    QUERY_ATTACK | QUERY_DEFENSE | QUERY_BASE_ATTACK | QUERY_BASE_DEFENSE |
+    QUERY_REASON | QUERY_EQUIP_CARD | QUERY_TARGET_CARD | QUERY_OVERLAY_CARD |
+    QUERY_COUNTERS | QUERY_OWNER | QUERY_STATUS | QUERY_LSCALE |
+    QUERY_RSCALE | QUERY_LINK;
 
 struct HostCoreEnv {
     std::unordered_map<uint32_t, card_data> cards;
@@ -747,6 +751,9 @@ void SendUpdateDataForViewer(SocketHandle fd, intptr_t pduel, uint8_t viewer, ui
             msg_body.push_back(p);
             msg_body.push_back(loc);
             SanitizeUpdateDataForViewer(qbuf.data(), static_cast<size_t>(qlen), p, loc, viewer, msg_body);
+            if (msg_body.size() + 2U > 65535U) {
+                continue;
+            }
             if (SendGameMsg(fd, kMsgUpdateDataId, msg_body.data(), msg_body.size()) && sent_counter) {
                 ++(*sent_counter);
             }
@@ -3313,9 +3320,10 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                     }
                 };
                 auto wait_response_from = [&](LobbyClient* target, uint8_t core_p) -> bool {
-                    uint8_t tl[3]{};
+                    // Standard YGOPro STOC_TimeLimit layout: [player:u8][pad:u8=0][left_time:u16 LE] (4 bytes)
+                    uint8_t tl[4]{};
                     tl[0] = core_p;
-                    std::memcpy(tl + 1, &cfg.time_limit, 2);
+                    std::memcpy(tl + 2, &cfg.time_limit, 2);
                     broadcast(kStocTimeLimit, tl, sizeof(tl));
                     while (!game_ended && !stop_flag.load()) {
                         drain_pending();
@@ -3400,6 +3408,10 @@ int RunTcpLobbyMode(const TcpLobbyConfig& cfg) {
                                 recorded_responses.pop_back();
                             }
                             ++retry_streak;
+                            std::cerr << "[tcp_lobby retry] room=" << room->room_key
+                                      << " streak=" << retry_streak
+                                      << " player=" << static_cast<int>(last_decision_core_p)
+                                      << " steps=" << game_steps << "\n";
                             if (retry_streak > 32) { game_ended = true; break; }
                             LobbyClient* target = active_client_for_core(last_decision_core_p);
                             if (target && !target->closed) {

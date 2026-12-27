@@ -13,7 +13,7 @@ set "PY_EXE=%REPO_DIR%\.venv\Scripts\python.exe"
 if not exist "%PY_EXE%" set "PY_EXE=python"
 
 set "WEBUI_PORT=18765"
-set "TRAIN_DIR=data/selfplay/m13_arch"
+set "TRAIN_DIR=data/selfplay/m19_text_v2"
 set "NO_OPEN=0"
 set "HAS_PORT_ARG=0"
 for %%A in (%*) do (
@@ -30,7 +30,7 @@ if "%HAS_PORT_ARG%"=="0" (
     )
 )
 
-echo === ygo-duel-ai WebUI (M13-M18) ===
+echo === ygo-duel-ai WebUI (M19) ===
 echo TrainDir : %TRAIN_DIR%
 echo URL      : http://127.0.0.1:%WEBUI_PORT%/
 echo Tabs     : train monitor / replay correction / mistake notebook / decks + DIY sandbox

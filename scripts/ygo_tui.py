@@ -668,6 +668,11 @@ def scan_models(repo_root: Path = REPO_ROOT) -> List[str]:
         repo_root / "models",
     ]
     if patterns[0].is_dir():
+        for p in sorted(patterns[0].rglob("lobby_*.onnx")):
+            rel = p.resolve().relative_to(repo_root.resolve()).as_posix()
+            if rel not in seen:
+                seen.add(rel)
+                found.append(rel)
         for p in sorted(patterns[0].rglob("champion.onnx")):
             rel = p.resolve().relative_to(repo_root.resolve()).as_posix()
             if rel not in seen:
@@ -970,6 +975,7 @@ class BridgeSession:
         rec_dir_abs = str(_resolve_path(rec_dir))
         deck_arg = str(self.cfg.get("deck", DEFAULT_DECK) or DEFAULT_DECK)
         model_arg = str(self.cfg.get("model", DEFAULT_MODEL) or DEFAULT_MODEL)
+        harness_arg = str(self.cfg.get("harness", "") or str(DEFAULT_HARNESS))
         cdb_arg = str(self.cfg.get("cdb_path", "") or str(DEFAULT_CDB))
         extra_script_arg = str(self.cfg.get("extra_script_dir", "") or "")
         card_ir_arg = str(self.cfg.get("card_ir", "") or "")
@@ -985,7 +991,7 @@ class BridgeSession:
             "--name", str(self.cfg.get("name", "YGO_AI")),
             "--deck", deck_arg,
             "--model", model_arg,
-            "--harness", str(DEFAULT_HARNESS),
+            "--harness", harness_arg,
             "--cdb", cdb_arg,
             "--mode", bridge_mode,
             "--persona", persona_arg,

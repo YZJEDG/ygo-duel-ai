@@ -76,6 +76,8 @@ struct ShmPvConnection::Impl {
     float* entities_ptr = nullptr;
     float* actions_ptr = nullptr;
     float* history_ptr = nullptr;
+    uint32_t* ent_card_ids_ptr = nullptr;
+    uint32_t* act_card_ids_ptr = nullptr;
     float* resp_logits_ptr = nullptr;
 
     ~Impl() {
@@ -106,6 +108,8 @@ struct ShmPvConnection::Impl {
         entities_ptr = nullptr;
         actions_ptr = nullptr;
         history_ptr = nullptr;
+        ent_card_ids_ptr = nullptr;
+        act_card_ids_ptr = nullptr;
         resp_logits_ptr = nullptr;
     }
 };
@@ -199,6 +203,8 @@ bool ShmPvConnection::Connect(const std::string& shm_name,
     impl_->entities_ptr = reinterpret_cast<float*>(impl_->slot_base + kShmOffsetEntities);
     impl_->actions_ptr = reinterpret_cast<float*>(impl_->slot_base + kShmOffsetActions);
     impl_->history_ptr = reinterpret_cast<float*>(impl_->slot_base + kShmOffsetHistory);
+    impl_->ent_card_ids_ptr = reinterpret_cast<uint32_t*>(impl_->slot_base + kShmOffsetEntCardIds);
+    impl_->act_card_ids_ptr = reinterpret_cast<uint32_t*>(impl_->slot_base + kShmOffsetActCardIds);
     impl_->resp_logits_ptr = reinterpret_cast<float*>(impl_->slot_base + kShmOffsetRespLogits);
 
     // Ensure slot starts clean and reset any stale signal.
@@ -274,6 +280,13 @@ OnnxEvalResult ShmPvConnection::Evaluate(uint32_t model_id, const TensorObservat
                         obs.history_feats[h_start + i].data(),
                         kShmHistoryDim * sizeof(float));
         }
+    }
+    // M19.1: FoW-safe public card IDs for entity_crossattn_v2 card text lookup
+    for (size_t i = 0; i < n_ent; ++i) {
+        impl_->ent_card_ids_ptr[i] = (i < obs.entity_card_ids.size()) ? obs.entity_card_ids[i] : 0U;
+    }
+    for (size_t i = 0; i < n_act; ++i) {
+        impl_->act_card_ids_ptr[i] = (i < obs.action_card_ids.size()) ? obs.action_card_ids[i] : 0U;
     }
 
     const uint32_t seq = ++seq_id_;

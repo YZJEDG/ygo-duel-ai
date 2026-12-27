@@ -44,10 +44,29 @@ import ygo_tui  # noqa: E402
 HUMAN_REPLAY_DIR = REPO_ROOT / "data" / "replays" / "human"
 LOBBY_ROOMS_JSON = REPO_ROOT / "data" / "replays" / "lobby_rooms.json"
 DEFAULT_WEBUI_PORT = 18765
+DEFAULT_TRAIN_DIR = "data/selfplay/m19_text_v2"
+DEFAULT_M19_HARNESS = REPO_ROOT / "build_m19" / ("headless_harness.exe" if os.name == "nt" else "headless_harness")
+DEFAULT_LEGACY_HARNESS = REPO_ROOT / "build" / ("headless_harness.exe" if os.name == "nt" else "headless_harness")
+DEFAULT_M19_MODEL = "data/selfplay/m19_text_v2/models/lobby_m19.onnx"
+DEFAULT_FALLBACK_MODEL = "data/selfplay/m13_arch/models/champion.onnx"
 AUTO_WATCH_COOLDOWN_S = 5.0
 AUTO_FOLLOW_SWITCH_COOLDOWN_S = 3.0
 AUTO_FOLLOW_ROOM_SPAWN_COOLDOWN_S = 5.0
 DEFAULT_MAX_AUTO_AI_ROOMS = 4
+
+
+def _resolve_default_harness() -> Path:
+    if _safe_is_file(DEFAULT_M19_HARNESS):
+        return DEFAULT_M19_HARNESS
+    return DEFAULT_LEGACY_HARNESS
+
+
+def _resolve_default_model() -> str:
+    if _safe_is_file(REPO_ROOT / DEFAULT_M19_MODEL):
+        return DEFAULT_M19_MODEL
+    if _safe_is_file(REPO_ROOT / DEFAULT_FALLBACK_MODEL):
+        return DEFAULT_FALLBACK_MODEL
+    return ygo_tui.DEFAULT_MODEL
 
 
 def _pick_auto_follow_rooms(
@@ -197,6 +216,114 @@ def _to_repo_rel_or_str(p: Path) -> str:
         return str(p)
 
 
+def _is_matching_lobby_harness_proc(name: str, cmdline: str, port: int) -> bool:
+    """Strictly match headless_harness(.exe) started with --tcp-lobby-port <port>.
+
+    Never matches MDPro3.exe, python.exe, powershell.exe, cmd.exe, or training workers.
+    """
+    raw_name = str(name or "").strip().replace("\\", "/")
+    base_name = raw_name.rsplit("/", 1)[-1].lower()
+    if base_name not in ("headless_harness.exe", "headless_harness"):
+        return False
+    cmd = str(cmdline or "")
+    if not cmd:
+        return False
+    port_i = int(port)
+    pattern = rf"(?:^|\s)--tcp-lobby-port(?:=|\s+)(?:\"|')?{port_i}(?:\"|')?(?=\s|$)"
+    return re.search(pattern, cmd) is not None
+
+
+def _find_external_lobby_harness_pids(port: int) -> List[Dict[str, Any]]:
+    """Find running headless_harness(.exe) processes serving --tcp-lobby-port <port>."""
+    port_i = int(port)
+    matches: List[Dict[str, Any]] = []
+    if os.name == "nt":
+        ps_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Get-CimInstance Win32_Process -Filter \"Name = 'headless_harness.exe'\" "
+            "| Select-Object ProcessId, Name, CommandLine | ConvertTo-Json -Compress"
+        )
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if r.returncode != 0 or not (r.stdout or "").strip():
+                return []
+            data = json.loads(r.stdout.strip())
+            rows = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                pid_raw = row.get("ProcessId")
+                name = str(row.get("Name", "") or "")
+                cmdline = str(row.get("CommandLine", "") or "")
+                if pid_raw is None:
+                    continue
+                pid = int(pid_raw)
+                if pid > 0 and _is_matching_lobby_harness_proc(name, cmdline, port_i):
+                    matches.append({"pid": pid, "name": name, "cmdline": cmdline})
+        except Exception:
+            return []
+        return matches
+
+    # POSIX fallback
+    try:
+        r = subprocess.run(
+            ["ps", "-eo", "pid=,comm=,args="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+        )
+        if r.returncode != 0:
+            return []
+        for line in (r.stdout or "").splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            name, cmdline = parts[1], parts[2]
+            if pid > 0 and _is_matching_lobby_harness_proc(name, cmdline, port_i):
+                matches.append({"pid": pid, "name": name, "cmdline": cmdline})
+    except Exception:
+        return []
+    return matches
+
+
+def _terminate_lobby_harness_pid(pid: int, timeout_s: float = 3.0) -> bool:
+    """Terminate a single verified headless_harness PID without touching process trees."""
+    pid_i = int(pid)
+    if pid_i <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            r = subprocess.run(
+                ["taskkill", "/PID", str(pid_i), "/F"],
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, float(timeout_s)),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return r.returncode == 0
+        except Exception:
+            return False
+    try:
+        os.kill(pid_i, 15)
+        return True
+    except OSError:
+        return False
+
+
 def _validate_whitelisted_path(
     raw_path: str,
     allowed_dirs: Sequence[Path],
@@ -318,6 +445,7 @@ class WebUIState:
         config_path: Path = ygo_tui.DEFAULT_CONFIG_PATH,
         initial_token: str = "",
         auto_start_headless_room: bool = True,
+        auto_restart_lobby_on_reload: Optional[bool] = None,
         train_work_dir: str = "",
         diy_root: Optional[Path] = None,
         diy_harness_path: Optional[Path] = None,
@@ -332,6 +460,11 @@ class WebUIState:
         self._expansion_cache_dir = Path(expansion_cache_dir)
         self._config_path = Path(config_path)
         self._auto_start_headless_room = bool(auto_start_headless_room)
+        self._auto_restart_lobby_on_reload = (
+            bool(auto_start_headless_room)
+            if auto_restart_lobby_on_reload is None
+            else bool(auto_restart_lobby_on_reload)
+        )
         self._diy_root: Path = Path(diy_root) if diy_root is not None else diy_sandbox.DEFAULT_DIY_ROOT
         self._diy_harness_path: Path = Path(diy_harness_path) if diy_harness_path is not None else diy_sandbox.DEFAULT_HARNESS
         self._diy_official_cdb: Path = Path(diy_official_cdb) if diy_official_cdb is not None else diy_sandbox.DEFAULT_OFFICIAL_CDB
@@ -367,7 +500,7 @@ class WebUIState:
             train_work_dir
             or os.environ.get("YGO_TRAIN_WORK_DIR", "")
             or self.cfg.get("train_work_dir", "")
-            or "data/selfplay/m11_local"
+            or DEFAULT_TRAIN_DIR
         ).strip()
         p_train = Path(raw_train_dir)
         self._train_work_dir: Path = p_train if p_train.is_absolute() else (REPO_ROOT / p_train)
@@ -444,6 +577,16 @@ class WebUIState:
                 return p
         return ygo_tui.DEFAULT_CDB
 
+    def _resolve_extra_script_dir(self, exp_state: Dict[str, Any]) -> Optional[Path]:
+        raw = str(exp_state.get("extra_script_dir", "") or "").strip()
+        if raw:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = REPO_ROOT / p
+            if _safe_is_dir(p):
+                return p
+        return None
+
     def _log_locked(self, msg: str) -> None:
         self.event_logs.append(f"[{_now_hms()}] {msg}")
 
@@ -488,8 +631,16 @@ class WebUIState:
         except OSError:
             return False
 
+    def _wait_for_port_free(self, port: int, timeout_s: float = 3.0) -> bool:
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        while time.monotonic() < deadline:
+            if not self._is_port_open_local(port):
+                return True
+            time.sleep(0.1)
+        return not self._is_port_open_local(port)
+
     def start_headless_room(self, mode: Optional[str] = None) -> Dict[str, Any]:
-        harness = REPO_ROOT / "build" / ("headless_harness.exe" if os.name == "nt" else "headless_harness")
+        harness = _resolve_default_harness()
         if not _safe_is_file(harness):
             msg = f"未找到无头房间可执行文件: {harness}"
             self.log(msg)
@@ -506,9 +657,10 @@ class WebUIState:
             if room_mode not in ("single", "match", "tag"):
                 room_mode = "single"
             room_port = int(self.cfg.get("port", 7911))
-            room_pass = str(self.cfg.get("room_pass", "") or "")
             active_cdb = self._resolve_active_cdb_path(self.expansion_state)
-            extra_script = str(self.expansion_state.get("active_script_dir", "") or "")
+            extra_script_path = self._resolve_extra_script_dir(self.expansion_state)
+            cdb_arg = _to_repo_rel_or_str(active_cdb)
+            extra_script_arg = _to_repo_rel_or_str(extra_script_path) if extra_script_path is not None else ""
             proc = self._room_proc
             if proc is not None and proc.poll() is None:
                 return {
@@ -517,6 +669,8 @@ class WebUIState:
                     "pid": proc.pid,
                     "mode": self._room_mode_active,
                     "port": self._room_port_active,
+                    "cdb": cdb_arg,
+                    "extra_script_dir": extra_script_arg,
                     "message": "内置无头房间已在运行中",
                 }
 
@@ -524,9 +678,16 @@ class WebUIState:
         if self._is_port_open_local(room_port):
             msg = f"端口 :{room_port} 已被外部程序（如 MDPro3）占用，跳过内置无头房启动"
             self.log(msg)
-            return {"ok": True, "running": False, "external_occupied": True, "port": room_port, "message": msg}
+            return {
+                "ok": True,
+                "running": False,
+                "external_occupied": True,
+                "port": room_port,
+                "cdb": cdb_arg,
+                "extra_script_dir": extra_script_arg,
+                "message": msg,
+            }
 
-        cdb_arg = _to_repo_rel_or_str(active_cdb)
         cmd: List[str] = [
             str(harness),
             "--tcp-lobby-port", str(room_port),
@@ -534,8 +695,8 @@ class WebUIState:
             "--lobby-mode", room_mode,
             "--cdb", cdb_arg,
         ]
-        if extra_script and _safe_is_dir(Path(extra_script)):
-            cmd.extend(["--extra-script-dir", _to_repo_rel_or_str(Path(extra_script))])
+        if extra_script_arg:
+            cmd.extend(["--extra-script-dir", extra_script_arg])
         # Note: join password carries S#/M#/T# room-routing codes, so do NOT pin --lobby-pass here.
 
         try:
@@ -549,14 +710,14 @@ class WebUIState:
         except Exception as exc:
             msg = f"启动内置无头房间失败: {exc}"
             self.log(msg)
-            return {"ok": False, "error": msg}
+            return {"ok": False, "error": msg, "cdb": cdb_arg, "extra_script_dir": extra_script_arg}
 
         # Wait briefly for port to bind (or early crash)
         for _ in range(15):
             if proc.poll() is not None:
                 msg = f"内置无头房间启动后异常退出 (exit={proc.returncode})"
                 self.log(msg)
-                return {"ok": False, "error": msg}
+                return {"ok": False, "error": msg, "cdb": cdb_arg, "extra_script_dir": extra_script_arg}
             if self._is_port_open_local(room_port):
                 break
             time.sleep(0.1)
@@ -566,13 +727,114 @@ class WebUIState:
             self._room_mode_active = room_mode
             self._room_port_active = room_port
             label = "2v2 双打 (16000 LP)" if room_mode == "tag" else "1v1 单打 (8000 LP)"
-            self._log_locked(f"内置无头房间已自动就绪: 127.0.0.1:{room_port} [{label}] PID={proc.pid}")
+            extra_note = f", extra_script_dir={extra_script_arg}" if extra_script_arg else ""
+            self._log_locked(
+                f"内置无头房间已自动就绪: 127.0.0.1:{room_port} [{label}] "
+                f"PID={proc.pid} cdb={cdb_arg}{extra_note}"
+            )
         return {
             "ok": True,
             "running": True,
             "pid": proc.pid,
             "mode": room_mode,
             "port": room_port,
+            "cdb": cdb_arg,
+            "extra_script_dir": extra_script_arg,
+        }
+
+    def _restart_lobby_for_expansions(self) -> Dict[str, Any]:
+        with self._lock:
+            room_port = int(self.cfg.get("port", 7911))
+            active_cdb = self._resolve_active_cdb_path(self.expansion_state)
+            extra_script_path = self._resolve_extra_script_dir(self.expansion_state)
+            cdb_arg = _to_repo_rel_or_str(active_cdb)
+            extra_script_arg = _to_repo_rel_or_str(extra_script_path) if extra_script_path is not None else ""
+            managed_proc = self._room_proc
+            managed_alive = bool(managed_proc is not None and managed_proc.poll() is None)
+            managed_pid = managed_proc.pid if managed_alive and managed_proc is not None else None
+
+        stopped_pids: List[int] = []
+        replaced_external = False
+
+        if managed_alive:
+            if managed_pid is not None:
+                stopped_pids.append(int(managed_pid))
+            self.stop_headless_room(quiet=True)
+            self._wait_for_port_free(room_port, timeout_s=3.0)
+            res = self.start_headless_room()
+            return {
+                "lobby_restarted": bool(res.get("ok") and res.get("running")),
+                "replaced_external": False,
+                "stopped_pids": stopped_pids,
+                "port": room_port,
+                "pid": res.get("pid"),
+                "cdb": str(res.get("cdb", cdb_arg) or cdb_arg),
+                "extra_script_dir": str(res.get("extra_script_dir", extra_script_arg) or ""),
+                "message": str(res.get("message") or res.get("error") or "已热重启内置无头大厅"),
+                "result": res,
+            }
+
+        ext_procs = _find_external_lobby_harness_pids(room_port)
+        if ext_procs:
+            replaced_external = True
+            for pinfo in ext_procs:
+                pid = int(pinfo.get("pid", 0) or 0)
+                if pid > 0 and _terminate_lobby_harness_pid(pid, timeout_s=3.0):
+                    stopped_pids.append(pid)
+            port_free = self._wait_for_port_free(room_port, timeout_s=3.0)
+            if not port_free:
+                msg = f"外部无头大厅 PID={stopped_pids} 终止后端口 :{room_port} 仍被占用，跳过重启"
+                self.log(msg)
+                return {
+                    "lobby_restarted": False,
+                    "replaced_external": replaced_external,
+                    "stopped_pids": stopped_pids,
+                    "port": room_port,
+                    "pid": None,
+                    "cdb": cdb_arg,
+                    "extra_script_dir": extra_script_arg,
+                    "message": msg,
+                }
+            res = self.start_headless_room()
+            return {
+                "lobby_restarted": bool(res.get("ok") and res.get("running")),
+                "replaced_external": replaced_external,
+                "stopped_pids": stopped_pids,
+                "port": room_port,
+                "pid": res.get("pid"),
+                "cdb": str(res.get("cdb", cdb_arg) or cdb_arg),
+                "extra_script_dir": str(res.get("extra_script_dir", extra_script_arg) or ""),
+                "message": str(
+                    res.get("message")
+                    or res.get("error")
+                    or f"已热替换外部无头大厅 (旧 PID={stopped_pids} -> 新 PID={res.get('pid')})"
+                ),
+                "result": res,
+            }
+
+        if self._is_port_open_local(room_port):
+            msg = f"端口 :{room_port} 已被非 headless_harness 程序占用，未执行重启"
+            return {
+                "lobby_restarted": False,
+                "replaced_external": False,
+                "external_non_harness": True,
+                "stopped_pids": [],
+                "port": room_port,
+                "pid": None,
+                "cdb": cdb_arg,
+                "extra_script_dir": extra_script_arg,
+                "message": msg,
+            }
+
+        return {
+            "lobby_restarted": False,
+            "replaced_external": False,
+            "stopped_pids": [],
+            "port": room_port,
+            "pid": None,
+            "cdb": cdb_arg,
+            "extra_script_dir": extra_script_arg,
+            "message": f"端口 :{room_port} 当前无运行中的无头大厅",
         }
 
     def stop_headless_room(self, quiet: bool = False) -> Dict[str, Any]:
@@ -835,6 +1097,9 @@ class WebUIState:
 
     def _build_session_cfg_locked(self) -> Dict[str, Any]:
         s_cfg = dict(self.cfg)
+        s_cfg["harness"] = str(s_cfg.get("harness", "") or _resolve_default_harness())
+        if not str(s_cfg.get("model", "") or "").strip():
+            s_cfg["model"] = _resolve_default_model()
         exp = self.expansion_state
         if exp.get("has_expansions"):
             s_cfg["cdb_path"] = str(exp.get("active_cdb", "") or str(ygo_tui.DEFAULT_CDB))
@@ -955,7 +1220,7 @@ class WebUIState:
                         return {"ok": False, "error": f"卡组路径非法: {err}"}
                     new_cfg["deck"] = _to_repo_rel_or_str(resolved)
             if "model" in updates:
-                new_cfg["model"] = str(updates["model"]).strip() or ygo_tui.DEFAULT_MODEL
+                new_cfg["model"] = str(updates["model"]).strip() or _resolve_default_model()
             if "turn_order" in updates:
                 to_s = str(updates["turn_order"]).strip()
                 if to_s not in ("auto", "first", "second"):
@@ -1144,7 +1409,7 @@ class WebUIState:
                 "error": str(exc),
             }
 
-    def reload_expansions(self, force: bool = True) -> Dict[str, Any]:
+    def reload_expansions(self, force: bool = True, restart_lobby: Optional[bool] = None) -> Dict[str, Any]:
         t0 = time.perf_counter()
         try:
             exp_state = expansion_sync.sync_expansions(
@@ -1157,11 +1422,12 @@ class WebUIState:
             return {"ok": False, "error": str(exc)}
 
         active_cdb = self._resolve_active_cdb_path(exp_state)
+        extra_script_path = self._resolve_extra_script_dir(exp_state)
+        cdb_arg = _to_repo_rel_or_str(active_cdb)
+        extra_script_arg = _to_repo_rel_or_str(extra_script_path) if extra_script_path is not None else ""
         card_names, card_aliases = ygo_tui.load_card_db(active_cdb)
         lflist_source, lflists = ygo_tui.load_lflists()
         decks = ygo_tui.scan_decks(lflists, card_names, card_aliases)
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        exp_state["reload_elapsed_ms"] = elapsed_ms
 
         with self._lock:
             self.expansion_state = exp_state
@@ -1170,17 +1436,59 @@ class WebUIState:
             self.lflist_source = lflist_source
             self.lflists = lflists
             self.decks = decks
+            room_port = int(self.cfg.get("port", 7911))
+
+        should_restart = (
+            self._auto_restart_lobby_on_reload
+            if restart_lobby is None
+            else bool(restart_lobby)
+        )
+        if should_restart:
+            lobby_info = self._restart_lobby_for_expansions()
+        else:
+            lobby_info = {
+                "lobby_restarted": False,
+                "replaced_external": False,
+                "stopped_pids": [],
+                "port": room_port,
+                "pid": None,
+                "cdb": cdb_arg,
+                "extra_script_dir": extra_script_arg,
+                "message": "已跳过大厅重启",
+            }
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        exp_state["reload_elapsed_ms"] = elapsed_ms
+        lobby_restarted = bool(lobby_info.get("lobby_restarted", False))
+        lobby_pid = lobby_info.get("pid")
+        lobby_cdb = str(lobby_info.get("cdb", cdb_arg) or cdb_arg)
+        lobby_extra_script = str(lobby_info.get("extra_script_dir", extra_script_arg) or "")
+        lobby_msg = str(lobby_info.get("message", "") or "")
+        with self._lock:
+            extra_log = f", extra_script_dir={lobby_extra_script}" if lobby_extra_script else ""
+            pid_log = f" PID={lobby_pid}" if lobby_pid is not None else ""
+            restart_flag = "已重启" if lobby_restarted else "未重启"
             self._log_locked(
                 f"扩展卡库已刷新 ({elapsed_ms:.0f}ms): "
                 f"扩展卡={exp_state.get('expansion_cards_count', 0)}, "
                 f"脚本={exp_state.get('expansion_scripts_count', 0)}, "
-                f"总卡名={len(card_names)}"
+                f"总卡名={len(card_names)} | "
+                f"大厅:{restart_flag}{pid_log} cdb={lobby_cdb}{extra_log}"
             )
         return {
             "ok": True,
             "expansions": exp_state,
             "total_card_names": len(card_names),
             "elapsed_ms": elapsed_ms,
+            "lobby_restarted": lobby_restarted,
+            "lobby_pid": lobby_pid,
+            "lobby_port": lobby_info.get("port", room_port),
+            "lobby_cdb": lobby_cdb,
+            "lobby_extra_script_dir": lobby_extra_script,
+            "lobby_replaced_external": bool(lobby_info.get("replaced_external", False)),
+            "lobby_stopped_pids": list(lobby_info.get("stopped_pids", []) or []),
+            "lobby_message": lobby_msg,
+            "lobby": lobby_info,
         }
 
     def get_diy_packs_snapshot(self) -> Dict[str, Any]:
@@ -1665,7 +1973,7 @@ class WebUIState:
         }
 
     def start_live_rl_loop(self, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Launch start_overnight_train.ps1 with M18.5 recipe as a strictly detached background process."""
+        """Launch start_overnight_train.ps1 with M19 hotfix recipe as a strictly detached background process."""
         cur = self.get_live_rl_status()
         if cur.get("train_alive"):
             return {
@@ -1697,26 +2005,36 @@ class WebUIState:
             "-ExecutionPolicy", "Bypass",
             "-File", str(ps_script),
             "-WorkDir", self._train_work_dir_rel,
-            "-ArchPreset", "entity_crossattn_v1",
+            "-Harness", "build_m19/headless_harness.exe",
+            "-ArchPreset", "entity_crossattn_v2",
+            "-CardTextEmb", "data/cache/card_text_emb.npz",
+            "-PrivLossWeight", "0.25",
+            "-PrivDistillAlpha", "0.10",
             "-AuxLossWeight", "0.15",
-            "-ValueLossWeight", "2.5",
+            "-ValueLossWeight", "0.5",
+            "-Lr", "1.0e-4",
+            "-Dropout", "0.20",
+            "-WeightDecay", "1e-4",
             "-CollectAgent", "neural_search",
             "-RootSearch", "gumbel",
-            "-GumbelM", "4",
-            "-SearchBudget", "12",
-            "-SearchMaxMs", "350",
-            "-PcrFullProb", "0.25",
+            "-GumbelM", "6",
+            "-SearchBudget", "20",
+            "-SearchMaxMs", "450",
+            "-PcrFullProb", "0.45",
             "-PcrFastTemp", "0.35",
             "-WindowShards", "8",
             "-KeepShards", "12",
-            "-Epochs", "3",
+            "-BatchSize", "128",
+            "-Epochs", "2",
+            "-Patience", "1",
+            "-WarmStartLatest",
             "-InferBackend", "shm_gpu",
-            "-InferPrecision", "fp32",
+            "-InferPrecision", "fp16",
             "-InferWorkers", "12",
-            "-CorrectionShard", "data/annotations/corrections.csr.npz",
-            "-CorrectionMixRatio", "0.04",
-            "-CorrectionMaxRepeats", "5",
-            "-CorrectionLabelSmoothing", "0.05",
+            "-GateMinGoingSecondWr", "0.30",
+            "-GateMinHoldoutWr", "0.32",
+            "-InitPt", "data/selfplay/m13_arch/models/champion.pt",
+            "-InitOnnx", "data/selfplay/m13_arch/models/champion.onnx",
             "-LiveLoop",
             "-Continuous",
         ]
@@ -1890,7 +2208,7 @@ class WebUIState:
     def _annotations_paths(self) -> Tuple[Path, Path, Path]:
         ann_p = Path(getattr(self, "annotations_jsonl", REPO_ROOT / "data" / "annotations" / "annotations.jsonl"))
         corr_p = Path(getattr(self, "corrections_shard", REPO_ROOT / "data" / "annotations" / "corrections.csr.npz"))
-        harness_p = Path(getattr(self, "harness_path", REPO_ROOT / "build" / "headless_harness.exe"))
+        harness_p = Path(getattr(self, "harness_path", _resolve_default_harness()))
         return ann_p, corr_p, harness_p
 
     def _compute_annotations_mastery(
@@ -1919,7 +2237,7 @@ class WebUIState:
         except Exception:
             return {}, False, 0
 
-        mp = Path(model_path) if model_path else (REPO_ROOT / "data" / "selfplay" / "m13_arch" / "models" / "champion.onnx")
+        mp = Path(model_path) if model_path else (REPO_ROOT / _resolve_default_model())
         if not mp.is_absolute():
             mp = REPO_ROOT / mp
         if not mp.is_file():
@@ -1977,6 +2295,12 @@ class WebUIState:
                         hm_row[0, : seg.shape[0]] = True
                     feed["history"] = h_row
                     feed["history_mask"] = hm_row
+                if "entity_text_emb" in in_names:
+                    et_dim = int(in_shapes["entity_text_emb"][-1]) if isinstance(in_shapes["entity_text_emb"][-1], int) else 64
+                    feed["entity_text_emb"] = np.zeros((1, ne, et_dim), dtype=np.float32)
+                if "action_text_emb" in in_names:
+                    at_dim = int(in_shapes["action_text_emb"][-1]) if isinstance(in_shapes["action_text_emb"][-1], int) else 64
+                    feed["action_text_emb"] = np.zeros((1, na, at_dim), dtype=np.float32)
 
                 logits = np.asarray(sess.run(None, feed)[0], dtype=np.float64).reshape(-1)
                 valid_na = min(max(1, a1 - a0), logits.shape[0])
@@ -4397,7 +4721,8 @@ $('btn-reload-exp').onclick = async () => {
   btn.disabled = false;
   if (data.ok) {
     const e = data.expansions || {};
-    toast(`扩展卡库已刷新: ${e.expansion_cards_count || 0} 张 DIY 卡 (${data.elapsed_ms}ms)`);
+    const lobbyNote = data.lobby_restarted ? ` | 大厅已热重启 PID=${data.lobby_pid || '-'}` : '';
+    toast(`扩展卡库已刷新: ${e.expansion_cards_count || 0} 张 DIY 卡 (${data.elapsed_ms}ms)${lobbyNote}`);
     loadAssets();
     pollState();
   } else {
@@ -5216,7 +5541,97 @@ def run_self_test() -> int:
 
             # 6) POST /api/expansions/reload
             c, raw, _ = _http_req(f"{base}/api/expansions/reload", method="POST", body={})
-            assert c == 200 and json.loads(raw)["ok"] is True
+            assert c == 200
+            exp_res = json.loads(raw)
+            assert exp_res["ok"] is True
+            assert "lobby_restarted" in exp_res and "lobby_cdb" in exp_res and "lobby_extra_script_dir" in exp_res, exp_res
+
+            # 6b) Strict process matcher & mocked external lobby hot-restart test (never touches real PIDs)
+            assert _is_matching_lobby_harness_proc(
+                "headless_harness.exe",
+                r'"E:\repo\build\headless_harness.exe" --tcp-lobby-port 7911 --tcp-host-bind 127.0.0.1 --cdb assets/cards.cdb',
+                7911,
+            ) is True
+            assert _is_matching_lobby_harness_proc(
+                "headless_harness.exe",
+                r'headless_harness.exe --tcp-lobby-port=7911 --lobby-mode single',
+                7911,
+            ) is True
+            assert _is_matching_lobby_harness_proc(
+                "MDPro3.exe",
+                r'"D:\game\MDPro3\MDPro3.exe" --tcp-lobby-port 7911',
+                7911,
+            ) is False
+            assert _is_matching_lobby_harness_proc(
+                "python.exe",
+                r'python.exe scripts/run_selfplay_loop.py --tcp-lobby-port 7911',
+                7911,
+            ) is False
+            assert _is_matching_lobby_harness_proc(
+                "powershell.exe",
+                r'powershell.exe -File scripts/start_overnight_train.ps1 --tcp-lobby-port 7911',
+                7911,
+            ) is False
+            assert _is_matching_lobby_harness_proc(
+                "headless_harness.exe",
+                r'headless_harness.exe --tcp-lobby-port 79110 --lobby-mode single',
+                7911,
+            ) is False
+            assert _is_matching_lobby_harness_proc(
+                "headless_harness.exe",
+                r'headless_harness.exe --tcp-lobby-port 17911 --lobby-mode single',
+                7911,
+            ) is False
+            assert _is_matching_lobby_harness_proc(
+                "headless_harness.exe",
+                r'headless_harness.exe --selfplay --workers 8',
+                7911,
+            ) is False
+            assert state._resolve_extra_script_dir({"extra_script_dir": str(empty_exp)}) == empty_exp
+            assert state._resolve_extra_script_dir({"active_script_dir": str(empty_exp)}) is None
+
+            _orig_find = globals()["_find_external_lobby_harness_pids"]
+            _orig_term = globals()["_terminate_lobby_harness_pid"]
+            _orig_port_open = state._is_port_open_local
+            _orig_start_room = state.start_headless_room
+            _orig_port_cfg = state.cfg.get("port", 7911)
+            _killed_mock: List[int] = []
+            try:
+                state.cfg["port"] = 19911
+                globals()["_find_external_lobby_harness_pids"] = lambda p: (
+                    [{"pid": 424242, "name": "headless_harness.exe", "cmdline": f"--tcp-lobby-port {p}"}]
+                    if int(p) == 19911
+                    else []
+                )
+                globals()["_terminate_lobby_harness_pid"] = lambda pid, timeout_s=3.0: (_killed_mock.append(pid) or True)
+                state._is_port_open_local = lambda p: False
+                state.start_headless_room = lambda mode=None: {
+                    "ok": True,
+                    "running": True,
+                    "pid": 535353,
+                    "port": 19911,
+                    "cdb": "data/cache/expansions/merged_cards.cdb",
+                    "extra_script_dir": "data/cache/expansions/scripts",
+                }
+                mock_rl = state._restart_lobby_for_expansions()
+                assert mock_rl["lobby_restarted"] is True and mock_rl["replaced_external"] is True, mock_rl
+                assert _killed_mock == [424242] and mock_rl["pid"] == 535353, (_killed_mock, mock_rl)
+                assert mock_rl["cdb"] == "data/cache/expansions/merged_cards.cdb", mock_rl
+                assert mock_rl["extra_script_dir"] == "data/cache/expansions/scripts", mock_rl
+
+                # Non-harness process occupying port -> NEVER terminate
+                _killed_mock.clear()
+                globals()["_find_external_lobby_harness_pids"] = lambda p: []
+                state._is_port_open_local = lambda p: True
+                mock_nh = state._restart_lobby_for_expansions()
+                assert mock_nh["lobby_restarted"] is False and mock_nh.get("external_non_harness") is True, mock_nh
+                assert _killed_mock == [], _killed_mock
+            finally:
+                globals()["_find_external_lobby_harness_pids"] = _orig_find
+                globals()["_terminate_lobby_harness_pid"] = _orig_term
+                state._is_port_open_local = _orig_port_open
+                state.start_headless_room = _orig_start_room
+                state.cfg["port"] = _orig_port_cfg
 
             # 7) POST /api/replays/review (valid mock .advice.jsonl)
             c, raw, _ = _http_req(f"{base}/api/replays/review", method="POST", body={"advice_jsonl": str(advice_path)})
@@ -5336,7 +5751,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_WEBUI_PORT)
     parser.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
     parser.add_argument("--token", type=str, default=os.environ.get("YGO_WEBUI_TOKEN", ""), help="Optional remote access password")
-    parser.add_argument("--train-dir", type=str, default=os.environ.get("YGO_TRAIN_WORK_DIR", ""), help="Live RL work directory to monitor (e.g. data/selfplay/m13_arch)")
+    parser.add_argument("--train-dir", type=str, default=os.environ.get("YGO_TRAIN_WORK_DIR", ""), help="Live RL work directory to monitor (default: data/selfplay/m19_text_v2)")
     parser.add_argument("--diy-root", type=str, default=str(diy_sandbox.DEFAULT_DIY_ROOT), help="M18: DIY workspace root directory")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()

@@ -89,7 +89,7 @@ class LeagueConfig:
     eval_interval: int = 5
     gate_min_bo3_wr: float = 0.52
     gate_min_going_second_wr: float = 0.38
-    gate_max_second_drop: float = 0.10
+    gate_max_second_drop: float = 0.15
     gate_min_holdout_wr: float = 0.40
     tournament_preset: str = "m8_stress"
     tournament_config: str = ""
@@ -954,6 +954,11 @@ def _run_training(
     onnx_rtol: float = 1e-3,
     aux_loss_weight: float = 0.15,
     value_loss_weight: float = 1.0,
+    priv_loss_weight: float = 0.5,
+    priv_distill_alpha: float = 0.35,
+    card_text_emb: str = "data/cache/card_text_emb.npz",
+    dropout: float = 0.1,
+    weight_decay: float = 1e-4,
     human_shards_dir: str = "",
     human_mix_ratio: float = 0.15,
     human_max_repeats: int = 3,
@@ -985,6 +990,11 @@ def _run_training(
         "--max-minutes", f"{max(1.0, max_minutes):.2f}",
         "--aux-loss-weight", f"{aux_loss_weight:g}",
         "--value-loss-weight", f"{value_loss_weight:g}",
+        "--priv-loss-weight", f"{priv_loss_weight:g}",
+        "--priv-distill-alpha", f"{priv_distill_alpha:g}",
+        "--card-text-emb", str(card_text_emb),
+        "--dropout", f"{dropout:g}",
+        "--weight-decay", f"{weight_decay:g}",
         "--seed", str(seed),
     ]
     if amp:
@@ -1190,6 +1200,44 @@ def _select_training_shards(
     return recent_selfplay + active_seeds
 
 
+def _resolve_warm_start_init(
+    champion_pt: Path,
+    latest_pt: Path,
+    warm_start_latest: bool,
+    fallback_to_champion: bool,
+) -> Tuple[Path, str]:
+    """Select training init checkpoint for M18.7 warm-start continuity."""
+    if warm_start_latest and not fallback_to_champion and latest_pt.is_file():
+        return latest_pt, "latest.pt"
+    return champion_pt, "champion.pt"
+
+
+def _update_warm_start_checkpoint(
+    promoted: bool,
+    vs_champ_wr: float,
+    cand_pt: Path,
+    latest_pt: Path,
+    warm_start_latest: bool,
+) -> Tuple[bool, str]:
+    """Update models/latest.pt after arena gating; return (fallback_to_champion, message)."""
+    if not warm_start_latest:
+        return False, ""
+    if promoted:
+        _atomic_copy(cand_pt, latest_pt)
+        return False, f"promoted -> synced latest.pt (vs_champ={vs_champ_wr:.3f})"
+    if vs_champ_wr >= 0.48:
+        _atomic_copy(cand_pt, latest_pt)
+        return False, f"saved latest.pt (vs_champ={vs_champ_wr:.3f} >= 0.480)"
+    if vs_champ_wr < 0.45:
+        if latest_pt.exists():
+            try:
+                latest_pt.unlink()
+            except OSError:
+                pass
+        return True, f"vs_champ={vs_champ_wr:.3f} < 0.450, falling back to champion.pt"
+    return False, f"keeping previous init checkpoint (0.450 <= vs_champ={vs_champ_wr:.3f} < 0.480)"
+
+
 def _evaluate_promotion_gate(
     vs_champ_wr: float,
     vs_heur_wr: float,
@@ -1203,7 +1251,14 @@ def _evaluate_promotion_gate(
     bo3_wr: float = -1.0,
     league_cfg: Optional[LeagueConfig] = None,
 ) -> dict:
-    heur_floor = max(0.45, float(prev_best_heur) - 0.15)
+    # M18.7 tiered heuristic floor: decisive win vs champion (>=0.58) lowers floor to 0.38;
+    # standard win (0.55 <= wr < 0.58) lowers hard floor to 0.42.
+    if vs_champ_wr >= 0.58:
+        heur_floor = 0.38
+    elif vs_champ_wr >= 0.55:
+        heur_floor = max(0.42, float(prev_best_heur) - 0.15)
+    else:
+        heur_floor = max(0.45, float(prev_best_heur) - 0.15)
     raw_promote = (vs_champ_wr >= promote_threshold) or (
         vs_heur_wr > prev_best_heur and vs_champ_wr >= 0.45
     )
@@ -1218,10 +1273,13 @@ def _evaluate_promotion_gate(
         if going_second_wr >= 0.0:
             if going_second_wr < league_cfg.gate_min_going_second_wr:
                 blockers.append(f"going_second={going_second_wr:.3f}<{league_cfg.gate_min_going_second_wr:.3f}")
-            if prev_champ_second_wr >= 0.0 and (prev_champ_second_wr - going_second_wr) > league_cfg.gate_max_second_drop:
-                blockers.append(
-                    f"going_second_drop={prev_champ_second_wr - going_second_wr:.3f}>{league_cfg.gate_max_second_drop:.3f}"
-                )
+            if prev_champ_second_wr >= 0.0:
+                ref_g2 = min(float(prev_champ_second_wr), 0.50)
+                drop = ref_g2 - going_second_wr
+                if drop > league_cfg.gate_max_second_drop:
+                    blockers.append(
+                        f"going_second_drop={drop:.3f}>{league_cfg.gate_max_second_drop:.3f}"
+                    )
         if holdout_wr >= 0.0 and holdout_wr < league_cfg.gate_min_holdout_wr:
             blockers.append(f"holdout_wr={holdout_wr:.3f}<{league_cfg.gate_min_holdout_wr:.3f}")
     promoted = bool(base_promoted) and (len(blockers) == 0)
@@ -1528,9 +1586,15 @@ def main() -> int:
     parser.add_argument("--promote-threshold", type=float, default=0.55)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--seed-base", type=int, default=20261250)
-    parser.add_argument("--arch-preset", type=str, default="baseline", choices=["baseline", "teacher_4m", "entity_crossattn_v1"])
+    parser.add_argument("--arch-preset", type=str, default="baseline", choices=["baseline", "teacher_4m", "entity_crossattn_v1", "entity_crossattn_v2"])
     parser.add_argument("--aux-loss-weight", type=float, default=0.15, help="Training-only auxiliary head loss weight (0=off)")
     parser.add_argument("--value-loss-weight", type=float, default=1.0, help="Weight for value MSE loss in trainer (default 1.0)")
+    parser.add_argument("--priv-loss-weight", type=float, default=0.5, help="M19.2: Training-only privileged critic MSE loss weight")
+    parser.add_argument("--priv-distill-alpha", type=float, default=0.35, help="M19.2: Distillation blend alpha from detached v_priv into student value_head")
+    parser.add_argument("--card-text-emb", type=str, default="data/cache/card_text_emb.npz", help="M19.1: Path to card_text_emb.npz for entity_crossattn_v2")
+    parser.add_argument("--dropout", type=float, default=0.1, help="Model dropout passed to trainer (default 0.1)")
+    parser.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay passed to trainer (default 1e-4)")
+    parser.add_argument("--warm-start-latest", action="store_true", help="M18.7: warm-start next iter from models/latest.pt when vs_champ >= 0.48; fall back to champion.pt when < 0.45 or on error")
     parser.add_argument("--amp", action="store_true", help="Enable CUDA AMP in trainer")
     parser.add_argument("--pfsp", action="store_true", help="Enable Prioritized Fictitious Self-Play league sampling")
     parser.add_argument("--stress-pool", type=str, default="assets/decks/m8_stress", help="Optional M8 stress deck dir for PFSP")
@@ -1568,7 +1632,7 @@ def main() -> int:
     parser.add_argument("--mirror-deck-ratio", type=float, default=0.20, help="Deck sampling ratio: Mirror match")
     parser.add_argument("--gate-min-bo3-wr", type=float, default=0.52, help="Composite gate min BO3 winrate")
     parser.add_argument("--gate-min-going-second-wr", type=float, default=0.38, help="Composite gate min going-second winrate")
-    parser.add_argument("--gate-max-second-drop", type=float, default=0.10, help="Composite gate max allowed going-second drop")
+    parser.add_argument("--gate-max-second-drop", type=float, default=0.15, help="Composite gate max allowed going-second drop")
     parser.add_argument("--gate-min-holdout-wr", type=float, default=0.40, help="Composite gate min holdout winrate")
     parser.add_argument("--sync-legacy-plan", action="store_true", help="Disable async streaming paired rollout and use legacy batch plan")
     parser.add_argument("--shuffle-fixed-from-iter", type=int, default=0, help="Quarantine shards with iter < N (0=auto on legacy resume)")
@@ -1722,6 +1786,7 @@ def main() -> int:
     metrics_path = work_dir / "metrics.csv"
     champion_pt = models_dir / "champion.pt"
     champion_onnx = models_dir / "champion.onnx"
+    latest_pt = models_dir / "latest.pt"
 
     for d in (shards_dir, models_dir, pool_dir, runs_dir, tmp_dir):
         d.mkdir(parents=True, exist_ok=True)
@@ -2322,12 +2387,19 @@ def main() -> int:
         window_shards = _select_training_shards(all_shards, seed_shards, args.window_shards)
         run_dir = runs_dir / iter_tag
         rem_minutes = max(1.0, (args.max_hours - elapsed_h) * 60.0)
+        train_init_pt, init_label = _resolve_warm_start_init(
+            champion_pt=champion_pt,
+            latest_pt=latest_pt,
+            warm_start_latest=bool(args.warm_start_latest),
+            fallback_to_champion=bool(state.get("warm_start_fallback_to_champion", False)),
+        )
+        print(f"  [init] warm-start from {init_label}", flush=True)
         try:
             train_summary = _run_training(
                 python_exe=args.python,
                 train_script=train_script,
                 shard_paths=window_shards,
-                init_pt=champion_pt,
+                init_pt=train_init_pt,
                 run_dir=run_dir,
                 epochs=args.epochs,
                 patience=args.patience,
@@ -2342,6 +2414,11 @@ def main() -> int:
                 amp=args.amp,
                 aux_loss_weight=args.aux_loss_weight,
                 value_loss_weight=args.value_loss_weight,
+                priv_loss_weight=args.priv_loss_weight,
+                priv_distill_alpha=args.priv_distill_alpha,
+                card_text_emb=args.card_text_emb,
+                dropout=args.dropout,
+                weight_decay=args.weight_decay,
                 human_shards_dir=args.human_shards_dir if live_rl_enabled else "",
                 human_mix_ratio=args.human_mix_ratio,
                 human_max_repeats=args.human_max_repeats,
@@ -2353,6 +2430,14 @@ def main() -> int:
                 correction_label_smoothing=args.correction_label_smoothing,
             )
         except Exception as exc:
+            if args.warm_start_latest:
+                state["warm_start_fallback_to_champion"] = True
+                if latest_pt.exists():
+                    try:
+                        latest_pt.unlink()
+                    except OSError:
+                        pass
+                print(f"  [warm-start] exception in {iter_tag} Step 2, falling back to champion.pt", flush=True)
             print(f"  [error] Step 2 training failed for {iter_tag}: {exc}", flush=True)
             continue
 
@@ -2416,6 +2501,14 @@ def main() -> int:
                     )
                     holdout_heur_wr = float(r_hold.get("agent_a_win_rate", 0.0))
         except Exception as exc:
+            if args.warm_start_latest:
+                state["warm_start_fallback_to_champion"] = True
+                if latest_pt.exists():
+                    try:
+                        latest_pt.unlink()
+                    except OSError:
+                        pass
+                print(f"  [warm-start] exception in {iter_tag} Step 3, falling back to champion.pt", flush=True)
             print(f"  [error] Step 3 arena failed for {iter_tag}: {exc}", flush=True)
             continue
 
@@ -2526,7 +2619,14 @@ def main() -> int:
                     vs_rand_wr=vs_rand_wr,
                     promote_threshold=args.promote_threshold,
                     prev_best_heur=prev_best_heur,
+                    going_second_wr=arena_gs_wr,
+                    prev_champ_second_wr=prev_champ_second_wr,
+                    holdout_wr=holdout_heur_wr,
+                    bo3_wr=tourn_bo3_wr,
+                    league_cfg=league_cfg,
                 )
+                rand_floor = gate["rand_floor"]
+                heur_floor = gate["heur_floor"]
                 raw_promote = gate["raw_promote"]
                 promoted = gate["promoted"]
                 arena_sec = round(time.monotonic() - arena_t0, 2)
@@ -2539,6 +2639,14 @@ def main() -> int:
                     flush=True,
                 )
             except Exception as exc:
+                if args.warm_start_latest:
+                    state["warm_start_fallback_to_champion"] = True
+                    if latest_pt.exists():
+                        try:
+                            latest_pt.unlink()
+                        except OSError:
+                            pass
+                    print(f"  [warm-start] exception in {iter_tag} Step 3 confirm, falling back to champion.pt", flush=True)
                 print(f"  [error] Step 3 confirmation arena failed for {iter_tag}: {exc}", flush=True)
                 continue
 
@@ -2571,6 +2679,17 @@ def main() -> int:
                 elo=league.latest_elo,
                 agent_kind="onnx_pv",
             )
+
+        if args.warm_start_latest:
+            ws_fallback, ws_msg = _update_warm_start_checkpoint(
+                promoted=bool(promoted),
+                vs_champ_wr=float(vs_champ_wr),
+                cand_pt=cand_pt,
+                latest_pt=latest_pt,
+                warm_start_latest=True,
+            )
+            state["warm_start_fallback_to_champion"] = ws_fallback
+            print(f"  [warm-start] {ws_msg}", flush=True)
 
         # Step 4: Persist metrics.csv, state.json, league_pool.json, and prune old shards
         league_sum = league.summary(top_k_hardest=3)

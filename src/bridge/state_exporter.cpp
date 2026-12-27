@@ -186,4 +186,60 @@ nlohmann::json ToJson(const FullDuelState& state) {
     };
 }
 
+namespace {
+
+void AppendPrivilegedZone(std::vector<PrivilegedCardInfo>& out, const card_vector& zone) {
+    out.reserve(zone.size());
+    for (card* pcard : zone) {
+        if (!pcard) {
+            continue;
+        }
+        PrivilegedCardInfo info;
+        info.code = pcard->data.code;
+        info.alias = pcard->data.alias;
+        info.type = pcard->data.type;
+        info.level = pcard->data.level;
+        info.atk = pcard->data.attack;
+        info.is_facedown = (pcard->is_position(POS_FACEDOWN) != 0);
+        info.is_monster = ((pcard->data.type & TYPE_MONSTER) != 0);
+        info.is_spell = ((pcard->data.type & TYPE_SPELL) != 0);
+        info.is_trap = ((pcard->data.type & TYPE_TRAP) != 0);
+        info.is_quickplay = ((pcard->data.type & TYPE_QUICKPLAY) != 0);
+        info.is_continuous = ((pcard->data.type & TYPE_CONTINUOUS) != 0);
+        info.is_counter = ((pcard->data.type & TYPE_COUNTER) != 0);
+        out.push_back(info);
+    }
+}
+
+} // namespace
+
+PrivilegedDuelState ExportPrivilegedState(intptr_t pduel) {
+    PrivilegedDuelState st;
+    if (pduel == 0) {
+        return st;
+    }
+    auto* pd = reinterpret_cast<duel*>(pduel);
+    field* gf = pd->game_field;
+    if (!gf) {
+        return st;
+    }
+    st.turn_player = static_cast<uint8_t>(gf->infos.turn_player & 1U);
+    st.turn_count = static_cast<uint32_t>(gf->infos.turn_id);
+    const uint32_t ph = static_cast<uint32_t>(gf->infos.phase);
+    st.is_main_phase = ((ph & (PHASE_MAIN1 | PHASE_MAIN2)) != 0);
+    st.is_battle_phase = ((ph & (PHASE_BATTLE_START | PHASE_BATTLE_STEP | PHASE_DAMAGE | PHASE_DAMAGE_CAL | PHASE_BATTLE)) != 0);
+    st.lp[0] = gf->player[0].lp;
+    st.lp[1] = gf->player[1].lp;
+
+    for (uint8_t p = 0; p < 2; ++p) {
+        const player_info& pi = gf->player[p];
+        AppendPrivilegedZone(st.hand[p], pi.list_hand);
+        AppendPrivilegedZone(st.mzone[p], pi.list_mzone);
+        AppendPrivilegedZone(st.szone[p], pi.list_szone);
+        AppendPrivilegedZone(st.main_deck[p], pi.list_main);
+        AppendPrivilegedZone(st.extra_deck[p], pi.list_extra);
+    }
+    return st;
+}
+
 } // namespace ygo_ai
