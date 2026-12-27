@@ -25,6 +25,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
@@ -38,6 +39,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2084,28 +2086,79 @@ def make_handler(controller: PanelController) -> type[BaseHTTPRequestHandler]:
     return PanelHTTPHandler
 
 
-def _open_browser_window(url: str) -> None:
-    """Open URL preferentially in Edge App mode, falling back to Chrome App mode or default browser."""
-    import webbrowser
+def _find_app_browser_candidates() -> List[Tuple[str, Path]]:
+    """Return ordered list of (browser_label, executable_path) for Edge/Chrome app mode."""
+    candidates: List[Tuple[str, Path]] = []
+    seen: set[str] = set()
+
+    def _add(label: str, raw: Optional[str | Path]) -> None:
+        if not raw:
+            return
+        p = Path(raw)
+        key = str(p).lower()
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append((label, p))
 
     if os.name == "nt":
-        edge_candidates = [
-            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / r"Microsoft\Edge\Application\msedge.exe",
-            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / r"Microsoft\Edge\Application\msedge.exe",
-        ]
-        chrome_candidates = [
-            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / r"Google\Chrome\Application\chrome.exe",
-            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / r"Google\Chrome\Application\chrome.exe",
-            Path(os.environ.get("LOCALAPPDATA", "")) / r"Google\Chrome\Application\chrome.exe",
-        ]
-        for exe in edge_candidates + chrome_candidates:
-            if exe.is_file():
-                try:
-                    subprocess.Popen([str(exe), f"--app={url}"])
-                    return
-                except OSError:
-                    continue
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        _add("Edge", Path(pf86) / r"Microsoft\Edge\Application\msedge.exe")
+        _add("Edge", Path(pf) / r"Microsoft\Edge\Application\msedge.exe")
+        _add("Edge", shutil.which("msedge"))
+        _add("Chrome", Path(pf) / r"Google\Chrome\Application\chrome.exe")
+        _add("Chrome", Path(pf86) / r"Google\Chrome\Application\chrome.exe")
+        if local_app:
+            _add("Chrome", Path(local_app) / r"Google\Chrome\Application\chrome.exe")
+        _add("Chrome", shutil.which("chrome"))
+    else:
+        _add("Edge", shutil.which("msedge"))
+        _add("Edge", shutil.which("microsoft-edge"))
+        _add("Chrome", shutil.which("google-chrome"))
+        _add("Chrome", shutil.which("chrome"))
+        _add("Chrome", shutil.which("chromium"))
+
+    return candidates
+
+
+def _open_browser_window(url: str) -> str:
+    """Open URL preferentially in Edge App mode, falling back to Chrome App mode or default browser."""
+    for label, exe in _find_app_browser_candidates():
+        if exe.is_file():
+            try:
+                subprocess.Popen(
+                    [str(exe), f"--app={url}"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+                print(f"[ygo-duel-panel] 已拉起 {label} 独立窗口: {exe}", flush=True)
+                return f"{label}:{exe}"
+            except OSError:
+                continue
     webbrowser.open(url)
+    print(f"[ygo-duel-panel] 未找到 Edge/Chrome，已回退系统默认浏览器: {url}", flush=True)
+    return "default"
+
+
+def _is_panel_already_running(host: str, port: int, timeout_sec: float = 1.0) -> bool:
+    """Return True if an HTTP server is already responding on host:port."""
+    probe_host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    alive, _, _ = _probe_tcp(probe_host, port, timeout_sec=timeout_sec)
+    if not alive:
+        return False
+    url = f"http://{probe_host}:{port}/"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return 200 <= resp.status < 500
+    except urllib.error.HTTPError as exc:
+        return 200 <= exc.code < 500
+    except (OSError, urllib.error.URLError):
+        return False
 
 
 def run_self_test() -> int:
@@ -2309,6 +2362,11 @@ def run_self_test() -> int:
                     self.assertEqual(code, HTTPStatus.BAD_REQUEST)
                     self.assertFalse(mapp_rej["ok"])
                     self.assertEqual(mem_file.read_bytes(), orig_mem_bytes)
+
+                    # 10. Browser candidates & already-running panel probe
+                    cands = _find_app_browser_candidates()
+                    self.assertTrue(len(cands) > 0)
+                    self.assertTrue(_is_panel_already_running("127.0.0.1", srv_port))
                 finally:
                     dummy_stop.set()
                     ctrl.shutdown()
@@ -2348,12 +2406,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except ValueError:
                 pass
 
-    server = ThreadingHTTPServer((args.host, int(args.port)), make_handler(controller))
-    url = f"http://{args.host}:{args.port}"
+    port = int(args.port)
+    display_host = "127.0.0.1" if args.host in ("", "0.0.0.0", "::") else args.host
+    url = f"http://{display_host}:{port}"
+
+    if _is_panel_already_running(args.host, port):
+        print(f"[ygo-duel-panel] 检测到面板已在运行: {url}", flush=True)
+        if not args.no_browser:
+            _open_browser_window(url)
+        return 0
+
+    try:
+        server = ThreadingHTTPServer((args.host, port), make_handler(controller))
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 10048 or exc.errno == 98:
+            print(f"[ygo-duel-panel] 端口 {port} 已被占用，直接打开已有面板: {url}", flush=True)
+            if not args.no_browser:
+                _open_browser_window(url)
+            return 0
+        raise
+
     print(f"[ygo-duel-panel] 服务已就绪: {url}", flush=True)
     print("[ygo-duel-panel] 按 Ctrl+C 退出（仅停止面板托管子进程，不影响外部 :7911 或 SakuraFRP）。", flush=True)
     if not args.no_browser:
-        threading.Timer(0.4, _open_browser_window, args=(url,)).start()
+        def _launch_browser_bg() -> None:
+            time.sleep(0.25)
+            _open_browser_window(url)
+
+        threading.Thread(target=_launch_browser_bg, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
