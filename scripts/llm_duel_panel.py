@@ -1379,6 +1379,14 @@ class PanelController:
         extra_dir = self.paths.extra_script_dir
         assert merged_cdb is not None and base_cdb is not None and extra_dir is not None
 
+        def _arg_path(p: Path) -> str:
+            # Prefer repo-relative POSIX paths so Windows non-ASCII repo paths do not
+            # pass raw GBK bytes into C++ nlohmann::json argv logging.
+            try:
+                return p.resolve().relative_to(self.paths.repo_root.resolve()).as_posix()
+            except ValueError:
+                return str(p)
+
         cmd: List[str] = [
             str(harness),
             "--tcp-lobby-port", str(self.paths.lobby_port),
@@ -1386,11 +1394,11 @@ class PanelController:
             "--lobby-mode", "single",
         ]
         if merged_cdb.is_file():
-            cmd.extend(["--cdb", str(merged_cdb)])
+            cmd.extend(["--cdb", _arg_path(merged_cdb)])
             if extra_dir.is_dir():
-                cmd.extend(["--extra-script-dir", str(extra_dir)])
+                cmd.extend(["--extra-script-dir", _arg_path(extra_dir)])
         elif base_cdb.is_file():
-            cmd.extend(["--cdb", str(base_cdb)])
+            cmd.extend(["--cdb", _arg_path(base_cdb)])
         else:
             raise FileNotFoundError("未找到可用数据库 (merged_cards.cdb 或 assets/cards.cdb)")
 
