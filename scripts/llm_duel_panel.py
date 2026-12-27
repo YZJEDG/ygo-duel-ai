@@ -545,6 +545,151 @@ class LocalChatInjectProxy:
             pass
 
 
+class _ProcessJobGuard:
+    """Windows Job Object guard (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+
+    Binds every panel-spawned child process to the panel service lifetime so
+    children cannot outlive the panel as orphaned "external" processes on
+    console close, crash, or hard termination. Never touches external processes.
+    """
+
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    JobObjectExtendedLimitInformation = 9
+
+    def __init__(self) -> None:
+        self._handle: Any = None
+        self._k32: Any = None
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = self.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = k32.SetInformationJobObject(
+                job,
+                self.JobObjectExtendedLimitInformation,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                k32.CloseHandle(job)
+                return
+            self._k32 = k32
+            self._handle = job
+        except Exception:
+            self._k32 = None
+            self._handle = None
+
+    @property
+    def active(self) -> bool:
+        return self._handle is not None
+
+    def attach(self, proc: subprocess.Popen[Any]) -> bool:
+        if self._handle is None or self._k32 is None or proc is None:
+            return False
+        try:
+            proc_handle = getattr(proc, "_handle", None)
+            if not proc_handle:
+                return False
+            return bool(self._k32.AssignProcessToJobObject(self._handle, int(proc_handle)))
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        handle = self._handle
+        k32 = self._k32
+        self._handle = None
+        if handle is not None and k32 is not None:
+            try:
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+
+
+def _install_win_console_close_handler(on_close: Callable[[], None]) -> Any:
+    """Register SetConsoleCtrlHandler so closing the console window cleans up cleanly."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def _ctrl_handler(ctrl_type: int) -> bool:
+            # 0=CTRL_C, 1=CTRL_BREAK, 2=CTRL_CLOSE, 5=CTRL_LOGOFF, 6=CTRL_SHUTDOWN
+            if ctrl_type in (0, 1, 2, 5, 6):
+                try:
+                    on_close()
+                except Exception:
+                    pass
+                return ctrl_type == 2
+            return False
+
+        cb = handler_type(_ctrl_handler)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+        k32.SetConsoleCtrlHandler.argtypes = [handler_type, wintypes.BOOL]
+        if k32.SetConsoleCtrlHandler(cb, True):
+            return cb
+    except Exception:
+        pass
+    return None
+
+
 @dataclass
 class PanelPaths:
     repo_root: Path = REPO_ROOT
@@ -589,6 +734,7 @@ class PanelController:
     def __init__(self, paths: Optional[PanelPaths] = None) -> None:
         self.paths = paths or PanelPaths()
         self._lock = threading.RLock()
+        self._job_guard = _ProcessJobGuard()
 
         # Duel process state
         self.duel_logs = RingLogBuffer(maxlen=400)
@@ -1170,6 +1316,7 @@ class PanelController:
                 self.duel_logs.append(f"[ERROR] {msg}", level="error", stream="panel")
                 break
 
+            self._job_guard.attach(proc)
             with self._lock:
                 self._duel_proc = proc
 
@@ -1476,8 +1623,11 @@ class PanelController:
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        attached = self._job_guard.attach(proc)
         with self._lock:
             self._lobby_proc = proc
+        if attached:
+            self.lobby_logs.append("[PANEL] 已绑定大厅进程到面板生命周期 (Job Object，随服务退出自动回收)。", stream="panel")
 
         def _pump(pipe: Any, stream_name: str) -> None:
             try:
@@ -1711,6 +1861,7 @@ class PanelController:
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        self._job_guard.attach(proc)
         with self._lock:
             self._tunnel_proc = proc
 
@@ -1984,6 +2135,10 @@ class PanelController:
             pass
         try:
             self.stop_tunnel()
+        except Exception:
+            pass
+        try:
+            self._job_guard.close()
         except Exception:
             pass
         sf = self._duel_status_file
@@ -2502,6 +2657,29 @@ def run_self_test() -> int:
                         ctrl._duel_is_running = orig_is_running  # type: ignore[method-assign]
                         ctrl._duel_proc = None
                         ctrl._duel_status_file = None
+
+                    # 12. Windows Job Object kills bound child when guard closes
+                    if os.name == "nt":
+                        jg = _ProcessJobGuard()
+                        self.assertTrue(jg.active)
+                        child = subprocess.Popen(
+                            [sys.executable, "-c", "import time; time.sleep(30)"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        try:
+                            self.assertTrue(jg.attach(child))
+                            time.sleep(0.15)
+                            self.assertIsNone(child.poll())
+                            jg.close()
+                            child.wait(timeout=3.0)
+                            self.assertIsNotNone(child.poll())
+                        finally:
+                            jg.close()
+                            if child.poll() is None:
+                                child.kill()
+                                child.wait(timeout=2.0)
                 finally:
                     dummy_stop.set()
                     ctrl.shutdown()
@@ -2528,6 +2706,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     controller = PanelController(PanelPaths(repo_root=REPO_ROOT))
     atexit.register(controller.shutdown)
+    _win_ctrl_cb = _install_win_console_close_handler(controller.shutdown)  # keep reference alive
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         controller.shutdown()
