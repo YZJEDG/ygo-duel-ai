@@ -37,10 +37,10 @@ DEFAULT_DEPTH_LEVEL = "normal"
 THINK_LEVEL_CHOICES: Tuple[str, ...] = ("off", "low", "smart", "high", "max")
 DEPTH_LEVEL_CHOICES: Tuple[str, ...] = ("normal", "deep")
 THINK_PROFILES: Dict[str, Dict[str, Any]] = {
-    "off": {"tag": "off", "thinking_type": "disabled", "reasoning_effort": None, "max_tokens": 256, "timeout_s": 25.0},
-    "low": {"tag": "low", "thinking_type": "enabled", "reasoning_effort": "low", "max_tokens": 1024, "timeout_s": 35.0},
-    "high": {"tag": "high", "thinking_type": "enabled", "reasoning_effort": "high", "max_tokens": 2048, "timeout_s": 60.0},
-    "max": {"tag": "max", "thinking_type": "enabled", "reasoning_effort": "max", "max_tokens": 4096, "timeout_s": 90.0},
+    "off": {"tag": "off", "thinking_type": "disabled", "reasoning_effort": None, "max_tokens": 512, "timeout_s": 25.0},
+    "low": {"tag": "low", "thinking_type": "enabled", "reasoning_effort": "low", "max_tokens": 2048, "timeout_s": 35.0},
+    "high": {"tag": "high", "thinking_type": "enabled", "reasoning_effort": "high", "max_tokens": 4096, "timeout_s": 60.0},
+    "max": {"tag": "max", "thinking_type": "enabled", "reasoning_effort": "max", "max_tokens": 8192, "timeout_s": 90.0},
 }
 PHASE_MAIN1 = 0x04
 PHASE_MAIN2 = 0x100
@@ -66,6 +66,13 @@ DIY_CODE_MIN = 98000000
 DEEP_PASS1_TIMEOUT_DEFAULT_S = 15.0
 DEEP_SHADOW_K = 8
 DEEP_SHADOW_MAX_MS = 1500.0
+JSON_RETRY_MAX_TOKENS = 256
+JSON_RETRY_TIMEOUT_S = 10.0
+JSON_RETRY_REASONING_TAIL_CHARS = 600
+PLACE_COLUMN_KEYWORDS: Tuple[str, ...] = ("相同纵列", "纵列")
+EMZ_PLACE_ORDER: Tuple[int, ...] = (5, 6)
+MMZ_PLACE_ORDER: Tuple[int, ...] = (2, 1, 3, 0, 4)
+SZ_PLACE_ORDER: Tuple[int, ...] = (0, 4, 1, 3, 2)
 
 
 def _is_pass_action(act: Dict[str, Any]) -> bool:
@@ -204,31 +211,27 @@ def resolve_think_profile(
         legal_cnt = len(legal)
         non_pass_cnt = _non_pass_action_count(dec)
 
-        # 1. Main-phase IdleCmd with >= 2 non-pass candidates
-        if dec_type in ("IdleCmd", "SelectIdleCmd") and non_pass_cnt >= 2:
-            if board is None:
-                return dict(THINK_PROFILES["high"])
-            me = int(getattr(board, "perspective_player", 0)) & 1
-            if int(getattr(board, "turn_player", 0)) & 1 == me and int(getattr(board, "phase", 0)) in MAIN_PHASES:
-                return dict(THINK_PROFILES["high"])
+        # 1. Own Main-phase IdleCmd: >= 3 non-pass candidates, or involves DIY card (>= 98000000) with >= 2 non-pass candidates
+        if dec_type in ("IdleCmd", "SelectIdleCmd"):
+            has_diy = any(
+                isinstance(a, dict) and (int(a.get("card_code", 0) or 0) & 0x7FFFFFFF) >= DIY_CODE_MIN
+                for a in legal
+            )
+            if non_pass_cnt >= 3 or (has_diy and non_pass_cnt >= 2):
+                if board is None:
+                    return dict(THINK_PROFILES["high"])
+                me = int(getattr(board, "perspective_player", 0)) & 1
+                if int(getattr(board, "turn_player", 0)) & 1 == me and int(getattr(board, "phase", 0)) in MAIN_PHASES:
+                    return dict(THINK_PROFILES["high"])
 
-        # 2. Search/send/material selection with >= 2 candidates
-        if dec_type in SELECT_DECISION_TYPES and legal_cnt >= 2:
+        # 2. Multi-option search/select (SelectCard / SelectSum / SelectUnselectCard) with >= 4 candidates
+        if dec_type in ("SelectCard", "SelectSum", "SelectUnselectCard") and legal_cnt >= 4:
             return dict(THINK_PROFILES["high"])
 
-        # 3. Chain/negate point with >= 1 non-pass candidate and opp field or chain non-empty
-        if dec_type == "SelectChain" and non_pass_cnt >= 1:
-            chain_non_empty = bool(dec.get("current_chain")) or bool(
-                board is not None and (getattr(board, "current_chain", None) or [])
-            )
-            opp_field_non_empty = _opp_has_field_cards(board)
-            if chain_non_empty or opp_field_non_empty:
-                return dict(THINK_PROFILES["high"])
-
-        # 4. BattleCmd with lethal radar or >= 3 candidates
+        # 3. BattleCmd with lethal radar AND >= 3 candidates
         if dec_type in ("BattleCmd", "SelectBattleCmd"):
             is_lethal, _, _ = _is_lethal_radar(board)
-            if is_lethal or legal_cnt >= 3:
+            if is_lethal and legal_cnt >= 3:
                 return dict(THINK_PROFILES["high"])
 
         return dict(THINK_PROFILES["low"])
@@ -1221,12 +1224,13 @@ def format_decision_log(
         chosen_act = decision["legal_actions"][0]
     action_label = _format_action_label_compact(chosen_act, card_store) if chosen_act else f"id={rec_id}"
     reason = _clean_text(str(advice.get("llm_reason") or ""), max_chars=50)
+    retry_tag = " [json_retry_ok]" if advice.get("json_retry_ok") else ""
     deep_tag = ""
     if advice.get("deep_2pass"):
         total_ms = float(advice.get("deep_total_ms", lat_ms) or lat_ms)
         p1_stat = "ok" if advice.get("deep_pass1_ok") else "fallback"
         deep_tag = f" [DEEP-2PASS {p1_stat} {total_ms:.0f}ms]"
-    return f"[DSH T{int(turn)} {phase_s}] {mode_s}{deep_tag} ({lat_ms:.0f}ms) -> {action_label} | {reason}"
+    return f"[DSH T{int(turn)} {phase_s}] {mode_s}{retry_tag}{deep_tag} ({lat_ms:.0f}ms) -> {action_label} | {reason}"
 
 
 class DuelActionMemory:
@@ -1239,12 +1243,29 @@ class DuelActionMemory:
         self.opp_revealed_cards: List[str] = []
         self._opp_revealed_seen: Set[str] = set()
         self.pass_chain_marks: Set[Tuple[int, int, int]] = set()
+        self.last_action_turn: int = -1
+        self.last_action_phase: int = -1
+        self.last_action_card_code: int = 0
 
     def reset(self) -> None:
         self.recent_actions.clear()
         self.opp_revealed_cards.clear()
         self._opp_revealed_seen.clear()
         self.pass_chain_marks.clear()
+        self.last_action_turn = -1
+        self.last_action_phase = -1
+        self.last_action_card_code = 0
+
+    def note_action_card(self, turn: int, phase: int, card_code: int) -> None:
+        cc = int(card_code or 0) & 0x7FFFFFFF
+        self.last_action_turn = int(turn)
+        self.last_action_phase = int(phase)
+        self.last_action_card_code = cc
+
+    def get_last_action_card(self, turn: int, phase: int) -> int:
+        if self.last_action_turn == int(turn) and self.last_action_phase == int(phase):
+            return int(self.last_action_card_code or 0)
+        return 0
 
     def record_action(
         self,
@@ -1420,13 +1441,67 @@ class DeckMemoryStore:
         return str(self.default_entry.get("id") or "default_modern"), text
 
 
+def _has_any_link_monster(board: Any, card_store: CardTextStore, me: int) -> bool:
+    for c in (getattr(board, "zones", {}) or {}).values():
+        if not isinstance(c, dict):
+            continue
+        if int(c.get("location", 0)) != LOC_MZONE:
+            continue
+        if _is_zone_card_hidden(c, me):
+            continue
+        if int(c.get("link", 0) or 0) > 0:
+            return True
+        if (int(c.get("type", 0) or 0) & TYPE_LINK) != 0:
+            return True
+        cc_z = int(c.get("code", 0) or 0) & 0x7FFFFFFF
+        if cc_z > 0:
+            card_z = card_store.get(cc_z)
+            if card_z is not None and (int(card_z.get("type", 0)) & TYPE_LINK) != 0:
+                return True
+    return False
+
+
+def _collect_place_related_codes(
+    board: Any,
+    decision: Dict[str, Any],
+    memory: Optional[DuelActionMemory],
+) -> Set[int]:
+    codes: Set[int] = set()
+    dc = int(decision.get("card_code", 0) or 0) & 0x7FFFFFFF
+    if dc > 0:
+        codes.add(dc)
+    for act in decision.get("legal_actions", []) or []:
+        if isinstance(act, dict):
+            cc = int(act.get("card_code", 0) or 0) & 0x7FFFFFFF
+            if cc > 0:
+                codes.add(cc)
+    for ch_src in (
+        decision.get("current_chain"),
+        getattr(board, "current_chain", None),
+    ):
+        if not isinstance(ch_src, (list, tuple)):
+            continue
+        for ch in ch_src:
+            if isinstance(ch, dict):
+                cc = int(ch.get("code", 0) or 0) & 0x7FFFFFFF
+                if cc > 0:
+                    codes.add(cc)
+    if memory is not None:
+        turn_v = int(getattr(board, "turn_count", 0))
+        phase_v = int(getattr(board, "phase", 0))
+        last_cc = memory.get_last_action_card(turn_v, phase_v)
+        if last_cc > 0:
+            codes.add(last_cc)
+    return codes
+
+
 def fast_filter_action(
     board: Any,
     decision: Dict[str, Any],
     card_store: CardTextStore,
     memory: Optional[DuelActionMemory] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Conservative zero-API fast filter for low-value prompts (SelectPosition & pass_chain)."""
+    """Conservative zero-API fast filter for low-value prompts (SelectPosition, SelectPlace & pass_chain)."""
     dec_type = str(decision.get("decision_type", ""))
     legal = decision.get("legal_actions", []) or []
     if len(legal) <= 1:
@@ -1504,12 +1579,102 @@ def fast_filter_action(
                     model_name="fast_filter",
                 )
 
+    # Rule C: SelectPlace (own zone only; no SelectDisfield; no Link monsters on either side; no column keywords)
+    if dec_type == "SelectPlace":
+        me = int(getattr(board, "perspective_player", 0)) & 1
+        dec_player = decision.get("player")
+        if dec_player is not None and (int(dec_player) & 1) != me:
+            return None
+        raw_resps = decision.get("raw_responses")
+        has_aligned_raw = isinstance(raw_resps, (list, tuple)) and len(raw_resps) == len(legal)
+        locs: Set[int] = set()
+        for i, act in enumerate(legal):
+            if not isinstance(act, dict):
+                return None
+            if str(act.get("category", "")).strip().lower() != "place":
+                return None
+            loc = int(act.get("location", 0) or 0)
+            seq = act.get("sequence")
+            if loc not in (LOC_MZONE, LOC_SZONE) or seq is None or isinstance(seq, bool):
+                return None
+            seq_i = int(seq)
+            if loc == LOC_MZONE and seq_i not in (0, 1, 2, 3, 4, 5, 6):
+                return None
+            if loc == LOC_SZONE and seq_i not in (0, 1, 2, 3, 4, 5):
+                return None
+            tc = act.get("target_controller")
+            if tc is not None and (int(tc) & 1) != me:
+                return None
+            ctrl = act.get("controller")
+            if ctrl is not None and (int(ctrl) & 1) != me:
+                return None
+            if has_aligned_raw:
+                rb = raw_resps[i]
+                if not isinstance(rb, (bytes, bytearray)) or len(rb) != 3:
+                    return None
+                if (rb[0] & 1) != me:
+                    return None
+            locs.add(loc)
+        if len(locs) != 1:
+            return None
+        if _has_any_link_monster(board, card_store, me):
+            return None
+        for cc in _collect_place_related_codes(board, decision, memory):
+            card = card_store.get(cc)
+            if card is None:
+                continue
+            desc = str(card.get("desc") or "")
+            if any(kw in desc for kw in PLACE_COLUMN_KEYWORDS):
+                return None
+
+        best_idx = 0
+        best_rank = (99, 99)
+        only_loc = next(iter(locs))
+        for i, act in enumerate(legal):
+            seq_i = int(act.get("sequence", -1))
+            if only_loc == LOC_MZONE:
+                if seq_i in EMZ_PLACE_ORDER:
+                    rank = (0, EMZ_PLACE_ORDER.index(seq_i))
+                elif seq_i in MMZ_PLACE_ORDER:
+                    rank = (1, MMZ_PLACE_ORDER.index(seq_i))
+                else:
+                    rank = (9, seq_i)
+            else:
+                if seq_i in SZ_PLACE_ORDER:
+                    rank = (2, SZ_PLACE_ORDER.index(seq_i))
+                elif seq_i == 5:
+                    rank = (3, 0)
+                else:
+                    rank = (9, seq_i)
+            if rank < best_rank:
+                best_rank = rank
+                best_idx = i
+        picked_seq = int(legal[best_idx].get("sequence", 0))
+        if only_loc == LOC_MZONE:
+            if picked_seq in EMZ_PLACE_ORDER:
+                reason_s = f"快判：优先空闲额外怪兽区(格{picked_seq})"
+            else:
+                reason_s = f"快判：中央优先主怪兽区(格{picked_seq})"
+        else:
+            reason_s = f"快判：避开中间格选魔陷区(格{picked_seq})"
+        return _build_llm_advice(
+            decision=decision,
+            picked_idx=best_idx,
+            reason_text=reason_s,
+            card_store=card_store,
+            model_mode="llm_fast_place",
+            latency_ms=0.0,
+            visible_card_count=0,
+            model_name="fast_filter",
+        )
+
     return None
 
 
 BASE_SYSTEM_PROMPT = (
     "你是顶级的游戏王大师决斗/OCG实机AI选手（支持DIY扩展卡）。"
     "请严格依据当前公开局面、合法候选列表以及附带的中文卡面效果文本，做出最有利于获胜的决策。"
+    "思考过程务必简洁凝练，不要冗长复述卡文，优先留足预算输出完整合法 JSON。"
     "你必须只输出一个合法的 JSON 对象，格式严格为："
     '{"action_index": <0到N-1的整数>, "reason": "<30字以内的简短中文理由>", "pass_chain_card": <可选,整数卡号>, "turn_plan": "<可选,<=140字>"}。'
     "其中 pass_chain_card 仅在你认为本回合当前阶段若再次只询问某张卡要不要连锁发动可直接跳过时填写该卡卡号，否则省略。"
@@ -2016,20 +2181,33 @@ class DeepSeekClient:
 
         last_err = ""
         attempts = 0
+        need_json_retry = False
+        retry_trigger = ""
+        retry_reasoning = ""
         for attempt in range(self.max_retries + 1):
             attempts += 1
             self.call_count += 1
             try:
                 resp_obj = transport(self.endpoint, payload, headers, eff_timeout)
                 content = ""
+                reasoning_content = ""
+                finish_reason = ""
                 choices = resp_obj.get("choices") if isinstance(resp_obj, dict) else None
-                if isinstance(choices, list) and choices:
-                    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    finish_reason = str(choices[0].get("finish_reason") or "").strip().lower()
+                    msg = choices[0].get("message")
                     if isinstance(msg, dict):
                         content = str(msg.get("content") or "")
+                        reasoning_content = str(msg.get("reasoning_content") or "")
                 parsed = extract_json_object(content)
-                lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                if parsed is not None:
+                if finish_reason == "length":
+                    retry_trigger = "length"
+                elif not content.strip():
+                    retry_trigger = "empty_content"
+                elif parsed is None:
+                    retry_trigger = "invalid_json"
+                if not retry_trigger and parsed is not None:
+                    lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                     return parsed, {
                         "ok": True,
                         "latency_ms": lat_ms,
@@ -2037,7 +2215,10 @@ class DeepSeekClient:
                         "model": self.model,
                         "error": "",
                     }
-                last_err = f"invalid_json:{content[:80]}"
+                last_err = f"invalid_json:{content[:80]}" if parsed is None else f"truncated_finish_reason:{finish_reason}"
+                retry_reasoning = reasoning_content
+                need_json_retry = True
+                break
             except urllib.error.HTTPError as exc:
                 last_err = f"http_{exc.code}"
                 # Do not retry auth/bad-request errors
@@ -2049,6 +2230,69 @@ class DeepSeekClient:
                 last_err = f"error:{type(exc).__name__}"
             if attempt < self.max_retries:
                 time.sleep(0.35)
+
+        if need_json_retry:
+            tail_reasoning = retry_reasoning.strip()
+            if len(tail_reasoning) > JSON_RETRY_REASONING_TAIL_CHARS:
+                tail_reasoning = tail_reasoning[-JSON_RETRY_REASONING_TAIL_CHARS:]
+            retry_parts: List[str] = []
+            if tail_reasoning:
+                retry_parts.append(f"【刚才的思考结论线索（末尾截断）】\n{tail_reasoning}")
+            retry_parts.append(
+                "上一次响应未输出完整合法 JSON（内容为空、被截断或格式错误）。"
+                "请直接输出一个完整合法的决策 JSON 对象，不要附加解释文字。"
+            )
+            retry_payload: Dict[str, Any] = {
+                "model": self.model,
+                "messages": list(clean_msgs) + [{"role": "user", "content": "\n\n".join(retry_parts)}],
+                "response_format": {"type": "json_object"},
+                "max_tokens": JSON_RETRY_MAX_TOKENS,
+                "thinking": {"type": "disabled"},
+            }
+            if "reasoner" not in self.model.lower():
+                retry_payload["temperature"] = 0.0
+            attempts += 1
+            self.call_count += 1
+            retry_err = ""
+            try:
+                r_obj = transport(self.endpoint, retry_payload, headers, JSON_RETRY_TIMEOUT_S)
+                r_content = ""
+                r_choices = r_obj.get("choices") if isinstance(r_obj, dict) else None
+                if isinstance(r_choices, list) and r_choices and isinstance(r_choices[0], dict):
+                    r_msg = r_choices[0].get("message")
+                    if isinstance(r_msg, dict):
+                        r_content = str(r_msg.get("content") or "")
+                r_parsed = extract_json_object(r_content)
+                lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if r_parsed is not None:
+                    return r_parsed, {
+                        "ok": True,
+                        "latency_ms": lat_ms,
+                        "attempts": attempts,
+                        "model": self.model,
+                        "error": "",
+                        "json_retry": True,
+                        "json_retry_ok": True,
+                        "json_retry_reason": retry_trigger,
+                    }
+                retry_err = f"invalid_json:{r_content[:80]}"
+            except urllib.error.HTTPError as exc:
+                retry_err = f"http_{exc.code}"
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                retry_err = f"net_error:{type(exc).__name__}"
+            except Exception as exc:
+                retry_err = f"error:{type(exc).__name__}"
+            lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return None, {
+                "ok": False,
+                "latency_ms": lat_ms,
+                "attempts": attempts,
+                "model": self.model,
+                "error": f"json_retry_failed({retry_trigger}):{retry_err}",
+                "json_retry": True,
+                "json_retry_ok": False,
+                "json_retry_reason": retry_trigger,
+            }
 
         lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return None, {
@@ -2498,6 +2742,16 @@ def choose_action(
             sent_ids=new_ids,
         )
 
+    # Track last acted card code in same (turn, phase) for SelectPlace column-keyword checks
+    if memory is not None and dec_type != "SelectPlace":
+        picked_act_obj = legal[picked_idx]
+        picked_cc = int(picked_act_obj.get("card_code", 0) or 0) & 0x7FFFFFFF
+        picked_cat = str(picked_act_obj.get("category", "")).strip().lower()
+        if picked_cc > 0:
+            memory.note_action_card(turn_val, phase_val, picked_cc)
+        elif picked_cat in ("to_bp", "to_m2", "to_ep"):
+            memory.note_action_card(turn_val, phase_val, 0)
+
     deep_total_ms = (time.perf_counter() - t_total_start) * 1000.0
     adv = _build_llm_advice(
         decision=decision,
@@ -2513,6 +2767,9 @@ def choose_action(
     adv["think_effective"] = str(profile["tag"])
     adv["depth_level"] = str(eff_depth)
     adv["stateful_session"] = bool(session is not None)
+    if telem.get("json_retry_ok"):
+        adv["json_retry_ok"] = True
+        adv["json_retry_reason"] = str(telem.get("json_retry_reason") or "")
     if saved_turn_plan:
         adv["turn_plan"] = saved_turn_plan
     if deep_2pass_used:
@@ -3105,10 +3362,10 @@ def run_self_test() -> int:
     cli_cap = DeepSeekClient(api_key="sk-cap", max_retries=0, transport=_mock_capture)
     assert cli_cap.model == "deepseek-flash"
     for lvl, exp_type, exp_eff, exp_tok in [
-        ("off", "disabled", None, 256),
-        ("low", "enabled", "low", 1024),
-        ("high", "enabled", "high", 2048),
-        ("max", "enabled", "max", 4096),
+        ("off", "disabled", None, 512),
+        ("low", "enabled", "low", 2048),
+        ("high", "enabled", "high", 4096),
+        ("max", "enabled", "max", 8192),
     ]:
         captured_payloads.clear()
         adv_t = choose_action(board, dec_multi, store, cli_cap, enable_fast_filter=False, think_level=lvl)
@@ -3373,6 +3630,194 @@ def run_self_test() -> int:
     assert "[沙盒展开参考(4步): 终场怪=光灵征龙-辉耀+方界引导者 普拉纳, 总打点=5800, 剩手牌=3, 参考胜率=71%]" in cr_line, cr_line
     assert _format_combo_rollout({"steps_taken": 0, "final_my_mzone": [98000107]}, store) == ""
 
+    # 17. Hotfix: no-think JSON retry, 0ms llm_fast_place, and tuned smart thresholds
+    assert "思考过程务必简洁凝练" in BASE_SYSTEM_PROMPT
+
+    # 17a. Truncated empty content + reasoning_content triggers 1 fast no-think retry (no onnx_pv fallback)
+    retry_calls: List[Dict[str, Any]] = []
+    long_head = "HEAD_DROP_" + ("x" * 700)
+    tail_clue = "最终结论：选动作1展开"
+    full_reasoning = long_head + tail_clue
+
+    def _mock_trunc_then_ok(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+        retry_calls.append({"payload": json.loads(json.dumps(payload)), "timeout": timeout_s})
+        if len(retry_calls) == 1:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "", "reasoning_content": full_reasoning},
+                    }
+                ]
+            }
+        return {"choices": [{"finish_reason": "stop", "message": {"content": '{"action_index": 1, "reason": "重试恢复决策"}'}}]}
+
+    cli_retry_ok = DeepSeekClient(api_key="sk-retry", max_retries=1, transport=_mock_trunc_then_ok)
+    fb_hit = {"n": 0}
+    adv_retry_ok = choose_action(
+        board,
+        dec_multi,
+        store,
+        cli_retry_ok,
+        fallback_advice_fn=lambda: (fb_hit.__setitem__("n", fb_hit["n"] + 1) or {"ok": True, "model_mode": "onnx_pv", "recommended_action_id": 12, "candidates": [], "telemetry": {"search_ms": 1.0}}),
+        enable_fast_filter=False,
+        think_level="smart",
+    )
+    assert len(retry_calls) == 2, f"expected 1 main + 1 fast no-think retry, got {len(retry_calls)}"
+    assert fb_hit["n"] == 0 and adv_retry_ok["llm_fallback"] is False, adv_retry_ok
+    assert adv_retry_ok["recommended_action_id"] == 11 and adv_retry_ok.get("json_retry_ok") is True, adv_retry_ok
+    r_pl = retry_calls[1]["payload"]
+    assert r_pl["thinking"] == {"type": "disabled"} and r_pl["max_tokens"] == 256 and retry_calls[1]["timeout"] == 10.0, retry_calls[1]
+    r_user_msg = r_pl["messages"][-1]["content"]
+    assert tail_clue in r_user_msg and "HEAD_DROP_" not in r_user_msg, r_user_msg
+    retry_log_line = format_decision_log(1, 0x04, adv_retry_ok, dec_multi, store)
+    assert "[json_retry_ok]" in retry_log_line, retry_log_line
+
+    # invalid_json also triggers fast no-think retry and recovers
+    inv_calls = {"n": 0}
+
+    def _mock_inv_then_ok(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+        inv_calls["n"] += 1
+        if inv_calls["n"] == 1:
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "{broken json"}}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": '{"action_index": 0, "reason": "JSON修复"}'}}]}
+
+    adv_inv_ok = choose_action(board, dec_multi, store, DeepSeekClient(api_key="sk-inv", max_retries=0, transport=_mock_inv_then_ok), enable_fast_filter=False, think_level="low")
+    assert inv_calls["n"] == 2 and adv_inv_ok["llm_fallback"] is False and adv_inv_ok["recommended_action_id"] == 10 and adv_inv_ok.get("json_retry_ok") is True
+
+    # Both primary and no-think retry fail -> falls back to onnx_pv with clear reason
+    fail_calls = {"n": 0}
+
+    def _mock_always_empty(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+        fail_calls["n"] += 1
+        return {"choices": [{"finish_reason": "length", "message": {"content": "", "reasoning_content": "想太多"}}]}
+
+    adv_retry_fail = choose_action(
+        board,
+        dec_multi,
+        store,
+        DeepSeekClient(api_key="sk-fail", max_retries=1, transport=_mock_always_empty),
+        fallback_advice_fn=lambda: {"ok": True, "model_mode": "onnx_pv", "recommended_action_id": 12, "candidates": [], "telemetry": {"search_ms": 1.0}},
+        enable_fast_filter=False,
+        think_level="low",
+    )
+    assert fail_calls["n"] == 2 and adv_retry_fail["llm_fallback"] is True and adv_retry_fail["recommended_action_id"] == 12
+    assert "json_retry_failed(length)" in adv_retry_fail["llm_error"], adv_retry_fail
+    fail_log_line = format_decision_log(1, 0x04, adv_retry_fail, dec_multi, store)
+    assert "[json_retry_ok]" not in fail_log_line and "json_retry_failed(length)" in fail_log_line, fail_log_line
+
+    # 17b. llm_fast_place: 0ms placement priority & Link/column/opponent/SelectDisfield guards
+    def _make_place_dec(seqs: Sequence[int], loc: int = LOC_MZONE, dec_type: str = "SelectPlace", z_player: int = 0, card_code: int = 0) -> Dict[str, Any]:
+        acts = [
+            {"action_id": idx, "category": "place", "card_code": card_code, "desc_id": 0, "location": loc, "sequence": sq, "raw_responsei": 0}
+            for idx, sq in enumerate(seqs)
+        ]
+        raws = [bytes([z_player & 1, loc & 0xFF, sq & 0xFF]) for sq in seqs]
+        return {"decision_type": dec_type, "player": 0, "cancelable": False, "legal_actions": acts, "raw_responses": raws}
+
+    place_api_calls = {"n": 0}
+
+    def _mock_place_llm(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+        place_api_calls["n"] += 1
+        return {"choices": [{"message": {"content": '{"action_index": 0, "reason": "LLM选格"}'}}]}
+
+    cli_pl = DeepSeekClient(api_key="sk-pl", max_retries=0, transport=_mock_place_llm)
+    mem_pl = DuelActionMemory()
+
+    # MMZ center-first: 2 -> 1 -> 3 -> 0 -> 4
+    adv_mmz = choose_action(board, _make_place_dec([0, 1, 2, 3, 4], LOC_MZONE), store, cli_pl, memory=mem_pl)
+    assert adv_mmz["model_mode"] == "llm_fast_place" and adv_mmz["recommended_action_id"] == 2 and place_api_calls["n"] == 0, adv_mmz
+    place_log_line = format_decision_log(1, 0x04, adv_mmz, _make_place_dec([0, 1, 2, 3, 4], LOC_MZONE), store)
+    assert "llm_fast_place (0ms) -> 选择放置格子 | 快判：" in place_log_line, place_log_line
+    adv_mmz2 = choose_action(board, _make_place_dec([0, 4, 3, 1], LOC_MZONE), store, cli_pl, memory=mem_pl)
+    assert adv_mmz2["model_mode"] == "llm_fast_place" and adv_mmz2["recommended_action_id"] == 3 and place_api_calls["n"] == 0, adv_mmz2  # seq 1
+    # EMZ available -> picks EMZ 5 (or 6)
+    adv_emz = choose_action(board, _make_place_dec([0, 2, 5, 6], LOC_MZONE), store, cli_pl, memory=mem_pl)
+    assert adv_emz["model_mode"] == "llm_fast_place" and adv_emz["recommended_action_id"] == 2 and place_api_calls["n"] == 0, adv_emz  # seq 5
+    # SZONE outer-first anti-Impermanence: 0 -> 4 -> 1 -> 3 -> 2
+    adv_sz = choose_action(board, _make_place_dec([2, 3, 1, 4, 0], LOC_SZONE), store, cli_pl, memory=mem_pl)
+    assert adv_sz["model_mode"] == "llm_fast_place" and adv_sz["recommended_action_id"] == 4 and place_api_calls["n"] == 0, adv_sz  # seq 0
+    adv_sz2 = choose_action(board, _make_place_dec([2, 3, 1, 4], LOC_SZONE), store, cli_pl, memory=mem_pl)
+    assert adv_sz2["model_mode"] == "llm_fast_place" and adv_sz2["recommended_action_id"] == 3 and place_api_calls["n"] == 0, adv_sz2  # seq 4
+
+    # Guard: SelectDisfield & opponent zones MUST pass through to LLM
+    adv_dis = choose_action(board, _make_place_dec([0, 1, 2], LOC_MZONE, dec_type="SelectDisfield", z_player=1), store, cli_pl, memory=mem_pl)
+    assert adv_dis["model_mode"] != "llm_fast_place" and place_api_calls["n"] == 1
+    adv_opp_z = choose_action(board, _make_place_dec([0, 1, 2], LOC_MZONE, dec_type="SelectPlace", z_player=1), store, cli_pl, memory=mem_pl)
+    assert adv_opp_z["model_mode"] != "llm_fast_place" and place_api_calls["n"] == 2
+
+    # Guard: Link monster on either side MUST pass through to LLM
+    class _LinkBoard(_DummyBoard):
+        zones = {
+            (0, LOC_MZONE, 5): {"code": 99999992, "controller": 0, "location": LOC_MZONE, "sequence": 5, "position": POS_FACEUP_ATTACK, "link": 1, "is_masked": False},
+        }
+    store._cards[99999992] = {"id": 99999992, "name": "测试连接怪", "desc": "link", "type": TYPE_MONSTER | TYPE_LINK, "atk": 1000, "def": 0, "level": 1, "race": 1, "attribute": 1}
+    store._cards[99999993] = {"id": 99999993, "name": "测试纵列陷阱", "desc": "让相同纵列的效果无效。", "type": TYPE_TRAP, "atk": 0, "def": 0, "level": 0, "race": 0, "attribute": 0}
+    try:
+        adv_link = choose_action(_LinkBoard(), _make_place_dec([0, 1, 2], LOC_MZONE), store, cli_pl, memory=mem_pl)
+        assert adv_link["model_mode"] != "llm_fast_place" and place_api_calls["n"] == 3
+        # Guard: Link monster on opponent side (via card_store type lookup without link field)
+        class _OppLinkBoard(_DummyBoard):
+            zones = {
+                (1, LOC_MZONE, 5): {"code": 99999992, "controller": 1, "location": LOC_MZONE, "sequence": 5, "position": POS_FACEUP_ATTACK, "is_masked": False},
+            }
+        adv_olink = choose_action(_OppLinkBoard(), _make_place_dec([0, 1, 2], LOC_MZONE), store, cli_pl, memory=mem_pl)
+        assert adv_olink["model_mode"] != "llm_fast_place" and place_api_calls["n"] == 4
+        # Guard: column keyword via decision card_code & via memory.note_action_card
+        adv_col1 = choose_action(board, _make_place_dec([0, 1, 2, 3, 4], LOC_SZONE, card_code=99999993), store, cli_pl, memory=mem_pl)
+        assert adv_col1["model_mode"] != "llm_fast_place" and place_api_calls["n"] == 5
+        mem_pl.note_action_card(board.turn_count, board.phase, 99999993)
+        adv_col2 = choose_action(board, _make_place_dec([0, 1, 2, 3, 4], LOC_SZONE), store, cli_pl, memory=mem_pl)
+        assert adv_col2["model_mode"] != "llm_fast_place" and place_api_calls["n"] == 6
+        mem_pl.reset()
+        # Real Infinite Impermanence (10045474) if present in cdb
+        c_imp = store.get(10045474)
+        if c_imp is not None and "纵列" in str(c_imp.get("desc") or ""):
+            mem_pl.note_action_card(board.turn_count, board.phase, 10045474)
+            adv_imp = choose_action(board, _make_place_dec([0, 1, 2, 3, 4], LOC_SZONE), store, cli_pl, memory=mem_pl)
+            assert adv_imp["model_mode"] != "llm_fast_place" and place_api_calls["n"] == 7
+    finally:
+        store._cards.pop(99999992, None)
+        store._cards.pop(99999993, None)
+
+    # 17c. Tuned smart escalation thresholds
+    dec_idle_2_nondiy = {
+        "decision_type": "IdleCmd",
+        "legal_actions": [
+            {"action_id": 0, "category": "summon", "card_code": 89631139},
+            {"action_id": 1, "category": "activate", "card_code": 14558127},
+            {"action_id": 2, "category": "to_ep", "card_code": 0},
+        ],
+    }
+    dec_idle_3_nondiy = {
+        "decision_type": "IdleCmd",
+        "legal_actions": [
+            {"action_id": 0, "category": "summon", "card_code": 89631139},
+            {"action_id": 1, "category": "activate", "card_code": 14558127},
+            {"action_id": 2, "category": "sset", "card_code": 10045474},
+            {"action_id": 3, "category": "to_ep", "card_code": 0},
+        ],
+    }
+    assert resolve_think_profile("smart", dec_idle_2_nondiy, board=board)["tag"] == "low"
+    assert resolve_think_profile("smart", dec_idle_2_nondiy, board=board)["max_tokens"] == 2048
+    assert resolve_think_profile("smart", dec_idle_3_nondiy, board=board)["tag"] == "high"
+    assert resolve_think_profile("smart", dec_idle_3_nondiy, board=board)["max_tokens"] == 4096
+    assert resolve_think_profile("smart", dec_idle3, board=board)["tag"] == "high"  # DIY + >=2 non-pass
+    for sdt in ("SelectCard", "SelectSum", "SelectUnselectCard"):
+        assert resolve_think_profile("smart", {"decision_type": sdt, "legal_actions": [{"action_id": i} for i in range(3)]}, board=board)["tag"] == "low"
+        assert resolve_think_profile("smart", {"decision_type": sdt, "legal_actions": [{"action_id": i} for i in range(4)]}, board=board)["tag"] == "high"
+    dec_ch3 = {"decision_type": "SelectChain", "current_chain": [{"code": 89631139}], "legal_actions": [{"action_id": 0, "category": "chain", "card_code": 14558127}, {"action_id": 1, "category": "chain", "card_code": 23434538}, {"action_id": 2, "category": "cancel"}]}
+    assert resolve_think_profile("smart", dec_ch3, board=board)["tag"] == "low"
+    # BattleCmd: non-lethal 3 -> low; lethal 2 -> low; lethal 3 -> high
+    class _LethalBoard(_DummyBoard):
+        lp = [8000, 3000]
+        zones = {
+            (0, LOC_MZONE, 0): {"code": 89631139, "controller": 0, "location": LOC_MZONE, "sequence": 0, "position": POS_FACEUP_ATTACK, "attack": 3000, "is_masked": False},
+        }
+    assert resolve_think_profile("smart", {"decision_type": "BattleCmd", "legal_actions": [{"action_id": i, "category": "attack"} for i in range(3)]}, board=board)["tag"] == "low"
+    assert resolve_think_profile("smart", {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "to_m2"}]}, board=_LethalBoard())["tag"] == "low"
+    assert resolve_think_profile("smart", {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "attack"}, {"action_id": 2, "category": "to_m2"}]}, board=_LethalBoard())["tag"] == "high"
+
     report = {
         "self_test": "PASS",
         "default_model": DEFAULT_MODEL,
@@ -3401,6 +3846,7 @@ def run_self_test() -> int:
         "m20_reflect_after_duel": "PASS",
         "m20_phase1a_opp_known_events_outcome_diff": "PASS",
         "m20_phase2a_window_and_combo_rollout": "PASS",
+        "m20_hotfix_json_retry_fast_place_smart": "PASS",
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

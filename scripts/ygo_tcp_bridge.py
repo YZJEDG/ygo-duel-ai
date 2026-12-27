@@ -5732,7 +5732,7 @@ def _unit_test_m20_phase3a(harness_path: str, model_path: str) -> Dict[str, Any]
     assert adv1.get("think_effective") == "high", adv1
     assert len(sess.current_turn_plan["plan"]) == 140
     assert calls[-1]["messages"][0]["content"] == frozen_sys
-    assert calls[-1]["max_tokens"] == 2048
+    assert calls[-1]["max_tokens"] == 4096
 
     # Next step in same turn must inject [本回合战术板] at top of dynamic user prompt, keeping system byte-identical
     adv2 = dsh.choose_action(st, dec_idle, store, cli_ok, think_level="smart", session=sess, depth_level="normal")
@@ -5744,21 +5744,25 @@ def _unit_test_m20_phase3a(harness_path: str, model_path: str) -> Dict[str, Any]
     assert sess.get_turn_plan_text(st.turn_count) == ""
     assert sess.current_turn_plan is None
 
-    # 4. smart tier 4-category escalation check
+    # 4. smart tier tuned escalation check
     assert dsh.resolve_think_profile("smart", dec_idle, board=st)["tag"] == "high"
-    dec_sel = {"decision_type": "SelectCard", "legal_actions": [{"action_id": 0, "category": "select"}, {"action_id": 1, "category": "select"}]}
-    assert dsh.resolve_think_profile("smart", dec_sel, board=st)["tag"] == "high"
+    dec_sel2 = {"decision_type": "SelectCard", "legal_actions": [{"action_id": 0, "category": "select"}, {"action_id": 1, "category": "select"}]}
+    assert dsh.resolve_think_profile("smart", dec_sel2, board=st)["tag"] == "low"
+    dec_sel4 = {"decision_type": "SelectCard", "legal_actions": [{"action_id": i, "category": "select"} for i in range(4)]}
+    assert dsh.resolve_think_profile("smart", dec_sel4, board=st)["tag"] == "high"
     dec_ch = {"decision_type": "SelectChain", "legal_actions": [{"action_id": 0, "category": "chain", "card_code": 14558127}, {"action_id": 1, "category": "cancel"}]}
     st.current_chain = [{"code": 89631139, "controller": 1, "location": LOCATION_MZONE}]
-    assert dsh.resolve_think_profile("smart", dec_ch, board=st)["tag"] == "high"
+    assert dsh.resolve_think_profile("smart", dec_ch, board=st)["tag"] == "low"
     st.current_chain = []
-    dec_btl = {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "to_m2"}]}
-    assert dsh.resolve_think_profile("smart", dec_btl, board=st)["tag"] == "high"  # lethal radar active
-    # Non-critical decision stays low (1024)
+    dec_btl2 = {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "to_m2"}]}
+    assert dsh.resolve_think_profile("smart", dec_btl2, board=st)["tag"] == "low"  # lethal radar but < 3 candidates
+    dec_btl3 = {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "attack"}, {"action_id": 2, "category": "to_m2"}]}
+    assert dsh.resolve_think_profile("smart", dec_btl3, board=st)["tag"] == "high"  # lethal radar AND >= 3 candidates
+    # Non-critical decision stays low (2048)
     st.lp[1] = 8000
     dec_low = {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "to_m2"}]}
     prof_low = dsh.resolve_think_profile("smart", dec_low, board=st)
-    assert prof_low["tag"] == "low" and prof_low["max_tokens"] == 1024, prof_low
+    assert prof_low["tag"] == "low" and prof_low["max_tokens"] == 2048, prof_low
 
     # 5. deep mode 2-pass proposer-critic (isolated Pass 1) + timeout graceful fallback
     sess_deep = dsh.StatefulDuelSession()
