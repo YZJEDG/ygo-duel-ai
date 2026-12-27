@@ -1526,7 +1526,7 @@ class PanelController:
     # Module 4: Tunnel & Multiplayer Center
     # ------------------------------------------------------------------
     def _default_tunnel_config(self) -> Dict[str, Any]:
-        remote_addr = "frp-tip.com:35017"
+        remote_addr = "frp.example.com:12345"
         tui_cfg = self.paths.repo_root / "data" / "tui_last_config.json"
         if tui_cfg.is_file():
             try:
@@ -1595,7 +1595,7 @@ class PanelController:
                 "host": "",
                 "port": 0,
                 "latency_ms": 0.0,
-                "error": "请先填写远程穿透地址（如 frp-tip.com:35017）",
+                "error": "请先填写远程穿透地址（如 frp.example.com:12345）",
                 "sakura_running": bool(sakura),
                 "sakura_processes": sakura,
             }
@@ -2278,10 +2278,10 @@ def run_self_test() -> int:
                         base,
                         "POST",
                         "/api/tunnel/config",
-                        {"remote_addr": "frp-tip.com:35017", "room_pass": "abc", "frpc_command": ""},
+                        {"remote_addr": "frp.example.com:12345", "room_pass": "abc", "frpc_command": ""},
                     )
                     self.assertEqual(code, 200)
-                    self.assertEqual(tcfg["config"]["remote_addr"], "frp-tip.com:35017")
+                    self.assertEqual(tcfg["config"]["remote_addr"], "frp.example.com:12345")
                     self.assertTrue(panel_cfg.is_file())
 
                     # 7. MCP check & config

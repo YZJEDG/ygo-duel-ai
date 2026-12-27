@@ -1019,7 +1019,7 @@
 
             <div>
               <label class="field-label">远程穿透地址（host:port）</label>
-              <input type="text" id="tunnel-addr" placeholder="frp-tip.com:35017" />
+              <input type="text" id="tunnel-addr" placeholder="frp.example.com:12345" />
             </div>
 
             <div class="form-grid-2">
@@ -1690,7 +1690,7 @@
   });
 
   $("btn-tunnel-copy").addEventListener("click", async () => {
-    const addr = $("tunnel-addr").value.trim() || "frp-tip.com:35017";
+    const addr = $("tunnel-addr").value.trim() || "frp.example.com:12345";
     const pass = $("tunnel-pass").value.trim();
     const parts = addr.split(":");
     const host = parts[0] || addr;

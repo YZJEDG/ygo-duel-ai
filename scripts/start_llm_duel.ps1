@@ -221,7 +221,7 @@ if ($FrpProcs) {
     Write-Host "[INFO] 未检测到樱花 FRP 进程 (SakuraLauncher / SakuraFrpService / frpc)，仅支持本机直连。" -ForegroundColor Yellow
 }
 
-$RemoteAddr = "frp-tip.com:35017"
+$RemoteAddr = "frp.example.com:12345"
 $LastCfgPath = Resolve-LocalPath "data\tui_last_config.json"
 if (Test-Path -LiteralPath $LastCfgPath -PathType Leaf) {
     try {
