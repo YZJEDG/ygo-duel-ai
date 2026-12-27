@@ -45,5 +45,6 @@ GEMINI_TASK.md
 
 # M20 runtime & receipt artifacts
 data/m20_flywheel/
+data/m20_panel_config.json
 data/replays/dsh_reflections.jsonl
 *_RECEIPT.md

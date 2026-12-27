@@ -1,0 +1,1863 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>YGO AI 决斗面板 · M20 Liquid Glass</title>
+<style>
+  :root {
+    --bg-base: #060913;
+    --glass-bg: rgba(16, 23, 41, 0.56);
+    --glass-bg-strong: rgba(18, 26, 46, 0.74);
+    --glass-bg-soft: rgba(255, 255, 255, 0.04);
+    --glass-border: rgba(255, 255, 255, 0.11);
+    --glass-border-hi: rgba(255, 255, 255, 0.22);
+    --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.13);
+    --text-main: #eef2ff;
+    --text-sub: #94a3b8;
+    --text-dim: #64748b;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --accent-glow: rgba(56, 189, 248, 0.28);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
+    --err: #fb7185;
+    --err-bg: rgba(251, 113, 133, 0.15);
+    --purple: #c084fc;
+    --purple-bg: rgba(192, 132, 252, 0.15);
+    --radius-lg: 18px;
+    --radius-md: 12px;
+    --radius-sm: 8px;
+    --font-sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    --font-mono: "Cascadia Mono", "JetBrains Mono", "Consolas", "Courier New", monospace;
+    --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.48);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg-base);
+    color: var(--text-main);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    overflow: hidden;
+  }
+
+  /* Ambient Liquid Glass background orbs */
+  .ambient {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    overflow: hidden;
+    background:
+      radial-gradient(ellipse 900px 620px at 8% 12%, rgba(56, 189, 248, 0.18), transparent 62%),
+      radial-gradient(ellipse 760px 580px at 92% 18%, rgba(129, 140, 248, 0.20), transparent 60%),
+      radial-gradient(ellipse 820px 620px at 56% 96%, rgba(52, 211, 153, 0.12), transparent 64%),
+      linear-gradient(145deg, #050811 0%, #0a1020 52%, #070b16 100%);
+  }
+  .orb {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(80px);
+    opacity: 0.35;
+    animation: drift 18s ease-in-out infinite alternate;
+  }
+  .orb-1 { width: 340px; height: 340px; left: -60px; top: 60px; background: #0ea5e9; }
+  .orb-2 { width: 380px; height: 380px; right: -80px; top: -40px; background: #6366f1; animation-delay: -6s; }
+  .orb-3 { width: 300px; height: 300px; left: 42%; bottom: -90px; background: #10b981; animation-delay: -11s; }
+  @keyframes drift {
+    0% { transform: translate(0, 0) scale(1); }
+    100% { transform: translate(28px, -22px) scale(1.06); }
+  }
+
+  /* App Shell */
+  .app {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: 232px 1fr;
+    height: 100vh;
+    width: 100%;
+    gap: 14px;
+    padding: 14px;
+  }
+
+  .glass {
+    background: var(--glass-bg);
+    backdrop-filter: blur(22px) saturate(155%);
+    -webkit-backdrop-filter: blur(22px) saturate(155%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-inset), var(--shadow-lg);
+    border-radius: var(--radius-lg);
+  }
+
+  /* Sidebar */
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px;
+    overflow: hidden;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 6px 8px 16px;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    margin-bottom: 12px;
+  }
+  .brand-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, rgba(56,189,248,0.28), rgba(129,140,248,0.34));
+    border: 1px solid rgba(255,255,255,0.22);
+    box-shadow: 0 8px 20px rgba(56,189,248,0.18);
+    flex-shrink: 0;
+  }
+  .brand-title { font-weight: 700; font-size: 14.5px; letter-spacing: 0.2px; }
+  .brand-sub { font-size: 11px; color: var(--text-sub); }
+
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+    overflow-y: auto;
+  }
+  .nav-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--text-sub);
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: all 0.18s ease;
+  }
+  .nav-btn svg { width: 17px; height: 17px; flex-shrink: 0; opacity: 0.85; }
+  .nav-btn:hover {
+    color: var(--text-main);
+    background: rgba(255,255,255,0.06);
+  }
+  .nav-btn.active {
+    color: #fff;
+    background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(129,140,248,0.20));
+    border-color: rgba(56,189,248,0.36);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.18), 0 6px 18px rgba(14,165,233,0.16);
+  }
+  .nav-dot {
+    margin-left: auto;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-dim);
+  }
+  .nav-dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .nav-dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .nav-dot.err { background: var(--err); box-shadow: 0 0 8px var(--err); }
+
+  .sidebar-foot {
+    margin-top: 10px;
+    padding: 11px 10px 4px;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mini-stat {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-sub);
+  }
+  .mini-stat strong { font-weight: 600; color: var(--text-main); }
+
+  /* Main Area */
+  .main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    gap: 12px;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    flex-shrink: 0;
+  }
+  .topbar-title h1 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+  }
+  .topbar-title p {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--text-sub);
+  }
+  .pill-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid var(--glass-border);
+    color: var(--text-sub);
+    white-space: nowrap;
+  }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-dim); }
+  .pill.ok { color: var(--ok); background: var(--ok-bg); border-color: rgba(52,211,153,0.3); }
+  .pill.ok .dot { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  .pill.warn { color: var(--warn); background: var(--warn-bg); border-color: rgba(251,191,36,0.3); }
+  .pill.warn .dot { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
+  .pill.err { color: var(--err); background: var(--err-bg); border-color: rgba(251,113,133,0.3); }
+  .pill.err .dot { background: var(--err); }
+  .pill.purple { color: var(--purple); background: var(--purple-bg); border-color: rgba(192,132,252,0.3); }
+  .pill.purple .dot { background: var(--purple); }
+
+  /* Viewport */
+  .viewport {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .module-view { display: none; height: 100%; }
+  .module-view.active { display: block; }
+
+  /* Cards & Grids */
+  .card {
+    background: var(--glass-bg);
+    backdrop-filter: blur(20px) saturate(145%);
+    -webkit-backdrop-filter: blur(20px) saturate(145%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-inset), 0 12px 32px rgba(0, 0, 0, 0.28);
+    border-radius: var(--radius-lg);
+    padding: 16px 18px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card-title { font-size: 14.5px; font-weight: 700; margin: 0; display: flex; align-items: center; gap: 8px; }
+  .card-sub { font-size: 12px; color: var(--text-sub); }
+
+  .grid-duel {
+    display: grid;
+    grid-template-columns: minmax(360px, 420px) 1fr;
+    gap: 12px;
+    height: 100%;
+    min-height: 580px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+  /* Forms */
+  label.field-label {
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-sub);
+    margin-bottom: 5px;
+  }
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    width: 100%;
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(255,255,255,0.12);
+    background: rgba(7, 12, 24, 0.72);
+    color: var(--text-main);
+    font-family: inherit;
+    font-size: 13px;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  input:focus, select:focus, textarea:focus {
+    border-color: rgba(56,189,248,0.62);
+    box-shadow: 0 0 0 3px rgba(56,189,248,0.14);
+  }
+  textarea { font-family: var(--font-mono); font-size: 12px; resize: vertical; }
+  .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .form-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
+
+  .check-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    color: var(--text-main);
+    cursor: pointer;
+    user-select: none;
+  }
+  .check-line input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--glass-border-hi);
+    background: rgba(255,255,255,0.07);
+    color: var(--text-main);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: rgba(255,255,255,0.13); transform: translateY(-1px); }
+  .btn:active:not(:disabled) { transform: translateY(0); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, #0ea5e9, #6366f1);
+    border-color: rgba(255,255,255,0.22);
+    color: #fff;
+    box-shadow: 0 8px 20px rgba(14,165,233,0.28);
+  }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.08); background: linear-gradient(135deg, #0ea5e9, #6366f1); }
+  .btn-ok {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: rgba(52, 211, 153, 0.42);
+    color: #6ee7b7;
+  }
+  .btn-ok:hover:not(:disabled) { background: rgba(16, 185, 129, 0.34); }
+  .btn-danger {
+    background: rgba(244, 63, 94, 0.20);
+    border-color: rgba(251, 113, 133, 0.42);
+    color: #fda4af;
+  }
+  .btn-danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.32); }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+  .btn-chip {
+    padding: 4px 9px;
+    font-size: 11.5px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.12);
+    color: var(--text-sub);
+    cursor: pointer;
+    font-family: inherit;
+    font-weight: 600;
+    transition: all 0.14s;
+  }
+  .btn-chip:hover { color: #fff; border-color: rgba(56,189,248,0.5); background: rgba(56,189,248,0.16); }
+  .btn-chip.active { color: #fff; background: rgba(56,189,248,0.26); border-color: rgba(56,189,248,0.6); }
+
+  /* Deck selector list */
+  .deck-list {
+    margin-top: 8px;
+    max-height: 205px;
+    overflow-y: auto;
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: var(--radius-sm);
+    background: rgba(6, 10, 20, 0.62);
+    padding: 4px;
+  }
+  .deck-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 0.12s;
+  }
+  .deck-item:hover { background: rgba(255,255,255,0.06); }
+  .deck-item.selected {
+    background: rgba(56,189,248,0.18);
+    border-color: rgba(56,189,248,0.44);
+  }
+  .deck-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .deck-meta { font-size: 11px; color: var(--text-dim); }
+  .tag {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+  }
+  .tag-diy { background: rgba(192,132,252,0.22); color: #d8b4fe; border: 1px solid rgba(192,132,252,0.4); }
+  .tag-src { background: rgba(148,163,184,0.14); color: #cbd5e1; }
+
+  /* Log Console */
+  .log-panel {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    height: 100%;
+  }
+  .hotbar {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: rgba(255,255,255,0.035);
+    border: 1px solid rgba(255,255,255,0.08);
+    margin-bottom: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .hot-group { display: flex; align-items: center; gap: 4px; }
+  .hot-label { font-size: 11px; color: var(--text-sub); margin-right: 2px; font-weight: 600; }
+
+  .log-console {
+    flex: 1;
+    min-height: 300px;
+    overflow-y: auto;
+    border-radius: var(--radius-md);
+    background: rgba(4, 7, 15, 0.84);
+    border: 1px solid rgba(255,255,255,0.09);
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .log-line { display: flex; gap: 8px; padding: 1px 0; border-bottom: 1px solid rgba(255,255,255,0.025); }
+  .log-ts { color: #475569; flex-shrink: 0; }
+  .log-text { color: #cbd5e1; }
+  .hl-ocg { color: #34d399; background: rgba(52,211,153,0.12); padding: 0 4px; border-radius: 4px; font-weight: 700; }
+  .hl-deep { color: #d8b4fe; background: rgba(192,132,252,0.16); padding: 0 4px; border-radius: 4px; font-weight: 700; }
+  .hl-plan { color: #fcd34d; background: rgba(251,191,36,0.14); padding: 0 4px; border-radius: 4px; font-weight: 700; }
+  .hl-err { color: #fda4af; background: rgba(244,63,94,0.18); padding: 0 4px; border-radius: 4px; font-weight: 700; }
+  .hl-panel { color: #7dd3fc; font-weight: 600; }
+
+  /* Preset Cards */
+  .preset-card {
+    padding: 11px 13px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(255,255,255,0.10);
+    background: rgba(255,255,255,0.035);
+    cursor: pointer;
+    transition: all 0.16s ease;
+    text-align: left;
+    color: var(--text-main);
+    font-family: inherit;
+  }
+  .preset-card:hover { background: rgba(255,255,255,0.08); border-color: rgba(56,189,248,0.4); transform: translateY(-1px); }
+  .preset-card.active {
+    background: linear-gradient(135deg, rgba(56,189,248,0.18), rgba(129,140,248,0.14));
+    border-color: rgba(56,189,248,0.62);
+    box-shadow: 0 8px 20px rgba(56,189,248,0.15);
+  }
+  .preset-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .preset-name { font-weight: 700; font-size: 13px; }
+  .preset-url { font-size: 11px; color: var(--text-sub); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .preset-desc { font-size: 11px; color: var(--text-dim); margin-top: 3px; }
+
+  /* Result / Code Box */
+  .result-box {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(255,255,255,0.10);
+    background: rgba(6, 10, 20, 0.7);
+    font-size: 12.5px;
+  }
+  .result-box.ok { border-color: rgba(52,211,153,0.42); background: rgba(16,185,129,0.08); }
+  .result-box.err { border-color: rgba(251,113,133,0.42); background: rgba(244,63,94,0.09); }
+  .code-block {
+    background: rgba(4, 7, 15, 0.85);
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    overflow: auto;
+    white-space: pre;
+    color: #e2e8f0;
+  }
+
+  /* MCP Health cards */
+  .check-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 10px;
+  }
+  .check-card {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: rgba(255,255,255,0.035);
+    border: 1px solid rgba(255,255,255,0.10);
+  }
+  .check-card.OK { border-color: rgba(52,211,153,0.32); }
+  .check-card.WARN { border-color: rgba(251,191,36,0.35); }
+  .check-card.MISSING { border-color: rgba(251,113,133,0.42); }
+  .check-detail { font-size: 12px; color: var(--text-sub); margin-top: 5px; word-break: break-all; }
+  .check-hint { font-size: 11.5px; color: #fde68a; margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(255,255,255,0.09); }
+
+  /* Tables */
+  table.data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.data-table th, table.data-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid rgba(255,255,255,0.07);
+  }
+  table.data-table th { color: var(--text-sub); font-weight: 600; font-size: 11.5px; }
+
+  /* Diff Viewer */
+  .diff-box {
+    background: rgba(4, 7, 15, 0.88);
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    max-height: 330px;
+    overflow: auto;
+    white-space: pre;
+  }
+  .diff-add { color: #6ee7b7; background: rgba(16,185,129,0.12); display: block; }
+  .diff-del { color: #fda4af; background: rgba(244,63,94,0.12); display: block; }
+  .diff-hdr { color: #7dd3fc; display: block; font-weight: 600; }
+  .diff-ctx { color: #94a3b8; display: block; }
+
+  /* KPI Strip */
+  .kpi-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .kpi {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .kpi-label { font-size: 11.5px; color: var(--text-sub); }
+  .kpi-val { font-size: 22px; font-weight: 800; margin-top: 2px; letter-spacing: -0.3px; }
+
+  /* Secret input wrapper */
+  .input-group { position: relative; display: flex; gap: 6px; }
+  .input-group input { flex: 1; }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 6, 14, 0.72);
+    backdrop-filter: blur(8px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 90;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: min(460px, 92vw);
+    padding: 20px 22px;
+  }
+  .modal h3 { margin: 0 0 8px; font-size: 16px; }
+  .modal p { margin: 0 0 16px; color: var(--text-sub); font-size: 13px; }
+
+  /* Toast */
+  .toast-wrap {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 100;
+    pointer-events: none;
+  }
+  .toast {
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: rgba(16, 24, 44, 0.90);
+    backdrop-filter: blur(16px);
+    border: 1px solid rgba(255,255,255,0.16);
+    box-shadow: 0 12px 30px rgba(0,0,0,0.45);
+    color: var(--text-main);
+    font-size: 12.5px;
+    font-weight: 500;
+    max-width: 380px;
+    animation: slideIn 0.2s ease;
+  }
+  .toast.ok { border-color: rgba(52,211,153,0.5); }
+  .toast.err { border-color: rgba(251,113,133,0.55); }
+  .toast.warn { border-color: rgba(251,191,36,0.5); }
+  @keyframes slideIn { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Scrollbars */
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.28); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,0.46); }
+
+  .muted { color: var(--text-sub); font-size: 12px; }
+  .mt-8 { margin-top: 8px; }
+  .mt-12 { margin-top: 12px; }
+  .mb-8 { margin-bottom: 8px; }
+
+  @media (max-width: 1120px) {
+    .app { grid-template-columns: 196px 1fr; }
+    .grid-duel { grid-template-columns: 1fr; height: auto; }
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="ambient">
+  <div class="orb orb-1"></div>
+  <div class="orb orb-2"></div>
+  <div class="orb orb-3"></div>
+</div>
+
+<div class="app">
+  <!-- Sidebar -->
+  <aside class="sidebar glass">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#e0f2fe" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="12 2 20 7 20 17 12 22 4 17 4 7 12 2"/>
+          <polyline points="12 22 12 12 20 7"/>
+          <line x1="12" y1="12" x2="4" y2="7"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">AI 决斗面板</div>
+        <div class="brand-sub">ygo-duel-ai · M20</div>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-btn active" data-tab="duel">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+        <span>决斗启动台</span>
+        <span class="nav-dot" id="dot-duel"></span>
+      </button>
+      <button class="nav-btn" data-tab="llm">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+        <span>LLM API 配置</span>
+        <span class="nav-dot" id="dot-llm"></span>
+      </button>
+      <button class="nav-btn" data-tab="lobby">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
+        <span>大厅与 DIY 扩展</span>
+        <span class="nav-dot" id="dot-lobby"></span>
+      </button>
+      <button class="nav-btn" data-tab="tunnel">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <span>穿透与联机</span>
+        <span class="nav-dot" id="dot-tunnel"></span>
+      </button>
+      <button class="nav-btn" data-tab="mcp">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+        <span>MCP 一键接入</span>
+        <span class="nav-dot" id="dot-mcp"></span>
+      </button>
+      <button class="nav-btn" data-tab="memory">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.38 1.19 4.47 3 5.74V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-2.26c1.81-1.27 3-3.36 3-5.74a7 7 0 0 0-7-7z"/><line x1="9" y1="21" x2="15" y2="21"/></svg>
+        <span>记忆进化中心</span>
+        <span class="nav-dot" id="dot-memory"></span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="mini-stat"><span>本地大厅 :7911</span><strong id="side-lobby">检测中</strong></div>
+      <div class="mini-stat"><span>AI 守房状态</span><strong id="side-duel">待机</strong></div>
+      <div class="mini-stat"><span>API 密钥</span><strong id="side-key">--</strong></div>
+      <button class="btn btn-sm" id="btn-global-refresh" style="width:100%;margin-top:2px;">刷新全部状态</button>
+    </div>
+  </aside>
+
+  <!-- Main -->
+  <main class="main">
+    <header class="topbar glass">
+      <div class="topbar-title">
+        <h1 id="page-title">AI 决斗启动台 & 实时热控</h1>
+        <p id="page-desc">选择卡组与推理深度，常驻守房连打并在对局中实时热切换策略</p>
+      </div>
+      <div class="pill-row">
+        <span class="pill" id="pill-duel"><span class="dot"></span>AI: 待机</span>
+        <span class="pill" id="pill-lobby"><span class="dot"></span>:7911 检测中</span>
+        <span class="pill" id="pill-frp"><span class="dot"></span>FRP: --</span>
+        <span class="pill purple" id="pill-diy"><span class="dot"></span>DIY: --</span>
+      </div>
+    </header>
+
+    <div class="viewport">
+      <!-- Module 2: Duel Launcher -->
+      <section class="module-view active" id="mod-duel">
+        <div class="grid-duel">
+          <div class="card stack" style="gap:10px; overflow-y:auto;">
+            <div class="card-head" style="margin-bottom:0;">
+              <h2 class="card-title">对局与卡组配置</h2>
+              <span class="muted" id="deck-count-label">0 套卡组</span>
+            </div>
+
+            <div>
+              <div class="row-between mb-8">
+                <label class="check-line">
+                  <input type="checkbox" id="duel-auto-random" />
+                  <span>每局随机卡组（--deck random）</span>
+                </label>
+                <button class="btn btn-sm" id="btn-reload-decks">刷新列表</button>
+              </div>
+              <input type="text" id="deck-search" placeholder="搜索卡组名称 / DIY 标记..." />
+              <div class="deck-list" id="deck-list">
+                <div class="muted" style="padding:12px;">正在扫描卡组...</div>
+              </div>
+              <div class="muted mt-8" id="selected-deck-label">当前选中：random（每局随机）</div>
+            </div>
+
+            <div class="form-grid-3">
+              <div>
+                <label class="field-label">思考档位</label>
+                <select id="duel-think">
+                  <option value="off">off（关闭）</option>
+                  <option value="low">low（快速）</option>
+                  <option value="smart" selected>smart（推荐）</option>
+                  <option value="high">high（深度）</option>
+                  <option value="max">max（极限）</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">验线深度</label>
+                <select id="duel-depth">
+                  <option value="normal" selected>normal</option>
+                  <option value="deep">deep (2-PASS)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">决策路由</label>
+                <select id="duel-route">
+                  <option value="llm" selected>llm（全模型）</option>
+                  <option value="hybrid">hybrid（混合）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label">目标主机</label>
+                <input type="text" id="duel-host" value="127.0.0.1" />
+              </div>
+              <div>
+                <label class="field-label">目标端口</label>
+                <input type="number" id="duel-port" value="7911" min="1" max="65535" />
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label">AI 昵称</label>
+                <input type="text" id="duel-name" value="LLM_AI" />
+              </div>
+              <div>
+                <label class="field-label">房间密码（可选）</label>
+                <input type="text" id="duel-pass" placeholder="留空表示无密码" />
+              </div>
+            </div>
+
+            <label class="check-line">
+              <input type="checkbox" id="duel-reflect" checked />
+              <span>赛后自动复盘（--post-duel-reflect）</span>
+            </label>
+
+            <div class="row" style="margin-top:auto; padding-top:4px;">
+              <button class="btn btn-primary" id="btn-duel-start" style="flex:1;">启动常驻 AI 守房</button>
+              <button class="btn btn-danger" id="btn-duel-stop" disabled>停止 AI</button>
+            </div>
+          </div>
+
+          <!-- Right: Live Hotbar & Log Console -->
+          <div class="card log-panel">
+            <div class="card-head" style="margin-bottom:8px;">
+              <div>
+                <h2 class="card-title">实时对战日志 & 热指令控制</h2>
+                <div class="muted" id="duel-meta">未运行 · 自动高亮 [ocgcore实测] / [DEEP-2PASS] / TurnPlan / ERROR</div>
+              </div>
+              <div class="row">
+                <label class="check-line"><input type="checkbox" id="log-pause" /><span>暂停滚动</span></label>
+                <button class="btn btn-sm" id="btn-log-clear">清空视图</button>
+              </div>
+            </div>
+
+            <div class="hotbar">
+              <div class="hot-group">
+                <span class="hot-label">!think</span>
+                <button class="btn-chip" data-hot="set_think" data-val="off">off</button>
+                <button class="btn-chip" data-hot="set_think" data-val="low">low</button>
+                <button class="btn-chip" data-hot="set_think" data-val="smart">smart</button>
+                <button class="btn-chip" data-hot="set_think" data-val="high">high</button>
+                <button class="btn-chip" data-hot="set_think" data-val="max">max</button>
+              </div>
+              <div class="hot-group">
+                <span class="hot-label">!depth</span>
+                <button class="btn-chip" data-hot="set_depth" data-val="normal">normal</button>
+                <button class="btn-chip" data-hot="set_depth" data-val="deep">deep</button>
+              </div>
+              <div class="hot-group">
+                <span class="hot-label">!route</span>
+                <button class="btn-chip" data-hot="set_route" data-val="llm">llm</button>
+                <button class="btn-chip" data-hot="set_route" data-val="hybrid">hybrid</button>
+              </div>
+              <div class="hot-group" style="margin-left:auto;">
+                <button class="btn btn-sm" id="btn-hot-swap-deck">热切选中卡组</button>
+                <button class="btn btn-sm btn-ok" id="btn-hot-start-duel">开局 start_duel</button>
+              </div>
+            </div>
+
+            <div class="log-console" id="duel-log-console">
+              <div class="log-line"><span class="log-ts">--:--:--</span><span class="log-text hl-panel">就绪：点击左侧「启动常驻 AI 守房」即可接入大厅并在此查看实时日志。</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Module 1: LLM API Config Center -->
+      <section class="module-view" id="mod-llm">
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">一键服务商预设模板</h2>
+                <div class="card-sub">点击卡片自动填充 Base URL 与推荐模型，所有字段均可自由手改</div>
+              </div>
+              <span class="pill" id="llm-source-pill">来源: 未配置</span>
+            </div>
+            <div class="grid-3" id="llm-presets-grid"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card stack">
+              <div class="card-head" style="margin-bottom:0;">
+                <h2 class="card-title">接口与密钥配置（写入 .env.llm）</h2>
+                <span class="pill" id="llm-key-pill">Key: 未设置</span>
+              </div>
+
+              <div>
+                <label class="field-label">Base URL（OpenAI 兼容接口地址）</label>
+                <input type="text" id="llm-base-url" placeholder="https://api.deepseek.com/v1" />
+              </div>
+
+              <div>
+                <label class="field-label">Model（模型名 / 接入点 ID）</label>
+                <input type="text" id="llm-model" placeholder="deepseek-flash" />
+              </div>
+
+              <div>
+                <label class="field-label">API Key（后端绝不回传明文，留空或保持掩码则保留原密钥）</label>
+                <div class="input-group">
+                  <input type="password" id="llm-api-key" placeholder="输入新密钥，或留空保留当前已保存密钥" autocomplete="off" />
+                  <button class="btn btn-sm" type="button" id="btn-toggle-key">显示</button>
+                </div>
+                <div class="muted mt-8" id="llm-key-hint">安全承诺：GET 接口仅返回 has_key 与掩码（如 sk-****1234）。</div>
+              </div>
+
+              <label class="check-line">
+                <input type="checkbox" id="llm-clear-key" />
+                <span>清空已保存的 API Key（本地 Ollama 无鉴权时可勾选）</span>
+              </label>
+
+              <div class="row">
+                <button class="btn btn-primary" id="btn-llm-save">原子保存至 .env.llm</button>
+                <button class="btn btn-ok" id="btn-llm-test">探测连通性（10s）</button>
+              </div>
+            </div>
+
+            <div class="card stack">
+              <div class="card-head" style="margin-bottom:0;">
+                <h2 class="card-title">连通性探测结果</h2>
+                <span class="muted">优先 /chat/completions max_tokens=4，回退 /models</span>
+              </div>
+              <div class="result-box" id="llm-test-result">
+                尚未执行探测。保存配置或填入参数后点击「探测连通性」验证网络与密钥是否正常。
+              </div>
+              <div class="muted" style="line-height:1.7;">
+                提示：<br/>
+                • 若仓库中已存在 <code>.env.deepseek</code> 但尚无 <code>.env.llm</code>，本页会只读探测其非敏感字段与 Key 掩码。<br/>
+                • 保存采用 <code>tmp + os.replace</code> 原子写入，绝不会写坏现有配置文件。<br/>
+                • 已将 <code>.env.llm</code> 与 <code>.env.deepseek</code> 加入 <code>.gitignore</code>，不会误提交。
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Module 3: Local Lobby (:7911) & DIY Expansion Manager -->
+      <section class="module-view" id="mod-lobby">
+        <div class="stack">
+          <div class="grid-2">
+            <div class="card stack">
+              <div class="card-head" style="margin-bottom:0;">
+                <h2 class="card-title">本地单局大厅（127.0.0.1:7911）</h2>
+                <span class="pill" id="lobby-state-pill"><span class="dot"></span>检测中</span>
+              </div>
+
+              <div class="kpi-row">
+                <div class="kpi">
+                  <div class="kpi-label">托管状态</div>
+                  <div class="kpi-val" style="font-size:15px;" id="lobby-state-text">--</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label">探活延迟</div>
+                  <div class="kpi-val" id="lobby-latency">--</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label">托管 PID</div>
+                  <div class="kpi-val" id="lobby-pid">--</div>
+                </div>
+              </div>
+
+              <div class="muted" id="lobby-harness-info">核心程序：检测中...</div>
+              <div class="result-box" id="lobby-guard-note">
+                安全保护：若 :7911 已由外部终端或 MDPro3 启动，面板将标记为「运行中（外部托管）」并拒绝强杀。
+              </div>
+
+              <div class="row">
+                <button class="btn btn-primary" id="btn-lobby-start">启动本地大厅</button>
+                <button class="btn btn-danger" id="btn-lobby-stop">停止面板托管大厅</button>
+                <button class="btn" id="btn-lobby-refresh">刷新状态</button>
+              </div>
+            </div>
+
+            <div class="card stack">
+              <div class="card-head" style="margin-bottom:0;">
+                <h2 class="card-title">DIY 扩展包清单与同步</h2>
+                <button class="btn btn-ok btn-sm" id="btn-diy-sync">刷新 / 同步 DIY</button>
+              </div>
+
+              <div class="kpi-row">
+                <div class="kpi">
+                  <div class="kpi-label">已合并 DIY 卡数</div>
+                  <div class="kpi-val" id="diy-cards-count">0</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label">已挂载 Lua 脚本</div>
+                  <div class="kpi-val" id="diy-scripts-count">0</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label">扩展包数量</div>
+                  <div class="kpi-val" id="diy-pack-count">0</div>
+                </div>
+              </div>
+
+              <div class="muted" id="diy-updated-at">最后更新：--</div>
+              <table class="data-table">
+                <thead><tr><th>类型</th><th>包路径</th><th>卡数</th><th>脚本</th></tr></thead>
+                <tbody id="diy-sources-body"><tr><td colspan="4" class="muted">暂无数据</td></tr></tbody>
+              </table>
+              <div class="code-block" id="diy-sync-output" style="display:none; max-height:130px;"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head" style="margin-bottom:8px;">
+              <h2 class="card-title">大厅进程日志（仅限面板托管）</h2>
+              <span class="muted">直接 spawn headless_harness.exe（不经 cmd /c）</span>
+            </div>
+            <div class="code-block" id="lobby-log-box" style="max-height:220px;">暂无面板托管的大厅日志。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Module 4: Tunnel & Multiplayer Center -->
+      <section class="module-view" id="mod-tunnel">
+        <div class="grid-2">
+          <div class="card stack">
+            <div class="card-head" style="margin-bottom:0;">
+              <h2 class="card-title">远程穿透与联机配置</h2>
+              <span class="muted">保存至 data/m20_panel_config.json（已忽略）</span>
+            </div>
+
+            <div>
+              <label class="field-label">远程穿透地址（host:port）</label>
+              <input type="text" id="tunnel-addr" placeholder="frp-tip.com:35017" />
+            </div>
+
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label">房间密码（可选）</label>
+                <input type="text" id="tunnel-pass" placeholder="留空表示无密码" />
+              </div>
+              <div>
+                <label class="field-label">默认 AI 昵称</label>
+                <input type="text" id="tunnel-ai-name" placeholder="LLM_AI" />
+              </div>
+            </div>
+
+            <div>
+              <label class="field-label">自定义 frpc 启动命令行（可选，填写后支持面板内启停）</label>
+              <input type="text" id="tunnel-frpc-cmd" placeholder='例如: "C:\frp\frpc.exe" -c "C:\frp\frpc.toml"' />
+            </div>
+
+            <div class="row">
+              <button class="btn btn-primary" id="btn-tunnel-save">保存配置</button>
+              <button class="btn btn-ok" id="btn-tunnel-test">探测远程连通性</button>
+              <button class="btn" id="btn-tunnel-copy">一键复制联机信息</button>
+            </div>
+            <div class="row">
+              <button class="btn btn-sm" id="btn-tunnel-start">启动自定义 frpc</button>
+              <button class="btn btn-sm btn-danger" id="btn-tunnel-stop">停止面板托管 frpc</button>
+            </div>
+          </div>
+
+          <div class="stack">
+            <div class="card stack">
+              <div class="card-head" style="margin-bottom:0;">
+                <h2 class="card-title">连通性与 SakuraFRP 进程检测</h2>
+                <span class="pill" id="tunnel-online-pill"><span class="dot"></span>未探测</span>
+              </div>
+              <div class="result-box" id="tunnel-test-result">点击「探测远程连通性」对穿透地址执行 2s TCP 探活。</div>
+              <div>
+                <div class="card-sub mb-8">本机 SakuraFRP / frpc 进程（只读检测）：</div>
+                <div id="sakura-list" class="row"><span class="muted">正在检测...</span></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head" style="margin-bottom:8px;">
+                <h2 class="card-title">自定义 frpc 隧道日志</h2>
+                <span class="muted" id="tunnel-managed-state">未托管</span>
+              </div>
+              <div class="code-block" id="tunnel-log-box" style="max-height:200px;">暂无隧道日志。</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Module 5: MCP One-Click Hub -->
+      <section class="module-view" id="mod-mcp">
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">MCP 环境 7 项健康体检（复用 m20_kit_setup.py）</h2>
+                <div class="card-sub" id="mcp-summary">正在体检...</div>
+              </div>
+              <button class="btn btn-sm" id="btn-mcp-refresh">重新体检</button>
+            </div>
+            <div class="check-grid" id="mcp-check-grid"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card stack">
+              <div class="card-head" style="margin-bottom:0;">
+                <h2 class="card-title">本机绝对路径 mcpServers JSON</h2>
+                <button class="btn btn-primary btn-sm" id="btn-mcp-copy">一键复制配置</button>
+              </div>
+              <div class="code-block" id="mcp-config-json" style="max-height:280px;">正在生成...</div>
+            </div>
+
+            <div class="card stack">
+              <div class="card-head" style="margin-bottom:0;">
+                <h2 class="card-title">主流客户端粘贴位置</h2>
+                <span class="muted">零 pip 依赖，直接复用 .venv</span>
+              </div>
+              <div id="mcp-client-guides" class="stack" style="gap:8px;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Module 6: Symbolic Memory Curation Center -->
+      <section class="module-view" id="mod-memory">
+        <div class="stack">
+          <div class="kpi-row">
+            <div class="kpi glass" style="border-radius:var(--radius-lg);">
+              <div class="kpi-label">复盘记录总数（dsh_reflections.jsonl）</div>
+              <div class="kpi-val" id="mem-ref-count">0</div>
+            </div>
+            <div class="kpi glass" style="border-radius:var(--radius-lg);">
+              <div class="kpi-label">记忆卡组数（dsh_deck_memory.json）</div>
+              <div class="kpi-val" id="mem-deck-count">0</div>
+            </div>
+            <div class="kpi glass" style="border-radius:var(--radius-lg);">
+              <div class="kpi-label">当前经验规则总条数</div>
+              <div class="kpi-val" id="mem-tips-count">0</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">各卡组复盘统计</h2>
+                <button class="btn btn-sm" id="btn-mem-refresh">刷新统计</button>
+              </div>
+              <table class="data-table">
+                <thead><tr><th>卡组</th><th>总局数</th><th>胜</th><th>负</th><th>平</th></tr></thead>
+                <tbody id="mem-ref-table"><tr><td colspan="5" class="muted">暂无复盘记录</td></tr></tbody>
+              </table>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">当前已生效记忆条目</h2>
+                <span class="muted" id="mem-default-tips">通用规则: 0 条</span>
+              </div>
+              <table class="data-table">
+                <thead><tr><th>ID</th><th>标题</th><th>条数</th><th>字符数</th></tr></thead>
+                <tbody id="mem-deck-table"><tr><td colspan="4" class="muted">暂无数据</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <div class="card-head" style="margin-bottom:0;">
+              <div>
+                <h2 class="card-title">提炼候选 & Unified Diff 审阅</h2>
+                <div class="card-sub">预览绝不修改真实记忆文件；仅在二次弹窗确认后执行 --apply（自动备份 + 原子替换）</div>
+              </div>
+              <div class="row">
+                <label class="check-line">
+                  <input type="checkbox" id="mem-no-llm" checked />
+                  <span>--no-llm（纯规则去重聚合）</span>
+                </label>
+                <button class="btn btn-primary btn-sm" id="btn-mem-preview">生成候选 Diff 预览</button>
+                <button class="btn btn-ok btn-sm" id="btn-mem-apply" disabled>应用更新（自动备份）</button>
+              </div>
+            </div>
+            <div class="muted" id="mem-preview-msg">尚未生成候选预览。</div>
+            <div class="diff-box" id="mem-diff-box"><span class="diff-ctx">点击「生成候选 Diff 预览」查看对比结果...</span></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<!-- Confirmation Modal -->
+<div class="modal-backdrop" id="confirm-modal">
+  <div class="modal glass">
+    <h3>确认应用符号记忆更新？</h3>
+    <p id="confirm-modal-text">此操作将调用 curate_deck_memory.py --apply，自动备份原 dsh_deck_memory.json 至 backups 目录并原子替换。</p>
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn" id="btn-modal-cancel">取消</button>
+      <button class="btn btn-ok" id="btn-modal-confirm">确认备份并应用</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toast-wrap"></div>
+
+<script>
+(() => {
+  const PAGE_META = {
+    duel: { title: "AI 决斗启动台 & 实时热控", desc: "选择卡组与推理深度，常驻守房连打并在对局中实时热切换策略" },
+    llm: { title: "LLM API 配置中心", desc: "内置 6 大 OpenAI 兼容预设模板，掩码保护密钥并支持一键探测" },
+    lobby: { title: "本地服务器 (:7911) 与 DIY 扩展管理", desc: "区分面板托管与外部托管进程，防强杀保护并同步 DIY 扩展包" },
+    tunnel: { title: "穿透与联机中心", desc: "保存远程 FRP 地址、只读检测 SakuraFRP 并支持自定义 frpc 启停" },
+    mcp: { title: "MCP 一键接入中心", desc: "复用 m20_kit_setup.py 生成 7 项体检报告与本机绝对路径配置" },
+    memory: { title: "符号记忆进化中心", desc: "汇总复盘局数、生成候选 Unified Diff 预览并在二次确认后安全应用" },
+  };
+
+  const state = {
+    decks: [],
+    selectedDeckPath: "",
+    lastLogSeq: 0,
+    duelRunning: false,
+    llmPresets: [],
+    mcpConfigJson: "",
+    memoryPreviewReady: false,
+    logTimer: null,
+    statusTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function escHtml(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function toast(msg, kind = "ok") {
+    const wrap = $("toast-wrap");
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    wrap.appendChild(el);
+    setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity 0.25s"; setTimeout(() => el.remove(), 260); }, 3200);
+  }
+
+  async function api(method, url, body = null) {
+    const opts = { method, headers: {} };
+    if (body !== null) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(url, opts);
+    let data = {};
+    try { data = await resp.json(); } catch {}
+    return { status: resp.status, ok: resp.ok, data };
+  }
+
+  function highlightLogText(raw, stream) {
+    let html = escHtml(raw);
+    if (stream === "panel") {
+      return `<span class="hl-panel">${html}</span>`;
+    }
+    html = html
+      .replace(/\[ocgcore实测\]/g, '<span class="hl-ocg">[ocgcore实测]</span>')
+      .replace(/\[DEEP-2PASS\]/g, '<span class="hl-deep">[DEEP-2PASS]</span>')
+      .replace(/TurnPlan/g, '<span class="hl-plan">TurnPlan</span>')
+      .replace(/(ERROR|Traceback|EXCEPTION|FAIL)/g, '<span class="hl-err">$1</span>');
+    return html;
+  }
+
+  function setDot(id, cls) {
+    const el = $(id);
+    if (el) el.className = `nav-dot ${cls || ""}`;
+  }
+
+  function setPill(id, cls, text) {
+    const el = $(id);
+    if (!el) return;
+    el.className = `pill ${cls || ""}`;
+    el.innerHTML = `<span class="dot"></span>${escHtml(text)}`;
+  }
+
+  // Tab navigation
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.tab;
+      document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".module-view").forEach((v) => v.classList.toggle("active", v.id === `mod-${tab}`));
+      const meta = PAGE_META[tab] || PAGE_META.duel;
+      $("page-title").textContent = meta.title;
+      $("page-desc").textContent = meta.desc;
+      if (tab === "mcp") loadMcp();
+      if (tab === "memory") loadMemoryStatus();
+      if (tab === "lobby") { loadLobby(); loadDiy(); }
+      if (tab === "tunnel") loadTunnel();
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // Module 1: LLM Config
+  // ------------------------------------------------------------------
+  function renderPresets(currentUrl) {
+    const grid = $("llm-presets-grid");
+    grid.innerHTML = "";
+    state.llmPresets.forEach((p) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isActive = currentUrl && p.base_url && currentUrl.replace(/\/+$/, "") === p.base_url.replace(/\/+$/, "");
+      btn.className = `preset-card ${isActive ? "active" : ""}`;
+      btn.innerHTML = `
+        <div class="preset-top">
+          <span class="preset-name">${escHtml(p.name)}</span>
+          <span class="tag tag-src">${escHtml(p.badge || "")}</span>
+        </div>
+        <div class="preset-url">${escHtml(p.base_url || "自定义端点")}</div>
+        <div class="preset-desc">${escHtml(p.desc || "")}</div>
+      `;
+      btn.addEventListener("click", () => {
+        if (p.base_url) $("llm-base-url").value = p.base_url;
+        $("llm-model").value = p.model || "";
+        $("llm-model").placeholder = p.model_placeholder || "输入模型名称";
+        renderPresets($("llm-base-url").value);
+        toast(`已应用预设：${p.name}`, "ok");
+      });
+      grid.appendChild(btn);
+    });
+  }
+
+  async function loadLlmConfig() {
+    const r = await api("GET", "/api/llm/config");
+    if (!r.ok || !r.data.ok) return;
+    const d = r.data;
+    state.llmPresets = d.presets || [];
+    $("llm-base-url").value = d.base_url || "";
+    $("llm-model").value = d.model || "";
+    $("llm-api-key").value = "";
+    $("llm-api-key").placeholder = d.has_key ? `已保存密钥（${d.key_mask}），留空则保留` : "输入 API Key";
+    $("llm-clear-key").checked = false;
+
+    setPill("llm-source-pill", d.source !== "none" ? "ok" : "warn", `来源: ${d.source === "none" ? "未配置" : d.source}`);
+    setPill("llm-key-pill", d.has_key ? "ok" : "warn", d.has_key ? `Key: ${d.key_mask}` : "Key: 未设置");
+    $("side-key").textContent = d.has_key ? d.key_mask : "未设置";
+    setDot("dot-llm", d.has_key ? "ok" : "warn");
+    renderPresets(d.base_url || "");
+  }
+
+  $("btn-toggle-key").addEventListener("click", () => {
+    const inp = $("llm-api-key");
+    const isPwd = inp.type === "password";
+    inp.type = isPwd ? "text" : "password";
+    $("btn-toggle-key").textContent = isPwd ? "隐藏" : "显示";
+  });
+
+  $("btn-llm-save").addEventListener("click", async () => {
+    const payload = {
+      base_url: $("llm-base-url").value.trim(),
+      model: $("llm-model").value.trim(),
+      api_key: $("llm-api-key").value.trim(),
+      clear_key: $("llm-clear-key").checked,
+    };
+    const r = await api("POST", "/api/llm/config", payload);
+    if (r.ok && r.data.ok) {
+      toast("已原子保存至 .env.llm（明文密钥未回显）", "ok");
+      loadLlmConfig();
+    } else {
+      toast(r.data.error || "保存失败", "err");
+    }
+  });
+
+  $("btn-llm-test").addEventListener("click", async () => {
+    const box = $("llm-test-result");
+    box.className = "result-box";
+    box.textContent = "正在探测连通性（最长 10s）...";
+    const r = await api("POST", "/api/llm/test", {
+      base_url: $("llm-base-url").value.trim(),
+      model: $("llm-model").value.trim(),
+      api_key: $("llm-api-key").value.trim(),
+    });
+    const d = r.data || {};
+    if (d.ok) {
+      box.className = "result-box ok";
+      box.innerHTML = `<strong>连通成功</strong> · 延迟 <b>${escHtml(d.latency_ms)} ms</b> · HTTP <b>${escHtml(d.status_code)}</b> · 端点 <code>${escHtml(d.endpoint || "")}</code><div class="mt-8">回复预览：${escHtml(d.reply_preview || "OK")}</div>${d.error ? `<div class="muted mt-8">${escHtml(d.error)}</div>` : ""}`;
+      toast(`LLM 连通正常 (${d.latency_ms} ms)`, "ok");
+    } else {
+      box.className = "result-box err";
+      box.innerHTML = `<strong>连通失败</strong> · 延迟 ${escHtml(d.latency_ms || 0)} ms · HTTP ${escHtml(d.status_code || 0)}<div class="mt-8">${escHtml(d.error || "未知错误")}</div>`;
+      toast("LLM 连通失败，请查看详情", "err");
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // Module 2: Decks & Duel Control
+  // ------------------------------------------------------------------
+  function renderDecks() {
+    const kw = $("deck-search").value.trim().toLowerCase();
+    const list = $("deck-list");
+    const filtered = state.decks.filter((d) => {
+      if (!kw) return true;
+      return d.name.toLowerCase().includes(kw) || d.display.toLowerCase().includes(kw) || (kw === "diy" && d.is_diy);
+    });
+    $("deck-count-label").textContent = `${filtered.length} / ${state.decks.length} 套卡组`;
+    list.innerHTML = "";
+    if (!filtered.length) {
+      list.innerHTML = `<div class="muted" style="padding:12px;">没有匹配的卡组</div>`;
+      return;
+    }
+    filtered.forEach((d) => {
+      const el = document.createElement("div");
+      el.className = `deck-item ${state.selectedDeckPath === d.path ? "selected" : ""}`;
+      el.innerHTML = `
+        <div style="min-width:0;">
+          <div class="deck-name">${escHtml(d.name)}</div>
+          <div class="deck-meta">${escHtml(d.source)} · 主${d.main_count}/额${d.extra_count}/副${d.side_count}</div>
+        </div>
+        <div style="display:flex;gap:4px;flex-shrink:0;">
+          ${d.is_diy ? '<span class="tag tag-diy">DIY</span>' : ""}
+        </div>
+      `;
+      el.addEventListener("click", () => {
+        state.selectedDeckPath = d.path;
+        $("duel-auto-random").checked = false;
+        $("selected-deck-label").textContent = `当前选中：${d.name}`;
+        renderDecks();
+      });
+      list.appendChild(el);
+    });
+  }
+
+  async function loadDecks() {
+    const r = await api("GET", "/api/decks");
+    if (r.ok && r.data.ok) {
+      state.decks = r.data.decks || [];
+      renderDecks();
+    }
+  }
+
+  $("deck-search").addEventListener("input", renderDecks);
+  $("btn-reload-decks").addEventListener("click", () => { loadDecks(); toast("已重新扫描卡组", "ok"); });
+  $("duel-auto-random").addEventListener("change", (e) => {
+    if (e.target.checked) {
+      $("selected-deck-label").textContent = "当前选中：random（每局随机卡组）";
+    } else if (state.selectedDeckPath) {
+      const f = state.decks.find((x) => x.path === state.selectedDeckPath);
+      $("selected-deck-label").textContent = `当前选中：${f ? f.name : state.selectedDeckPath}`;
+    }
+  });
+
+  function syncHotbarActive(params) {
+    document.querySelectorAll("[data-hot='set_think']").forEach((b) => b.classList.toggle("active", b.dataset.val === params.think_level));
+    document.querySelectorAll("[data-hot='set_depth']").forEach((b) => b.classList.toggle("active", b.dataset.val === params.depth));
+    document.querySelectorAll("[data-hot='set_route']").forEach((b) => b.classList.toggle("active", b.dataset.val === params.route));
+  }
+
+  async function loadDuelStatus() {
+    const r = await api("GET", "/api/duel/status");
+    if (!r.ok || !r.data.ok) return;
+    const d = r.data;
+    state.duelRunning = !!d.running;
+    $("btn-duel-start").disabled = state.duelRunning;
+    $("btn-duel-stop").disabled = !state.duelRunning;
+    if (state.duelRunning) {
+      const p = d.params || {};
+      const bs = d.bridge_status || {};
+      setPill("pill-duel", "ok", `AI: 运行中 (R${d.round || 1})`);
+      $("side-duel").textContent = `运行中 R${d.round || 1}`;
+      setDot("dot-duel", "ok");
+      $("duel-meta").textContent = `PID=${d.pid || "--"} · 回合=${bs.turns || 0} · 席位=${bs.seat ?? "--"} · think=${p.think_level || "--"} · depth=${p.depth || "--"} · route=${p.route || "--"}`;
+      syncHotbarActive(p);
+    } else {
+      setPill("pill-duel", "", "AI: 待机");
+      $("side-duel").textContent = "待机";
+      setDot("dot-duel", "");
+      $("duel-meta").textContent = d.last_error ? `上次异常：${d.last_error}` : "未运行 · 自动高亮 [ocgcore实测] / [DEEP-2PASS] / TurnPlan / ERROR";
+    }
+  }
+
+  async function pollDuelLogs() {
+    const r = await api("GET", `/api/duel/logs?since=${state.lastLogSeq}`);
+    if (!r.ok || !r.data.ok) return;
+    const logs = r.data.logs || [];
+    if (!logs.length) return;
+    const box = $("duel-log-console");
+    const frag = document.createDocumentFragment();
+    logs.forEach((entry) => {
+      const line = document.createElement("div");
+      line.className = "log-line";
+      line.innerHTML = `<span class="log-ts">${escHtml(entry.ts)}</span><span class="log-text">${highlightLogText(entry.text, entry.stream)}</span>`;
+      frag.appendChild(line);
+      if (entry.seq > state.lastLogSeq) state.lastLogSeq = entry.seq;
+    });
+    box.appendChild(frag);
+    while (box.children.length > 420) box.removeChild(box.firstChild);
+    if (!$("log-pause").checked) box.scrollTop = box.scrollHeight;
+  }
+
+  $("btn-duel-start").addEventListener("click", async () => {
+    const autoRandom = $("duel-auto-random").checked || !state.selectedDeckPath;
+    const payload = {
+      deck: autoRandom ? "random" : state.selectedDeckPath,
+      auto_random: autoRandom,
+      think_level: $("duel-think").value,
+      depth: $("duel-depth").value,
+      route: $("duel-route").value,
+      reflect: $("duel-reflect").checked,
+      target_host: $("duel-host").value.trim() || "127.0.0.1",
+      target_port: Number($("duel-port").value || 7911),
+      ai_name: $("duel-name").value.trim() || "LLM_AI",
+      room_pass: $("duel-pass").value.trim(),
+    };
+    const r = await api("POST", "/api/duel/start", payload);
+    if (r.ok && r.data.ok) {
+      toast("AI 决斗进程已启动", "ok");
+      loadDuelStatus();
+      pollDuelLogs();
+    } else {
+      toast(r.data.error || "启动失败", "err");
+    }
+  });
+
+  $("btn-duel-stop").addEventListener("click", async () => {
+    const r = await api("POST", "/api/duel/stop", {});
+    if (r.ok && r.data.ok) {
+      toast("已停止面板托管的 AI 决斗进程", "ok");
+      loadDuelStatus();
+    } else {
+      toast(r.data.error || "停止失败", "err");
+    }
+  });
+
+  $("btn-log-clear").addEventListener("click", async () => {
+    $("duel-log-console").innerHTML = "";
+    await api("POST", "/api/duel/logs/clear", {});
+    toast("日志视图已清空", "ok");
+  });
+
+  document.querySelectorAll("[data-hot]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const r = await api("POST", "/api/duel/command", { cmd: btn.dataset.hot, value: btn.dataset.val });
+      if (r.ok && r.data.ok) {
+        toast(r.data.message || "热指令已发送", "ok");
+        loadDuelStatus();
+        pollDuelLogs();
+      } else {
+        toast(r.data.error || "热指令发送失败（请先启动 AI）", "warn");
+      }
+    });
+  });
+
+  $("btn-hot-swap-deck").addEventListener("click", async () => {
+    const deck = $("duel-auto-random").checked ? "random" : state.selectedDeckPath;
+    if (!deck) { toast("请先在左侧选择一套卡组", "warn"); return; }
+    const r = await api("POST", "/api/duel/command", { cmd: "swap_deck", deck });
+    if (r.ok && r.data.ok) {
+      toast(r.data.message, "ok");
+      pollDuelLogs();
+    } else {
+      toast(r.data.error || "切卡组失败", "warn");
+    }
+  });
+
+  $("btn-hot-start-duel").addEventListener("click", async () => {
+    const r = await api("POST", "/api/duel/command", { cmd: "start_duel" });
+    if (r.ok && r.data.ok) toast(r.data.message, "ok");
+    else toast(r.data.error || "发送失败", "warn");
+  });
+
+  // ------------------------------------------------------------------
+  // Module 3: Lobby & DIY
+  // ------------------------------------------------------------------
+  async function loadLobby() {
+    const r = await api("GET", "/api/lobby/status");
+    if (!r.ok || !r.data.ok) return;
+    const d = r.data;
+    const pillCls = d.state === "panel_managed" ? "ok" : (d.state === "external" ? "warn" : "err");
+    setPill("lobby-state-pill", pillCls, d.state_label);
+    setPill("pill-lobby", pillCls, `:7911 ${d.state === "stopped" ? "未运行" : (d.state === "external" ? "外部托管" : "面板托管")}`);
+    $("side-lobby").textContent = d.state === "stopped" ? "未运行" : (d.state === "external" ? "外部托管" : "面板托管");
+    setDot("dot-lobby", d.state === "stopped" ? "err" : (d.state === "external" ? "warn" : "ok"));
+    $("lobby-state-text").textContent = d.state_label;
+    $("lobby-latency").textContent = d.reachable ? `${d.latency_ms} ms` : "--";
+    $("lobby-pid").textContent = d.pid ? String(d.pid) : (d.state === "external" ? "外部" : "--");
+    $("lobby-harness-info").textContent = `核心程序：${d.harness_path || "未找到 headless_harness.exe"}`;
+    $("btn-lobby-start").disabled = d.reachable || d.managed_by_panel;
+    $("btn-lobby-stop").disabled = d.state === "stopped";
+    $("lobby-guard-note").className = `result-box ${d.state === "external" ? "ok" : ""}`;
+    $("lobby-guard-note").textContent = d.state === "external"
+      ? "检测到 :7911 正在运行（外部托管）。面板已启用防强杀保护，绝不会终止外部大厅进程。"
+      : (d.state === "panel_managed"
+        ? "当前 :7911 由面板直接启动托管，可安全点击「停止面板托管大厅」关闭。"
+        : "当前 :7911 未运行，点击「启动本地大厅」将自动挂载 merged_cards.cdb 与 DIY Lua 脚本。");
+
+    const logs = d.log_tail || [];
+    $("lobby-log-box").textContent = logs.length ? logs.map((l) => `[${l.ts}] ${l.text}`).join("\n") : "暂无面板托管的大厅日志。";
+  }
+
+  $("btn-lobby-start").addEventListener("click", async () => {
+    const r = await api("POST", "/api/lobby/start", {});
+    if (r.ok && r.data.ok) toast(r.data.message || "本地大厅已启动", "ok");
+    else toast(r.data.error || "启动大厅失败", "err");
+    loadLobby();
+  });
+
+  $("btn-lobby-stop").addEventListener("click", async () => {
+    const r = await api("POST", "/api/lobby/stop", {});
+    if (r.ok && r.data.ok) toast(r.data.message || "已停止大厅", "ok");
+    else toast(r.data.error || "已阻止停止外部大厅", "warn");
+    loadLobby();
+  });
+
+  $("btn-lobby-refresh").addEventListener("click", () => { loadLobby(); loadDiy(); });
+
+  async function loadDiy() {
+    const r = await api("GET", "/api/diy/status");
+    if (!r.ok || !r.data.ok) return;
+    const d = r.data;
+    $("diy-cards-count").textContent = d.expansion_cards_count || 0;
+    $("diy-scripts-count").textContent = d.expansion_scripts_count || 0;
+    $("diy-pack-count").textContent = (d.sources || []).length;
+    $("diy-updated-at").textContent = d.updated_at ? `最后更新：${d.updated_at} · 数据库：${d.active_cdb}` : "未发现 data/cache/expansions/manifest.json";
+    setPill("pill-diy", d.has_expansions ? "purple" : "", `DIY: ${d.expansion_cards_count || 0} 卡`);
+    const tb = $("diy-sources-body");
+    if (!(d.sources || []).length) {
+      tb.innerHTML = '<tr><td colspan="4" class="muted">暂无 DIY 扩展包记录</td></tr>';
+    } else {
+      tb.innerHTML = d.sources.map((s) => `<tr><td><span class="tag tag-diy">${escHtml(s.kind || "ypk")}</span></td><td>${escHtml(s.rel || "")}</td><td>${escHtml(s.cards ?? 0)}</td><td>${escHtml(s.scripts ?? 0)}</td></tr>`).join("");
+    }
+  }
+
+  $("btn-diy-sync").addEventListener("click", async () => {
+    const btn = $("btn-diy-sync");
+    btn.disabled = true;
+    btn.textContent = "同步中...";
+    const r = await api("POST", "/api/diy/sync", {});
+    btn.disabled = false;
+    btn.textContent = "刷新 / 同步 DIY";
+    const out = $("diy-sync-output");
+    out.style.display = "block";
+    out.textContent = r.data.output || r.data.error || "完成";
+    toast(r.ok && r.data.ok ? "DIY 扩展同步完成" : (r.data.error || "同步失败"), r.ok && r.data.ok ? "ok" : "err");
+    loadDiy();
+    loadDecks();
+  });
+
+  // ------------------------------------------------------------------
+  // Module 4: Tunnel & Multiplayer
+  // ------------------------------------------------------------------
+  function renderSakura(list) {
+    const el = $("sakura-list");
+    if (!list || !list.length) {
+      el.innerHTML = '<span class="pill warn"><span class="dot"></span>未检测到 SakuraFRP / frpc 进程</span>';
+      setPill("pill-frp", "", "FRP: 未运行");
+      setDot("dot-tunnel", "warn");
+      return;
+    }
+    el.innerHTML = list.map((p) => `<span class="pill ok"><span class="dot"></span>${escHtml(p.name)} (PID ${escHtml(p.pid)})</span>`).join("");
+    setPill("pill-frp", "ok", `FRP: ${list.length} 进程`);
+    setDot("dot-tunnel", "ok");
+  }
+
+  async function loadTunnel() {
+    const r = await api("GET", "/api/tunnel/config");
+    if (!r.ok || !r.data.ok) return;
+    const c = r.data.config || {};
+    $("tunnel-addr").value = c.remote_addr || "";
+    $("tunnel-pass").value = c.room_pass || "";
+    $("tunnel-ai-name").value = c.ai_name || "LLM_AI";
+    $("tunnel-frpc-cmd").value = c.frpc_command || "";
+    if (c.ai_name && !$("duel-name").value) $("duel-name").value = c.ai_name;
+    $("tunnel-managed-state").textContent = r.data.managed_running ? `运行中 (PID ${r.data.managed_pid})` : "未托管";
+    renderSakura(r.data.sakura_processes || []);
+    const logs = r.data.logs || [];
+    $("tunnel-log-box").textContent = logs.length ? logs.map((l) => `[${l.ts}] ${l.text}`).join("\n") : "暂无隧道日志。";
+  }
+
+  $("btn-tunnel-save").addEventListener("click", async () => {
+    const r = await api("POST", "/api/tunnel/config", {
+      remote_addr: $("tunnel-addr").value.trim(),
+      room_pass: $("tunnel-pass").value.trim(),
+      ai_name: $("tunnel-ai-name").value.trim() || "LLM_AI",
+      frpc_command: $("tunnel-frpc-cmd").value.trim(),
+    });
+    if (r.ok && r.data.ok) toast("穿透配置已保存", "ok");
+    else toast(r.data.error || "保存失败", "err");
+  });
+
+  $("btn-tunnel-test").addEventListener("click", async () => {
+    const box = $("tunnel-test-result");
+    box.className = "result-box";
+    box.textContent = "正在探测远程端口（2s 超时）...";
+    const r = await api("POST", "/api/tunnel/test", { remote_addr: $("tunnel-addr").value.trim() });
+    const d = r.data || {};
+    renderSakura(d.sakura_processes || []);
+    if (d.online) {
+      setPill("tunnel-online-pill", "ok", `在线 · ${d.latency_ms} ms`);
+      box.className = "result-box ok";
+      box.innerHTML = `远程地址 <code>${escHtml(d.host)}:${escHtml(d.port)}</code> 连通正常，TCP 延迟 <b>${escHtml(d.latency_ms)} ms</b>。`;
+      toast(`穿透地址在线 (${d.latency_ms} ms)`, "ok");
+    } else {
+      setPill("tunnel-online-pill", "err", "不可达");
+      box.className = "result-box err";
+      box.innerHTML = `远程地址 <code>${escHtml(d.host || "")}:${escHtml(d.port || "")}</code> 暂不可达（${escHtml(d.error || "超时")}）。`;
+      toast("远程穿透地址不可达", "warn");
+    }
+  });
+
+  $("btn-tunnel-copy").addEventListener("click", async () => {
+    const addr = $("tunnel-addr").value.trim() || "frp-tip.com:35017";
+    const pass = $("tunnel-pass").value.trim();
+    const parts = addr.split(":");
+    const host = parts[0] || addr;
+    const port = parts[1] || "7911";
+    const text = `MDPro3 联机信息\n主机: ${host}\n端口: ${port}\n密码: ${pass || "（无密码）"}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("已复制联机信息到剪贴板", "ok");
+    } catch {
+      toast("剪贴板不可用，请手动复制", "warn");
+    }
+  });
+
+  $("btn-tunnel-start").addEventListener("click", async () => {
+    const r = await api("POST", "/api/tunnel/start", { frpc_command: $("tunnel-frpc-cmd").value.trim() });
+    if (r.ok && r.data.ok) toast(r.data.message || "隧道已启动", "ok");
+    else toast(r.data.error || "启动失败", "err");
+    loadTunnel();
+  });
+
+  $("btn-tunnel-stop").addEventListener("click", async () => {
+    const r = await api("POST", "/api/tunnel/stop", {});
+    if (r.ok && r.data.ok) toast(r.data.message || "隧道已停止", "ok");
+    loadTunnel();
+  });
+
+  // ------------------------------------------------------------------
+  // Module 5: MCP Hub
+  // ------------------------------------------------------------------
+  async function loadMcp() {
+    const [chk, cfg] = await Promise.all([api("GET", "/api/mcp/check"), api("GET", "/api/mcp/config")]);
+    if (chk.ok && chk.data.ok) {
+      const s = chk.data.summary || {};
+      $("mcp-summary").textContent = `OK: ${s.ok || 0}  ·  WARN: ${s.warn || 0}  ·  MISSING: ${s.missing || 0}`;
+      setDot("dot-mcp", (s.missing || 0) > 0 ? "err" : ((s.warn || 0) > 0 ? "warn" : "ok"));
+      $("mcp-check-grid").innerHTML = (chk.data.items || []).map((it) => `
+        <div class="check-card ${escHtml(it.status)}">
+          <div class="row-between">
+            <strong>${escHtml(it.name)}</strong>
+            <span class="pill ${it.status === "OK" ? "ok" : (it.status === "WARN" ? "warn" : "err")}" style="padding:2px 8px;font-size:10.5px;">${escHtml(it.status)}</span>
+          </div>
+          <div class="check-detail">${escHtml(it.detail)}</div>
+          ${it.hint ? `<div class="check-hint">${escHtml(it.hint)}</div>` : ""}
+        </div>
+      `).join("");
+    }
+    if (cfg.ok && cfg.data.ok) {
+      state.mcpConfigJson = cfg.data.config_json || "";
+      $("mcp-config-json").textContent = state.mcpConfigJson;
+      $("mcp-client-guides").innerHTML = (cfg.data.clients || []).map((g) => `
+        <div class="check-card">
+          <div style="font-weight:700;font-size:13px;">${escHtml(g.name)}</div>
+          <div class="check-detail" style="font-family:var(--font-mono);color:#7dd3fc;">${escHtml(g.path)}</div>
+          <div class="muted mt-8">${escHtml(g.note)}</div>
+        </div>
+      `).join("");
+    }
+  }
+
+  $("btn-mcp-refresh").addEventListener("click", () => { loadMcp(); toast("已刷新 MCP 体检", "ok"); });
+  $("btn-mcp-copy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(state.mcpConfigJson);
+      toast("已复制 mcpServers JSON 配置", "ok");
+    } catch {
+      toast("剪贴板不可用，请手动选中复制", "warn");
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // Module 6: Symbolic Memory Curation
+  // ------------------------------------------------------------------
+  async function loadMemoryStatus() {
+    const r = await api("GET", "/api/memory/status");
+    if (!r.ok || !r.data.ok) return;
+    const d = r.data;
+    $("mem-ref-count").textContent = d.reflections_count || 0;
+    $("mem-deck-count").textContent = d.memory_deck_count || 0;
+    $("mem-tips-count").textContent = d.memory_total_tips || 0;
+    $("mem-default-tips").textContent = `通用规则: ${d.default_tips_count || 0} 条`;
+    setDot("dot-memory", (d.reflections_count || 0) > 0 ? "ok" : "warn");
+
+    const refBody = $("mem-ref-table");
+    if (!(d.reflection_decks || []).length) {
+      refBody.innerHTML = '<tr><td colspan="5" class="muted">暂无复盘记录（开启赛后复盘后自动沉淀）</td></tr>';
+    } else {
+      refBody.innerHTML = d.reflection_decks.map((x) => `<tr><td>${escHtml(x.deck_name)}</td><td>${x.total}</td><td style="color:var(--ok);">${x.win}</td><td style="color:var(--err);">${x.loss}</td><td>${x.draw}</td></tr>`).join("");
+    }
+
+    const memBody = $("mem-deck-table");
+    if (!(d.memory_decks || []).length) {
+      memBody.innerHTML = '<tr><td colspan="4" class="muted">暂无记忆条目</td></tr>';
+    } else {
+      memBody.innerHTML = d.memory_decks.map((x) => `<tr><td><code>${escHtml(x.id)}</code></td><td>${escHtml(x.title)}</td><td>${x.tip_count}</td><td>${x.total_chars}</td></tr>`).join("");
+    }
+  }
+
+  function renderDiff(diffTxt) {
+    const box = $("mem-diff-box");
+    if (!diffTxt) {
+      box.innerHTML = '<span class="diff-ctx">无差异（候选与当前记忆一致或暂无新复盘）。</span>';
+      return;
+    }
+    box.innerHTML = diffTxt.split(/\r?\n/).map((ln) => {
+      const e = escHtml(ln);
+      if (ln.startsWith("+++") || ln.startsWith("---") || ln.startsWith("@@")) return `<span class="diff-hdr">${e}</span>`;
+      if (ln.startsWith("+")) return `<span class="diff-add">${e}</span>`;
+      if (ln.startsWith("-")) return `<span class="diff-del">${e}</span>`;
+      return `<span class="diff-ctx">${e}</span>`;
+    }).join("");
+  }
+
+  $("btn-mem-refresh").addEventListener("click", loadMemoryStatus);
+
+  $("btn-mem-preview").addEventListener("click", async () => {
+    const btn = $("btn-mem-preview");
+    btn.disabled = true;
+    btn.textContent = "生成中...";
+    const r = await api("POST", "/api/memory/preview", { no_llm: $("mem-no-llm").checked });
+    btn.disabled = false;
+    btn.textContent = "生成候选 Diff 预览";
+    if (!r.ok || !r.data.ok) {
+      toast(r.data.error || "生成预览失败", "err");
+      $("mem-preview-msg").textContent = r.data.error || "失败";
+      return;
+    }
+    const d = r.data;
+    $("mem-preview-msg").textContent = d.message || "预览已就绪";
+    renderDiff(d.diff || "");
+    state.memoryPreviewReady = !d.empty;
+    $("btn-mem-apply").disabled = !state.memoryPreviewReady;
+    toast(d.empty ? "当前暂无新复盘记录" : "候选 Diff 预览已生成（未改动真实文件）", d.empty ? "warn" : "ok");
+  });
+
+  $("btn-mem-apply").addEventListener("click", () => {
+    if (!state.memoryPreviewReady) return;
+    $("confirm-modal").classList.add("open");
+  });
+  $("btn-modal-cancel").addEventListener("click", () => $("confirm-modal").classList.remove("open"));
+  $("btn-modal-confirm").addEventListener("click", async () => {
+    $("confirm-modal").classList.remove("open");
+    const r = await api("POST", "/api/memory/apply", { confirm: true, no_llm: $("mem-no-llm").checked });
+    if (r.ok && r.data.ok) {
+      toast(`已应用记忆更新${r.data.backup_info ? `（备份: ${r.data.backup_info}）` : ""}`, "ok");
+      state.memoryPreviewReady = false;
+      $("btn-mem-apply").disabled = true;
+      loadMemoryStatus();
+    } else {
+      toast(r.data.error || "应用失败", "err");
+    }
+  });
+
+  // Global refresh
+  async function refreshAll() {
+    await Promise.all([loadLlmConfig(), loadDecks(), loadDuelStatus(), loadLobby(), loadDiy(), loadTunnel(), loadMemoryStatus()]);
+    await pollDuelLogs();
+  }
+  $("btn-global-refresh").addEventListener("click", () => { refreshAll(); toast("已刷新全部状态", "ok"); });
+
+  // Init & lightweight polling
+  refreshAll();
+  state.logTimer = setInterval(pollDuelLogs, 1200);
+  state.statusTimer = setInterval(() => {
+    loadDuelStatus();
+    loadLobby();
+  }, 3500);
+})();
+</script>
+</body>
+</html>

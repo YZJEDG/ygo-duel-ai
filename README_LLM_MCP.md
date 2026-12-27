@@ -2,6 +2,9 @@
 
 > 分支：`feat/m20-llm-mcp` · MCP Server 版本：`0.20.0` · **零第三方 Python pip 依赖**（纯标准库即可运行）
 
+> [!TIP]
+> **图形化一键面板（推荐）**：双击仓库根目录 **`start_duel_panel.bat`** 即可启动一站式暗色毛玻璃控制面板（监听 `http://127.0.0.1:18788`，优先以 Edge `--app=` 独立窗口打开），集成 **LLM API 配置与探测（6 大预设）**、**AI 决斗启动台与实时热切卡组/`!think`/`!depth`/`!route`**、**本地 `:7911` 大厅与 DIY 扩展管理（防强杀外部进程）**、**FRP 穿透与联机中心**、**MCP 一键体检与配置复制** 以及 **符号记忆 Diff 审阅进化**。命令行也可运行 `.\.venv\Scripts\python.exe scripts/llm_duel_panel.py --port 18788`。
+
 ---
 
 ## 1. 双模式简介（配 Key 直打 vs 接入 Agent MCP）
