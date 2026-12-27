@@ -830,24 +830,7 @@
             </div>
 
             <div class="hotbar">
-              <div class="hot-group">
-                <span class="hot-label">!think</span>
-                <button class="btn-chip" data-hot="set_think" data-val="off">off</button>
-                <button class="btn-chip" data-hot="set_think" data-val="low">low</button>
-                <button class="btn-chip" data-hot="set_think" data-val="smart">smart</button>
-                <button class="btn-chip" data-hot="set_think" data-val="high">high</button>
-                <button class="btn-chip" data-hot="set_think" data-val="max">max</button>
-              </div>
-              <div class="hot-group">
-                <span class="hot-label">!depth</span>
-                <button class="btn-chip" data-hot="set_depth" data-val="normal">normal</button>
-                <button class="btn-chip" data-hot="set_depth" data-val="deep">deep</button>
-              </div>
-              <div class="hot-group">
-                <span class="hot-label">!route</span>
-                <button class="btn-chip" data-hot="set_route" data-val="llm">llm</button>
-                <button class="btn-chip" data-hot="set_route" data-val="hybrid">hybrid</button>
-              </div>
+              <div class="muted" style="font-size:11px;">档位切换已统一由左侧下拉框控制（运行中即改即热切）</div>
               <div class="hot-group" style="margin-left:auto;">
                 <button class="btn btn-sm" id="btn-hot-swap-deck">热切选中卡组</button>
                 <button class="btn btn-sm btn-ok" id="btn-hot-start-duel">开局 start_duel</button>
@@ -1431,10 +1414,12 @@
     }
   });
 
-  function syncHotbarActive(params) {
-    document.querySelectorAll("[data-hot='set_think']").forEach((b) => b.classList.toggle("active", b.dataset.val === params.think_level));
-    document.querySelectorAll("[data-hot='set_depth']").forEach((b) => b.classList.toggle("active", b.dataset.val === params.depth));
-    document.querySelectorAll("[data-hot='set_route']").forEach((b) => b.classList.toggle("active", b.dataset.val === params.route));
+  function syncSelectIfIdle(elId, val) {
+    const el = $(elId);
+    if (!el || !val || document.activeElement === el) return;
+    if (Array.from(el.options).some((opt) => opt.value === val)) {
+      el.value = val;
+    }
   }
 
   async function loadDuelStatus() {
@@ -1447,11 +1432,16 @@
     if (state.duelRunning) {
       const p = d.params || {};
       const bs = d.bridge_status || {};
+      const effThink = p.think_level || bs.think_level || "--";
+      const effDepth = p.depth || bs.llm_depth || "--";
+      const effRoute = p.route || bs.llm_route || "--";
       setPill("pill-duel", "ok", `AI: 运行中 (R${d.round || 1})`);
       $("side-duel").textContent = `运行中 R${d.round || 1}`;
       setDot("dot-duel", "ok");
-      $("duel-meta").textContent = `PID=${d.pid || "--"} · 回合=${bs.turns || 0} · 席位=${bs.seat ?? "--"} · think=${p.think_level || "--"} · depth=${p.depth || "--"} · route=${p.route || "--"}`;
-      syncHotbarActive(p);
+      $("duel-meta").textContent = `PID=${d.pid || "--"} · 回合=${bs.turns || 0} · 席位=${bs.seat ?? "--"} · think=${effThink} · depth=${effDepth} · route=${effRoute}`;
+      syncSelectIfIdle("duel-think", p.think_level || bs.think_level);
+      syncSelectIfIdle("duel-depth", p.depth || bs.llm_depth);
+      syncSelectIfIdle("duel-route", p.route || bs.llm_route);
     } else {
       setPill("pill-duel", "", "AI: 待机");
       $("side-duel").textContent = "待机";
@@ -1519,15 +1509,25 @@
     toast("日志视图已清空", "ok");
   });
 
-  document.querySelectorAll("[data-hot]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const r = await api("POST", "/api/duel/command", { cmd: btn.dataset.hot, value: btn.dataset.val });
+  [
+    ["duel-think", "set_think", "思考档位"],
+    ["duel-depth", "set_depth", "验线深度"],
+    ["duel-route", "set_route", "决策路由"],
+  ].forEach(([elId, cmd, label]) => {
+    const el = $(elId);
+    if (!el) return;
+    el.addEventListener("change", async () => {
+      if (!state.duelRunning) {
+        toast(`已保存启动${label}：${el.value}`, "ok");
+        return;
+      }
+      const r = await api("POST", "/api/duel/command", { cmd, value: el.value });
       if (r.ok && r.data.ok) {
-        toast(r.data.message || "热指令已发送", "ok");
+        toast(r.data.message || `${label}已热切换为 ${el.value}`, "ok");
         loadDuelStatus();
         pollDuelLogs();
       } else {
-        toast(r.data.error || "热指令发送失败（请先启动 AI）", "warn");
+        toast(r.data.error || `${label}热切换失败`, "warn");
       }
     });
   });

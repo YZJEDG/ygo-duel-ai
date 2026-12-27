@@ -3504,6 +3504,9 @@ def run_bridge_client(
         status["turns"] = board.turn_count
         status["current_decision_id"] = current_decision_id
         status["awaiting_commit"] = awaiting_commit
+        status["think_level"] = current_think_level
+        status["llm_route"] = current_llm_route
+        status["llm_depth"] = current_llm_depth
         status["lobby_players"] = {str(k): v for k, v in sorted(lobby_players.items())}
         status["seat_ready"] = {str(k): bool(v) for k, v in sorted(seat_ready.items())}
         if advisor.latencies_ms:
@@ -3571,6 +3574,7 @@ def run_bridge_client(
         nonlocal active_mode, deck_path, main_codes, extra_codes, side, main_extra
         nonlocal ready_sent, start_sent, user_quit
         nonlocal awaiting_commit, pending_decision, last_decision_responses, retry_cursor
+        nonlocal current_think_level, current_llm_route, current_llm_depth
         cmd = str(cmd_obj.get("cmd", "")).strip().lower()
         if cmd == "quit":
             user_quit = True
@@ -3578,6 +3582,39 @@ def run_bridge_client(
             _note_event("quit requested")
             _emit_status()
             return "quit"
+        if cmd in ("set_depth", "depth"):
+            req_depth = str(cmd_obj.get("value", "") or "").strip().lower()
+            if req_depth in ("normal", "deep"):
+                current_llm_depth = req_depth
+                status["llm_depth"] = current_llm_depth
+                _note_event(f"control set_depth -> {current_llm_depth}")
+                print(f"[deepseek_harness] control depth -> {current_llm_depth}", flush=True)
+            else:
+                _note_event(f"ignored invalid set_depth: {req_depth}")
+            _emit_status()
+            return "ok"
+        if cmd in ("set_think", "think"):
+            req_lvl = str(cmd_obj.get("value", "") or "").strip().lower()
+            if req_lvl in ("off", "low", "smart", "high", "max"):
+                current_think_level = req_lvl
+                status["think_level"] = current_think_level
+                _note_event(f"control set_think -> {current_think_level}")
+                print(f"[deepseek_harness] control think -> {current_think_level}", flush=True)
+            else:
+                _note_event(f"ignored invalid set_think: {req_lvl}")
+            _emit_status()
+            return "ok"
+        if cmd in ("set_route", "route"):
+            req_route = str(cmd_obj.get("value", "") or "").strip().lower()
+            if req_route in ("llm", "hybrid"):
+                current_llm_route = req_route
+                status["llm_route"] = current_llm_route
+                _note_event(f"control set_route -> {current_llm_route}")
+                print(f"[deepseek_harness] control route -> {current_llm_route}", flush=True)
+            else:
+                _note_event(f"ignored invalid set_route: {req_route}")
+            _emit_status()
+            return "ok"
         if cmd == "commit_action":
             req_did = str(cmd_obj.get("decision_id", "") or "").strip()
             req_cmd_id = str(cmd_obj.get("cmd_id", "") or "").strip()
@@ -3856,7 +3893,7 @@ def run_bridge_client(
 
     def _handle_chat_message(sock: socket.socket, chat_payload: bytes) -> None:
         nonlocal current_think_level, current_llm_route, current_llm_depth
-        if duel_started or len(chat_payload) < 4:
+        if len(chat_payload) < 4:
             return
         sender = int(struct.unpack_from("<H", chat_payload, 0)[0])
         if sender == 0x10:
@@ -3913,7 +3950,7 @@ def run_bridge_client(
             _send_chat_safe(sock, f"[AI] 已切换思考强度：{current_think_level}")
             print(f"[deepseek_harness] chat think -> {current_think_level}", flush=True)
             return
-        if not msg_low.startswith("!deck"):
+        if duel_started or not msg_low.startswith("!deck"):
             return
         parts = msg_text.split(None, 1)
         arg = parts[1].strip() if len(parts) > 1 else "list"
@@ -4275,7 +4312,7 @@ def run_bridge_client(
                                     try:
                                         sh_k_ovr: Optional[int] = None
                                         sh_ms_ovr: Optional[float] = None
-                                        if current_llm_depth == "deep" and dsh_mod.is_deep_lookahead_point(board, decision):
+                                        if current_llm_depth == "deep" and current_think_level != "off" and dsh_mod.is_deep_lookahead_point(board, decision):
                                             sh_k_ovr = 8
                                             sh_ms_ovr = 1500.0
                                         sh_adv = advisor.advise(
@@ -5847,6 +5884,83 @@ def _unit_test_m20_phase3a(harness_path: str, model_path: str) -> Dict[str, Any]
     assert st_chat["llm_depth"] == "deep", st_chat
     assert any("deep" in r for r in depth_replies), depth_replies
 
+    # 7. Hot-control set_depth=normal via control_queue & mid-duel STOC_CHAT !depth normal + status.json echo
+    srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv2.bind(("127.0.0.1", 0))
+    port2 = srv2.getsockname()[1]
+    srv2.listen(1)
+    mid_duel_replies: List[str] = []
+
+    def _srv_mid_duel_depth() -> None:
+        conn, _ = srv2.accept()
+        conn.settimeout(5.0)
+        try:
+            recv_frame(conn)
+            recv_frame(conn)
+            send_frame(conn, STOC_JOIN_GAME, b"\x00" * 16)
+            send_frame(conn, STOC_TYPE_CHANGE, bytes([0x00]))
+            recv_frame(conn)
+            recv_frame(conn)
+            send_frame(conn, STOC_DUEL_START, b"")
+            # Mid-duel !depth normal MUST be honored (NOT dropped by duel_started!)
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 1) + "!depth normal".encode("utf-16-le") + b"\x00\x00")
+            p_md, b_md = recv_frame(conn)
+            assert p_md == CTOS_CHAT
+            mid_duel_replies.append(_decode_utf16_z(b_md))
+            # Also switch back to deep via chat so we can verify control_queue set_depth=normal overrides it
+            send_frame(conn, STOC_CHAT, struct.pack("<H", 1) + "!depth deep".encode("utf-16-le") + b"\x00\x00")
+            p_md2, b_md2 = recv_frame(conn)
+            assert p_md2 == CTOS_CHAT
+            mid_duel_replies.append(_decode_utf16_z(b_md2))
+            time.sleep(0.6)
+        finally:
+            conn.close()
+            srv2.close()
+
+    with tempfile.TemporaryDirectory(prefix="ygo_depth_hot_") as td_h:
+        st_file = Path(td_h) / "status.json"
+        t2 = threading.Thread(target=_srv_mid_duel_depth, daemon=True)
+        t2.start()
+        cmd_q2: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+
+        def _drive_hot() -> None:
+            time.sleep(0.35)
+            cmd_q2.put({"cmd": "set_depth", "value": "normal"})
+            cmd_q2.put({"cmd": "set_think", "value": "off"})
+            cmd_q2.put({"cmd": "set_route", "value": "hybrid"})
+            time.sleep(0.2)
+            cmd_q2.put({"cmd": "quit"})
+
+        threading.Thread(target=_drive_hot, daemon=True).start()
+        st_hot = run_bridge_client(
+            host="127.0.0.1",
+            port=port2,
+            name="DSH_HotDepthTest",
+            room_pass="",
+            deck_path="assets/decks/fire_king_p0.ydk",
+            mode="auto",
+            harness_path=harness_path,
+            model_path=model_path,
+            status_file=str(st_file),
+            timeout_s=5.0,
+            control_queue=cmd_q2,
+            backend="llm",
+            think_level="smart",
+            llm_depth="deep",
+        )
+        t2.join(timeout=5.0)
+        assert st_hot["llm_depth"] == "normal", st_hot
+        assert st_hot["think_level"] == "off", st_hot
+        assert st_hot["llm_route"] == "hybrid", st_hot
+        assert any("normal" in r for r in mid_duel_replies), mid_duel_replies
+        assert st_file.is_file()
+        st_disk = json.loads(st_file.read_text(encoding="utf-8"))
+        assert st_disk["llm_depth"] == "normal" and st_disk["think_level"] == "off" and st_disk["llm_route"] == "hybrid", st_disk
+        # Confirm switched depth=normal no longer triggers DEEP-2PASS
+        calls.clear()
+        adv_norm = dsh.choose_action(st, dec_idle, store, cli_ok, think_level=st_hot["think_level"], session=sess_deep, depth_level=st_hot["llm_depth"])
+        assert not adv_norm.get("deep_2pass") and len(calls) == 1, (adv_norm, len(calls))
+
     return {
         "phase3a_ok": True,
         "summon_msgs": {"summoning": MSG_SUMMONING, "spsummoning": MSG_SPSUMMONING, "flipsummoning": MSG_FLIPSUMMONING},
@@ -5854,7 +5968,9 @@ def _unit_test_m20_phase3a(harness_path: str, model_path: str) -> Dict[str, Any]
         "smart_4class_escalation_ok": True,
         "deep_2pass_and_timeout_fallback_ok": True,
         "depth_chat_ok": True,
+        "depth_hot_control_and_mid_duel_ok": True,
         "depth_replies": depth_replies,
+        "mid_duel_replies": mid_duel_replies,
     }
 
 

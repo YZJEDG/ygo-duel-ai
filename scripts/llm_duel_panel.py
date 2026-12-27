@@ -599,6 +599,7 @@ class PanelController:
         self._duel_status_file: Optional[Path] = None
         self._duel_round = 0
         self._duel_params: Dict[str, Any] = {}
+        self._duel_params_updated_at: float = 0.0
         self._duel_last_error = ""
 
         # Lobby process state
@@ -1006,6 +1007,7 @@ class PanelController:
                 "ai_name": ai_name,
                 "room_pass": room_pass,
             }
+            self._duel_params_updated_at = time.time()
             self._duel_last_error = ""
             self._duel_round = 0
             self._duel_stop.clear()
@@ -1034,12 +1036,50 @@ class PanelController:
             self._duel_thread.start()
             return {"ok": True, "status": self.get_duel_status()}
 
+    def _sync_params_from_bridge_status(self) -> Dict[str, Any]:
+        with self._lock:
+            sf = self._duel_status_file
+            params = dict(self._duel_params)
+            updated_at = self._duel_params_updated_at
+        if sf is None or not sf.is_file():
+            return params
+        try:
+            st_mtime = float(sf.stat().st_mtime)
+            st = json.loads(sf.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, json.JSONDecodeError):
+            return params
+        if not isinstance(st, dict) or st_mtime <= updated_at:
+            return params
+        changed = False
+        with self._lock:
+            if self._duel_params_updated_at > updated_at:
+                return dict(self._duel_params)
+            tl = str(st.get("think_level") or "").strip().lower()
+            if tl in VALID_THINK_LEVELS and self._duel_params.get("think_level") != tl:
+                self._duel_params["think_level"] = tl
+                changed = True
+            dp = str(st.get("llm_depth") or "").strip().lower()
+            if dp in VALID_DEPTHS and self._duel_params.get("depth") != dp:
+                self._duel_params["depth"] = dp
+                changed = True
+            rt = str(st.get("llm_route") or "").strip().lower()
+            if rt in VALID_ROUTES and self._duel_params.get("route") != rt:
+                self._duel_params["route"] = rt
+                changed = True
+            dk = str(st.get("deck") or "").strip()
+            if dk and not self._duel_params.get("auto_random") and Path(dk).is_file() and self._duel_params.get("deck") != dk:
+                self._duel_params["deck"] = dk
+                changed = True
+            if changed:
+                self._duel_params_updated_at = st_mtime
+            return dict(self._duel_params)
+
     def _duel_supervisor_loop(self, bridge_script: Path, harness_path: Path) -> None:
         secrets = self._known_secrets()
         fallback_model = self._resolve_fallback_model()
         while not self._duel_stop.is_set():
+            params = self._sync_params_from_bridge_status()
             with self._lock:
-                params = dict(self._duel_params)
                 proxy = self._duel_proxy
                 status_file = self._duel_status_file
             if proxy is None:
@@ -1105,7 +1145,10 @@ class PanelController:
             if params.get("reflect", True):
                 cmd.append("--post-duel-reflect")
 
-            self.duel_logs.append(f"[PANEL] 第 {rnd} 局进房（模型={raw_llm['model']}，卡组={deck_arg}）...", stream="panel")
+            self.duel_logs.append(
+                f"[PANEL] 第 {rnd} 局进房（模型={raw_llm['model']}，卡组={deck_arg}，think={params['think_level']}，depth={params['depth']}，route={params['route']}）...",
+                stream="panel",
+            )
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -1208,6 +1251,16 @@ class PanelController:
             self._duel_proxy = None
         return {"ok": True, "status": self.get_duel_status()}
 
+    def _send_stdin_cmd(self, proc: Optional[subprocess.Popen[str]], obj: Dict[str, Any]) -> bool:
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            return False
+        try:
+            proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+            return True
+        except Exception:
+            return False
+
     def send_duel_command(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self._duel_is_running():
             return {"ok": False, "error": "当前没有运行中的 AI 对战进程"}
@@ -1223,8 +1276,10 @@ class PanelController:
                 raise ValueError(f"无效思考档位: {val}（可选: {', '.join(VALID_THINK_LEVELS)}）")
             with self._lock:
                 self._duel_params["think_level"] = val
-            ok_inj = self._inject_chat_command(proxy, f"!think {val}")
-            msg = f"已热发送 !think {val}" if ok_inj else f"已更新下一局 think={val}（当前无活动连接）"
+                self._duel_params_updated_at = time.time()
+            ok_stdin = self._send_stdin_cmd(proc, {"cmd": "set_think", "value": val})
+            ok_inj = ok_stdin or self._inject_chat_command(proxy, f"!think {val}")
+            msg = f"已热切换 think={val}" if ok_stdin else (f"已热发送 !think {val}" if ok_inj else f"已更新下一局 think={val}（当前无活动连接）")
             self.duel_logs.append(f"[PANEL-HOT] {msg}", stream="panel")
             return {"ok": True, "applied_live": ok_inj, "message": msg, "status": self.get_duel_status()}
 
@@ -1234,8 +1289,10 @@ class PanelController:
                 raise ValueError(f"无效验线深度: {val}（可选: normal, deep）")
             with self._lock:
                 self._duel_params["depth"] = val
-            ok_inj = self._inject_chat_command(proxy, f"!depth {val}")
-            msg = f"已热发送 !depth {val}" if ok_inj else f"已更新下一局 depth={val}（当前无活动连接）"
+                self._duel_params_updated_at = time.time()
+            ok_stdin = self._send_stdin_cmd(proc, {"cmd": "set_depth", "value": val})
+            ok_inj = ok_stdin or self._inject_chat_command(proxy, f"!depth {val}")
+            msg = f"已热切换 depth={val}" if ok_stdin else (f"已热发送 !depth {val}" if ok_inj else f"已更新下一局 depth={val}（当前无活动连接）")
             self.duel_logs.append(f"[PANEL-HOT] {msg}", stream="panel")
             return {"ok": True, "applied_live": ok_inj, "message": msg, "status": self.get_duel_status()}
 
@@ -1245,8 +1302,10 @@ class PanelController:
                 raise ValueError(f"无效决策路由: {val}（可选: llm, hybrid）")
             with self._lock:
                 self._duel_params["route"] = val
-            ok_inj = self._inject_chat_command(proxy, f"!route {val}")
-            msg = f"已热发送 !route {val}" if ok_inj else f"已更新下一局 route={val}（当前无活动连接）"
+                self._duel_params_updated_at = time.time()
+            ok_stdin = self._send_stdin_cmd(proc, {"cmd": "set_route", "value": val})
+            ok_inj = ok_stdin or self._inject_chat_command(proxy, f"!route {val}")
+            msg = f"已热切换 route={val}" if ok_stdin else (f"已热发送 !route {val}" if ok_inj else f"已更新下一局 route={val}（当前无活动连接）")
             self.duel_logs.append(f"[PANEL-HOT] {msg}", stream="panel")
             return {"ok": True, "applied_live": ok_inj, "message": msg, "status": self.get_duel_status()}
 
@@ -1258,6 +1317,7 @@ class PanelController:
             with self._lock:
                 self._duel_params["deck"] = deck_val
                 self._duel_params["auto_random"] = (deck_val.lower() == "random")
+                self._duel_params_updated_at = time.time()
             if deck_path.is_file() and proc is not None and proc.poll() is None and proc.stdin is not None:
                 try:
                     proc.stdin.write(json.dumps({"cmd": "swap_deck", "deck": str(deck_path.resolve())}, ensure_ascii=False) + "\n")
@@ -1294,10 +1354,12 @@ class PanelController:
         return proxy.inject_chat_to_client(chat_text, sender=sender)
 
     def get_duel_status(self) -> Dict[str, Any]:
+        running = self._duel_is_running()
+        params = self._sync_params_from_bridge_status() if running else None
         with self._lock:
-            running = self._duel_is_running()
             pid = self._duel_proc.pid if (self._duel_proc is not None and self._duel_proc.poll() is None) else None
-            params = dict(self._duel_params)
+            if params is None:
+                params = dict(self._duel_params)
             rnd = self._duel_round
             last_err = self._duel_last_error
         _, last_seq, total = self.duel_logs.since(999999999)
@@ -2375,6 +2437,71 @@ def run_self_test() -> int:
                     cands = _find_app_browser_candidates()
                     self.assertTrue(len(cands) > 0)
                     self.assertTrue(_is_panel_already_running("127.0.0.1", srv_port))
+
+                    # 11. Hot-control stdin delivery & reconnect sync from status.json
+                    class _FakeStdin:
+                        def __init__(self) -> None:
+                            self.lines: List[str] = []
+
+                        def write(self, s: str) -> int:
+                            self.lines.append(s)
+                            return len(s)
+
+                        def flush(self) -> None:
+                            pass
+
+                    class _FakeProc:
+                        def __init__(self) -> None:
+                            self.pid = 99999
+                            self.stdin = _FakeStdin()
+
+                        def poll(self) -> None:
+                            return None
+
+                    st_sync = tdir / "bridge_status_sync.json"
+                    st_sync.write_text(
+                        json.dumps({"think_level": "smart", "llm_depth": "deep", "llm_route": "llm", "deck": str(mem_file)}),
+                        encoding="utf-8",
+                    )
+                    fake_proc = _FakeProc()
+                    ctrl._duel_params = {"deck": "random", "auto_random": False, "think_level": "smart", "depth": "deep", "route": "llm"}
+                    ctrl._duel_params_updated_at = time.time() - 5.0
+                    ctrl._duel_status_file = st_sync
+                    ctrl._duel_proc = fake_proc  # type: ignore[assignment]
+                    orig_is_running = ctrl._duel_is_running
+                    ctrl._duel_is_running = lambda: True  # type: ignore[method-assign]
+                    try:
+                        # Newer status.json (in-room !depth/!think/!route) syncs into _duel_params
+                        st_sync.write_text(
+                            json.dumps({"think_level": "low", "llm_depth": "normal", "llm_route": "hybrid"}),
+                            encoding="utf-8",
+                        )
+                        t_newer = time.time() - 1.0
+                        os.utime(st_sync, (t_newer, t_newer))
+                        synced = ctrl._sync_params_from_bridge_status()
+                        self.assertEqual(synced["think_level"], "low")
+                        self.assertEqual(synced["depth"], "normal")
+                        self.assertEqual(synced["route"], "hybrid")
+                        # Panel send_duel_command writes JSON directly to stdin and persists _duel_params
+                        r_dp = ctrl.send_duel_command({"cmd": "set_depth", "value": "deep"})
+                        self.assertTrue(r_dp["ok"] and r_dp["applied_live"])
+                        self.assertEqual(json.loads(fake_proc.stdin.lines[-1]), {"cmd": "set_depth", "value": "deep"})
+                        self.assertEqual(ctrl._duel_params["depth"], "deep")
+                        r_th = ctrl.send_duel_command({"cmd": "set_think", "value": "off"})
+                        self.assertTrue(r_th["ok"] and r_th["applied_live"])
+                        self.assertEqual(json.loads(fake_proc.stdin.lines[-1]), {"cmd": "set_think", "value": "off"})
+                        r_rt = ctrl.send_duel_command({"cmd": "set_route", "value": "llm"})
+                        self.assertTrue(r_rt["ok"] and r_rt["applied_live"])
+                        self.assertEqual(json.loads(fake_proc.stdin.lines[-1]), {"cmd": "set_route", "value": "llm"})
+                        # Older status.json must NOT clobber newer panel changes
+                        after = ctrl._sync_params_from_bridge_status()
+                        self.assertEqual(after["depth"], "deep")
+                        self.assertEqual(after["think_level"], "off")
+                        self.assertEqual(after["route"], "llm")
+                    finally:
+                        ctrl._duel_is_running = orig_is_running  # type: ignore[method-assign]
+                        ctrl._duel_proc = None
+                        ctrl._duel_status_file = None
                 finally:
                     dummy_stop.set()
                     ctrl.shutdown()

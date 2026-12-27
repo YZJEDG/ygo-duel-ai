@@ -2632,7 +2632,8 @@ def choose_action(
     deep_pass1_ok = False
     deep_pass1_ms = 0.0
     deep_pass1_notes = ""
-    if eff_depth == "deep" and should_trigger_deep_two_pass(board, decision, session=session):
+    eff_think = (think_level or DEFAULT_THINK_LEVEL).strip().lower()
+    if eff_depth == "deep" and eff_think != "off" and should_trigger_deep_two_pass(board, decision, session=session):
         deep_2pass_used = True
         deep_pass1_notes, deep_pass1_ms, deep_pass1_ok = _run_deep_pass1(
             board=board,
@@ -3817,6 +3818,26 @@ def run_self_test() -> int:
     assert resolve_think_profile("smart", {"decision_type": "BattleCmd", "legal_actions": [{"action_id": i, "category": "attack"} for i in range(3)]}, board=board)["tag"] == "low"
     assert resolve_think_profile("smart", {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "to_m2"}]}, board=_LethalBoard())["tag"] == "low"
     assert resolve_think_profile("smart", {"decision_type": "BattleCmd", "legal_actions": [{"action_id": 0, "category": "attack"}, {"action_id": 1, "category": "attack"}, {"action_id": 2, "category": "to_m2"}]}, board=_LethalBoard())["tag"] == "high"
+
+    # 17d. think_level="off" MUST disable DEEP-2PASS even when depth_level="deep"
+    off_deep_calls: List[Dict[str, Any]] = []
+
+    def _mock_off_deep(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+        off_deep_calls.append(dict(payload))
+        return {"choices": [{"message": {"content": '{"action_index": 0, "reason": "off秒出"}'}}]}
+
+    adv_off_deep = choose_action(
+        board,
+        dec_idle3,
+        store,
+        DeepSeekClient(api_key="sk-off-deep", max_retries=0, transport=_mock_off_deep),
+        enable_fast_filter=False,
+        think_level="off",
+        depth_level="deep",
+    )
+    assert len(off_deep_calls) == 1, f"think=off must NOT run DEEP-2PASS, got {len(off_deep_calls)} calls"
+    assert not adv_off_deep.get("deep_2pass"), adv_off_deep
+    assert adv_off_deep["model_mode"] == "deepseek-flash[off]", adv_off_deep
 
     report = {
         "self_test": "PASS",
